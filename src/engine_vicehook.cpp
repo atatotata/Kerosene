@@ -424,6 +424,17 @@ void setAim(H p, int accuracy, int shootRate) {
     PED::SET_PED_ACCURACY(E(p), accuracy);
     PED::SET_PED_SHOOT_RATE(E(p), shootRate);
 }
+bool setAccuracyGuarded(H p, int accuracy) {
+    constexpr uint64_t kSetAccuracy = 0xE2B62149851047A3ull;  // SET_PED_ACCURACY
+    if (!p.valid() || !nativeUsable(kSetAccuracy)) return false;
+    __try {
+        PED::SET_PED_ACCURACY(E(p), accuracy);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSetAccuracy, "SET_PED_ACCURACY");
+        return false;
+    }
+}
 void setRagdoll(H p, bool allowed) {
     PED::SET_PED_CAN_RAGDOLL(E(p), allowed ? TRUE : FALSE);
     PED::SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT(E(p), allowed ? TRUE : FALSE);
@@ -488,6 +499,16 @@ bool facing(H p, H o, float deg) { return PED::IS_PED_FACING_PED(E(p), E(o), deg
 void clearDefensiveArea(H p) { PED::REMOVE_PED_DEFENSIVE_AREA(E(p), FALSE); }
 
 uint32_t side(H p) { return PED::GET_PED_RELATIONSHIP_GROUP_HASH(E(p)); }
+uint32_t sideGuarded(H p) {
+    constexpr uint64_t kGetGroup = 0x9D26A0FB82422FB7ull;  // GET_PED_RELATIONSHIP_GROUP_HASH
+    if (!p.valid() || !nativeUsable(kGetGroup)) return 0;
+    __try {
+        return PED::GET_PED_RELATIONSHIP_GROUP_HASH(E(p));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kGetGroup, "GET_PED_RELATIONSHIP_GROUP_HASH");
+        return 0;
+    }
+}
 void setSide(H p, uint32_t s) { PED::SET_PED_RELATIONSHIP_GROUP_HASH(E(p), s); }
 void setHomeSide(H p, uint32_t s) { PED::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(E(p), s); }
 // The ped's law flags (RDR2's CLawBehavior: IsLaw, IsCop, CanReportSpottedPlayers, IsGuard, IsPolice, ... as bits),
@@ -556,7 +577,8 @@ H pedInSeat(H v, int seat) { return Hd(VEHICLE::GET_PED_IN_VEHICLE_SEAT(E(v), se
 namespace blips {
 namespace {
 constexpr uint64_t kAddForCoords = 0x09692FFDAAB262ACull, kSetAttached = 0x62918CED7CBC0752ull,
-                   kSetSprite = 0xF812ADA38B08B2CDull, kRemove = 0xB8555AB50D3C3625ull, kExists = 0xBF7F4C4E327D05E8ull;
+                   kSetSprite = 0xF812ADA38B08B2CDull, kRemove = 0xB8555AB50D3C3625ull, kExists = 0xBF7F4C4E327D05E8ull,
+                   kSetScale = 0x84D05DA82C78BBE9ull;  // optional: one extra blip size
 constexpr uint32_t kAttachHash = 0x48C76438u;  // the hash the game's scripts pass to _BLIP_SET_ATTACHED_ENTITY
 }  // namespace
 bool available() {
@@ -589,6 +611,55 @@ void remove(int& blip) {
     alignas(16) uint64_t cell[2] = {uint64_t(uint32_t(blip)), 0};
     HUD::REMOVE_BLIP(Any(reinterpret_cast<uintptr_t>(cell)));
     blip = 0;
+}
+// Guarded copies: one fault turns that native off for the session, with one log line.
+// A SET_BLIP_SCALE fault only turns off "bigger blips" (setScaleGuarded checks its own flag); it doesn't stop the blips.
+bool guardOff() { return !nativeUsable(kAddForCoords) || !nativeUsable(kExists) || !nativeUsable(kRemove); }
+int addGuarded(Vec3 at, uint32_t style) {
+    if (!nativeUsable(kAddForCoords)) return 0;
+    __try {
+        return addAt(at, style);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kAddForCoords, "BLIP_ADD_FOR_COORDS");
+        return 0;
+    }
+}
+bool existsGuarded(int blip) {
+    if (!nativeUsable(kExists)) return false;
+    __try {
+        return exists(blip);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kExists, "DOES_BLIP_EXIST");
+        return false;
+    }
+}
+void removeGuarded(int& blip) {
+    if (!nativeUsable(kRemove)) { blip = 0; return; }
+    __try {
+        remove(blip);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kRemove, "REMOVE_BLIP");
+        blip = 0;
+    }
+}
+bool setScaleGuarded(int blip, float scale) {
+    if (!nativeUsable(kSetScale)) return false;
+    __try {
+        return setScale(blip, scale);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSetScale, "SET_BLIP_SCALE");
+        return false;
+    }
+}
+bool setColourGuarded(int blip, uint32_t colour) {
+    constexpr uint64_t kOverrideColour = 0xB8122E322D15FD34ull;  // _BLIP_OVERRIDE_COLOUR(blip, on, colour)
+    if (!blip || !nativeUsable(kOverrideColour)) return false;
+    __try {
+        return vh::invoke<BOOL>(kOverrideColour, blip, TRUE, int(colour)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kOverrideColour, "_BLIP_OVERRIDE_COLOUR");
+        return false;
+    }
 }
 }  // namespace blips
 
