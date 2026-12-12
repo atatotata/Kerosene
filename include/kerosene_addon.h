@@ -176,6 +176,11 @@ typedef struct KeroSpawnQuery {
     KeroVec3 centre;
     float min_radius, max_radius;
     KeroHandle enemy;    /* near_cover / out_of_sight reference; all zero means the player */
+    /* Appended (ABI 1.2, minor stays 2): older addons have a shorter struct and get the defaults below. Only read
+     * when query->size covers the field; Kerosene checks the size before reading. */
+    uint32_t seed;           /* 0 = Kerosene picks a rotating per-addon value; otherwise the search start */
+    float min_separation;    /* 0 = default 2.0 m: reject a point this close to a recent result of this addon */
+    float avoid_player;      /* 0 = default 5.0 m: reject a point this close to the player */
 } KeroSpawnQuery;
 
 enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
