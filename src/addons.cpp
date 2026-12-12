@@ -2252,6 +2252,449 @@ float KEROSENE_CALL api_entity_height_above_ground(void* ctx, KeroHandle entity)
     return engine::entity::heightAboveGround(e);
 }
 
+// ---- Transport (ABI 1.2, minor stays 2) -------------------------------------------------------
+
+// Known places, loaded once from data\mapmarkers.txt and data\locations.txt. mapmarkers is
+// group|kind|x|y|type|name (type: Airport, Marina, Helipad, Station); locations is
+// id|x|y|z|region|district|category|flags|name|area. Neither file carries a heading, so heading is 0.
+struct Place {
+    uint32_t kind = 0;
+    engine::Vec3 pos{};
+    float heading = 0.f;
+    char name[48] = {};
+};
+static std::vector<Place> g_places;
+static bool g_placesLoaded = false;
+
+static uint32_t placeKindFromMarker(const std::string& type) {
+    if (type == "Airport") return 0;
+    if (type == "Marina") return 1;
+    if (type == "Helipad") return 2;
+    if (type == "Station") return 3;
+    return 0xFFFFFFFFu;
+}
+static uint32_t placeKindFromLocation(const std::string& cat, const std::string& name) {
+    const std::string lc = util::lower(cat), ln = util::lower(name);
+    if (lc == "airport" || lc == "train station" || lc == "marina") {
+        if (lc == "airport") return 0;
+        if (lc == "marina") return 1;
+        return 3;
+    }
+    // This build's locations use broad categories ("Transport") and put the kind in the name.
+    if (ln.find("train station") != std::string::npos) return 3;
+    if (ln.find("marina") != std::string::npos) return 1;
+    if (ln.find("airport") != std::string::npos || ln.find("airfield") != std::string::npos) return 0;
+    return 0xFFFFFFFFu;
+}
+static void addPlace(const Place& p) {
+    // The two files overlap (e.g. an airport in both). Fold near-duplicates of the same kind.
+    for (const Place& q : g_places)
+        if (q.kind == p.kind && flatDistance(q.pos, p.pos) < 30.f) return;
+    g_places.push_back(p);
+}
+static void loadPlaces() {
+    if (g_placesLoaded) return;
+    g_placesLoaded = true;
+    for (const std::string& raw : util::readLines(util::dataDir() + L"mapmarkers.txt")) {
+        const std::string line = util::trim(raw);
+        if (line.empty() || line[0] == '#') continue;
+        const std::vector<std::string> p = util::split(line, '|');
+        if (p.size() < 6) continue;
+        const uint32_t kind = placeKindFromMarker(util::trim(p[4]));
+        if (kind == 0xFFFFFFFFu) continue;
+        Place place;
+        place.kind = kind;
+        place.pos = engine::Vec3{strtof(p[2].c_str(), nullptr), strtof(p[3].c_str(), nullptr), 0.f};
+        std::snprintf(place.name, sizeof(place.name), "%s", util::trim(p[5]).c_str());
+        addPlace(place);
+    }
+    for (const std::string& raw : util::readLines(util::dataDir() + L"locations.txt")) {
+        const std::string line = util::trim(raw);
+        if (line.empty() || line[0] == '#') continue;
+        const std::vector<std::string> p = util::split(line, '|');
+        if (p.size() < 9) continue;
+        const std::string name = util::trim(p[8]);
+        const uint32_t kind = placeKindFromLocation(util::trim(p[6]), name);
+        if (kind == 0xFFFFFFFFu) continue;
+        Place place;
+        place.kind = kind;
+        place.pos = engine::Vec3{strtof(p[1].c_str(), nullptr), strtof(p[2].c_str(), nullptr),
+                                 strtof(p[3].c_str(), nullptr)};
+        std::snprintf(place.name, sizeof(place.name), "%s", name.c_str());
+        addPlace(place);
+    }
+    util::log("world: places: %zu airports/marinas/helipads/stations cached", g_places.size());
+}
+
+int32_t KEROSENE_CALL api_places_near(void* ctx, uint32_t kind, KeroVec3 from, float max_d, KeroPlace* out,
+                                      uint32_t cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || !cap || !(max_d > 0.f)) return KEROSENE_BAD_ARG;
+    loadPlaces();
+    engine::Handle player = engine::world::player();
+    engine::Vec3 ref = toVec(from);
+    if (!haveShape(from) && engine::entity::exists(player)) ref = engine::entity::position(player);
+    const bool worker = jobs::onWorker();
+    std::vector<std::pair<float, const Place*>> found;
+    for (const Place& p : g_places) {
+        if (p.kind != kind) continue;
+        const float d = flatDistance(p.pos, ref);
+        if (d > max_d) continue;
+        found.push_back({d, &p});
+    }
+    std::sort(found.begin(), found.end(),
+              [](const std::pair<float, const Place*>& x, const std::pair<float, const Place*>& y) { return x.first < y.first; });
+    uint32_t n = 0;
+    for (const auto& f : found) {
+        if (n >= cap) break;
+        KeroPlace& o = out[n];
+        o.size = sizeof(KeroPlace);
+        o.kind = f.second->kind;
+        o.pos.x = f.second->pos.x;
+        o.pos.y = f.second->pos.y;
+        o.pos.z = f.second->pos.z;
+        float gz = 0.f;
+        // groundZ is a game call: only run it on the worker fiber, otherwise z stays 0 (documented).
+        if (worker && engine::world::groundZ(f.second->pos, &gz)) o.pos.z = gz;
+        o.heading = f.second->heading;
+        std::snprintf(o.name, sizeof(o.name), "%s", f.second->name);
+        ++n;
+    }
+    return int32_t(n);
+}
+
+// A parachute item hash from data\weapons.txt, if this build names one ("parachute").
+static uint32_t parachuteHash() {
+    static bool looked = false;
+    static uint32_t hash = 0;
+    if (looked) return hash;
+    looked = true;
+    for (const std::string& raw : util::readLines(util::dataDir() + L"weapons.txt")) {
+        const std::string line = util::trim(raw);
+        if (line.empty() || line[0] == '#') continue;
+        if (util::lower(line).find("parachute") == std::string::npos) continue;
+        hash = uint32_t(strtoul(line.c_str(), nullptr, 16));
+        if (hash) {
+            util::log("world: parachute item hash %08X from data\\weapons.txt", hash);
+            return hash;
+        }
+    }
+    util::log("world: no parachute item in this build's weapons list; peds jump without one");
+    return 0;
+}
+
+static void logWaterSpawn(const char* method, const engine::Vec3& at, int rejects) {
+    static double win = -1e9;
+    static int lines = 0;
+    const double now = util::now();
+    if (now - win >= 1.0) { win = now; lines = 0; }
+    if (lines >= 4) return;
+    ++lines;
+    util::log("world: water spawn %s at %.1f %.1f %.1f; rejects: %d", method, at.x, at.y, at.z, rejects);
+}
+
+int32_t KEROSENE_CALL api_find_water_spawn(void* ctx, const KeroSpawnQuery* q, KeroVec3* out_pos, float* out_heading) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!q || !out_pos || q->size < kSpawnQueryV1Size) return KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    const SpawnExtras ex = spawnExtras(*q);
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 playerAt{};
+    const bool playerKnown = engine::entity::exists(player);
+    if (playerKnown) playerAt = engine::entity::position(player);
+    engine::Vec3 centre = toVec(q->centre);
+    if (!haveShape(q->centre) && playerKnown) centre = playerAt;
+    const float minR = std::max(0.5f, q->min_radius);
+    const float maxR = std::min(kMaxSpawnRadius, std::max(minR, q->max_radius > minR ? q->max_radius : minR + 15.f));
+    const uint32_t seed = spawnSeed(*a, ex);
+    const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
+    const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
+    int rejects = 0;
+    for (int i = 0; i < tries; ++i) {
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(i) * 2.39996323f;
+        const float radius = minR + (maxR - minR) * frac;
+        engine::Vec3 cand{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+        float gz = 0.f;
+        if (!engine::world::groundZ(cand, &gz)) { ++rejects; continue; }
+        float wh = 0.f;
+        if (!engine::world::waterHeight(cand, &wh) || !(wh > gz + 1.5f)) { ++rejects; continue; }
+        if ((q->flags & KEROSENE_SPAWN_OUT_OF_SIGHT) && playerKnown &&
+            !outOfPlayerSight(cand, engine::entity::position(player))) { ++rejects; continue; }
+        if (nearRemembered(*a, cand, ex.minSep)) { ++rejects; continue; }
+        if (playerKnown && flatDistance(cand, playerAt) < ex.avoidPlayer) { ++rejects; continue; }
+        cand.z = wh;
+        *out_pos = KeroVec3{cand.x, cand.y, cand.z};
+        if (out_heading) *out_heading = 0.f;
+        rememberSpawn(*a, cand);
+        logWaterSpawn("water", cand, rejects);
+        return KEROSENE_OK;
+    }
+    logWaterSpawn("none (no water in the ring)", centre, rejects);
+    return KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_find_shore(void* ctx, KeroVec3 from, KeroVec3 toward, float max_d, KeroVec3* out_land,
+                                     KeroVec3* out_water) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out_land || !out_water || !(max_d > 0.f)) return KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    engine::Handle player = engine::world::player();
+    engine::Vec3 fromAt = toVec(from);
+    if (!haveShape(from) && engine::entity::exists(player)) fromAt = engine::entity::position(player);
+    const engine::Vec3 towardAt = toVec(toward);
+    const float maxD = std::min(kMaxSpawnRadius, max_d);
+    bool found = false;
+    float best = -1.f;
+    engine::Vec3 bestLand{}, bestWater{};
+    for (int i = 0; i < 40; ++i) {
+        float frac = float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = float(i) * 2.39996323f;
+        const float radius = 3.f + (maxD - 3.f) * frac;
+        engine::Vec3 land{fromAt.x + std::cos(angle) * radius, fromAt.y + std::sin(angle) * radius, fromAt.z};
+        float gz = 0.f;
+        if (!engine::world::groundZ(land, &gz)) continue;
+        land.z = gz;
+        float wh = 0.f;
+        if (engine::world::waterHeight(land, &wh) && wh > gz + 1.5f) continue;  // this point is water, not land
+        // Look for water within 6 m of the land point; the closest hit is the approach point.
+        float waterBest = -1.f;
+        engine::Vec3 water{};
+        for (int k = 0; k < 8; ++k) {
+            const float a2 = float(k) * 0.78539816f;
+            engine::Vec3 probe{land.x + std::cos(a2) * 6.f, land.y + std::sin(a2) * 6.f, land.z};
+            float pwh = 0.f, pgz = 0.f;
+            if (!engine::world::waterHeight(probe, &pwh)) continue;
+            if (engine::world::groundZ(probe, &pgz) && !(pwh > pgz + 1.5f)) continue;
+            const float d = flatDistance(land, probe);
+            if (waterBest < 0.f || d < waterBest) { waterBest = d; water = probe; water.z = pwh; }
+        }
+        if (waterBest < 0.f) continue;
+        const float score = towardAt.x == 0.f && towardAt.y == 0.f ? radius : flatDistance(land, towardAt);
+        if (!found || score < best) { found = true; best = score; bestLand = land; bestWater = water; }
+    }
+    if (!found) return KEROSENE_ERROR;
+    *out_land = KeroVec3{bestLand.x, bestLand.y, bestLand.z};
+    *out_water = KeroVec3{bestWater.x, bestWater.y, bestWater.z};
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                          uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                          uint32_t peds_cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
+    if (!out_peds) peds_cap = 0;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
+    const uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    if (!engine::vehicle::isBoat(key)) {
+        util::log("world: spawn_boat_crew: 0x%016llX is not a boat", (unsigned long long)key);
+        return KEROSENE_BAD_ARG;
+    }
+    if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
+        limitReached(*a, "world vehicles");
+        return KEROSENE_LIMIT;
+    }
+    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    if (!game::loadModel(key, 5000)) {
+        util::log("world: spawn_boat_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        return KEROSENE_ERROR;
+    }
+    // No collision wait and no ground snap: a boat sits on the water surface, 0.3 m above it.
+    engine::Vec3 spawnAt = toVec(at);
+    float water = 0.f;
+    spawnAt.z = engine::world::waterHeight(spawnAt, &water) ? water + 0.3f : at.z + 0.3f;
+    Vehicle v;
+    const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
+    game::releaseModel(key);
+    if (!spawned) {
+        util::log("world: spawn_boat_crew: the game made no boat for 0x%016llX at %.1f %.1f %.1f",
+                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        return KEROSENE_ERROR;
+    }
+    const engine::Handle vh = toHandle(v);
+    engine::vehicle::missionEntity(vh);
+    engine::vehicle::engineOn(vh);
+    a->world.vehicles.push_back(vh);
+    if (out_vehicle) *out_vehicle = toKeroHandle(vh);
+    util::log("world: spawn_boat_crew 0x%016llX at %.1f %.1f %.1f (heading %.1f)", (unsigned long long)key,
+              spawnAt.x, spawnAt.y, spawnAt.z, double(heading));
+    const uint64_t crewModel = resolveModel(category);
+    int32_t made = 0;
+    for (uint32_t i = 0; i < crew && i < peds_cap; ++i) {
+        engine::Handle ph;
+        engine::Vec3 spot = spawnAt;
+        spot.x += 0.5f * float(i + 1);
+        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
+        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : int(i) - 1);
+        a->world.peds.push_back(ph);
+        out_peds[i] = toKeroHandle(ph);
+        ++made;
+    }
+    return made;
+}
+
+int32_t KEROSENE_CALL api_boat_drive_to(void* ctx, KeroHandle boat, KeroVec3 at, float speed, int32_t beach) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(boat);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
+    const engine::Handle driver = engine::vehicle::pedInSeat(v, -1);
+    if (!driver.valid()) return KEROSENE_ERROR;
+    if (beach) {
+        engine::vehicle::setBoatIgnoreLandProbes(v, true);
+        engine::vehicle::setBoatDisableAvoidance(v, true);
+    }
+    return engine::vehicle::taskBoatMission(driver, v, toVec(at), speed, 4, beach) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_boat_anchor(void* ctx, KeroHandle boat, int32_t on) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(boat);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    return engine::vehicle::setBoatAnchor(v, on != 0) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_parachute(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (engine::ped::inAnyVehicle(p)) {
+        const engine::Handle v = engine::ped::vehicleUsing(p);
+        if (!v.valid() || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+        engine::ped::leaveVehicle(p);
+    }
+    const uint32_t chute = parachuteHash();
+    if (chute && jobs::onWorker()) engine::ped::giveWeaponItemAmmo(p, chute, 1);
+    return engine::ped::parachute(p) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_parachute_state(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return -1;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p)) return -1;
+    return engine::ped::parachuteState(p);
+}
+
+int32_t KEROSENE_CALL api_spawn_train_crew(void* ctx, uint64_t model, KeroVec3 at, uint32_t crew, uint32_t category,
+                                           uint32_t flags, KeroHandle* out_train, KeroHandle* out_peds,
+                                           uint32_t peds_cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out_train) *out_train = KEROSENE_HANDLE_NONE;
+    if (!out_peds) peds_cap = 0;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (!(flags & 1u)) {
+        util::log("world: spawn_train_crew is experimental; pass flags & 1 to confirm");
+        return KEROSENE_ERROR;
+    }
+    if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
+    uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
+        limitReached(*a, "world vehicles");
+        return KEROSENE_LIMIT;
+    }
+    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    loadPlaces();
+    engine::Vec3 spot = toVec(at);
+    if (!haveShape(at)) {
+        // Nearest known station point to the player.
+        const engine::Handle player = engine::world::player();
+        const engine::Vec3 ref = engine::entity::exists(player) ? engine::entity::position(player) : engine::Vec3{};
+        float best = -1.f;
+        for (const Place& p : g_places) {
+            if (p.kind != 3) continue;
+            const float d = flatDistance(p.pos, ref);
+            if (best < 0.f || d < best) { best = d; spot = p.pos; }
+        }
+    }
+    if (!game::loadModel(key, 5000)) {
+        util::log("world: spawn_train_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        return KEROSENE_ERROR;
+    }
+    util::log("world: train step 1: create at %.1f %.1f %.1f", spot.x, spot.y, spot.z);
+    Vehicle v;
+    const bool spawned = game::createVehicle(key, toVector3(spot), 0.f, &v) && v.valid();
+    game::releaseModel(key);
+    if (!spawned) {
+        util::log("world: spawn_train_crew: the game made no train for 0x%016llX", (unsigned long long)key);
+        return KEROSENE_ERROR;
+    }
+    const engine::Handle th = toHandle(v);
+    engine::vehicle::missionEntity(th);
+    util::log("world: train step 2: SET_MISSION_TRAIN_COORDS");
+    engine::vehicle::setMissionTrainCoords(th, spot, 0.f);
+    util::log("world: train step 3: wait for _HAS_TRAIN_LOADED");
+    bool loaded = false;
+    for (int i = 0; i < 50 && !loaded; ++i) {
+        loaded = engine::vehicle::hasTrainLoaded(th);
+        if (!loaded) WAIT(100);
+    }
+    util::log("world: train step 4: _HAS_TRAIN_LOADED = %d", loaded ? 1 : 0);
+    if (!loaded) {
+        util::log("world: spawn_train_crew: the train never loaded; deleting it");
+        engine::vehicle::deleteMissionTrain(th);
+        return KEROSENE_ERROR;
+    }
+    util::log("world: train step 5: _IS_ENTITY_ON_TRAIN_TRACK");
+    const bool onTrack = engine::vehicle::isOnTrainTrack(th);
+    util::log("world: train step 6: _IS_ENTITY_ON_TRAIN_TRACK = %d", onTrack ? 1 : 0);
+    if (!onTrack) {
+        util::log("world: spawn_train_crew: the train is not on a track; deleting it");
+        engine::vehicle::deleteMissionTrain(th);
+        return KEROSENE_ERROR;
+    }
+    util::log("world: train step 7: SET_TRAIN_CRUISE_SPEED 10");
+    engine::vehicle::setTrainCruiseSpeed(th, 10.f);
+    util::log("world: train step 8: SET_TRAIN_SPEED 10");
+    engine::vehicle::setTrainSpeed(th, 10.f);
+    a->world.vehicles.push_back(th);
+    if (out_train) *out_train = toKeroHandle(th);
+    const uint64_t crewModel = resolveModel(category);
+    int32_t made = 0;
+    for (uint32_t i = 0; i < crew && i < peds_cap; ++i) {
+        engine::Handle ph;
+        engine::Vec3 seat = spot;
+        seat.x += 0.5f * float(i + 1);
+        if (!engine::assets::createPed(crewModel, seat, 0.f, &ph) || !ph.valid()) break;
+        engine::ped::putInVehicle(ph, th, i == 0 ? -1 : int(i) - 1);
+        a->world.peds.push_back(ph);
+        out_peds[i] = toKeroHandle(ph);
+        ++made;
+    }
+    return made;
+}
+
+int32_t KEROSENE_CALL api_train_speed(void* ctx, KeroHandle train, float speed) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle t = toEngineHandle(train);
+    if (!engine::entity::exists(t) || !ownsVehicle(*a, t)) return KEROSENE_BAD_HANDLE;
+    const float wanted = speed > 0.f ? speed : 0.f;
+    const bool ok = engine::vehicle::setTrainCruiseSpeed(t, wanted) && engine::vehicle::setTrainSpeed(t, wanted);
+    return ok ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -2452,6 +2895,16 @@ void fillApi(Addon& a) {
     t.air_task = api_air_task;
     t.ped_rappel = api_ped_rappel;
     t.entity_height_above_ground = api_entity_height_above_ground;
+    t.find_water_spawn = api_find_water_spawn;
+    t.find_shore = api_find_shore;
+    t.spawn_boat_crew = api_spawn_boat_crew;
+    t.boat_drive_to = api_boat_drive_to;
+    t.boat_anchor = api_boat_anchor;
+    t.ped_parachute = api_ped_parachute;
+    t.ped_parachute_state = api_ped_parachute_state;
+    t.places_near = api_places_near;
+    t.spawn_train_crew = api_spawn_train_crew;
+    t.train_speed = api_train_speed;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
