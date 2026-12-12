@@ -185,6 +185,22 @@ enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16 };
 
+/* vehicle_info: what a vehicle is and where. size = sizeof(KeroVehicleInfoV1); it may be read on any vehicle. */
+typedef struct KeroVehicleInfoV1 {
+    uint32_t size;          /* caller sets sizeof(KeroVehicleInfoV1) */
+    int32_t  exists;        /* 0/1 */
+    KeroVec3 pos;
+    float    heading;       /* degrees */
+    float    speed;         /* m/s */
+    float    health;        /* engine/body health, -1 if unknown */
+    KeroHandle driver;      /* seat -1, 0 if empty */
+    int32_t  occupants;     /* count seats -1..10 */
+    int32_t  frozen;        /* 0/1, -1 unknown */
+    int32_t  drive_task;    /* GET_SCRIPT_TASK_STATUS of the drive-to task: raw value, -1 unknown */
+} KeroVehicleInfoV1;
+
+enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
+
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
        KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64 };

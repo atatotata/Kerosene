@@ -63,6 +63,8 @@ bool collisionLoaded(Vec3 at);
 bool safeCoordForPed(Vec3 at, bool onGround, int flags, Vec3* out);       // GET_SAFE_COORD_FOR_PED
 bool closestVehicleNode(Vec3 at, Vec3* out, float* heading);              // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING
 bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* heading);
+int nthVehicleNodeIdWithHeading(Vec3 at, int nth, Vec3* out, float* heading);  // nth node's id; -1: none/off
+bool vehicleNodePosition(int id, Vec3* out);                              // GET_VEHICLE_NODE_POSITION
 int interiorFromCollision(Vec3 at);                                       // GET_INTERIOR_FROM_COLLISION
 bool sphereVisible(Vec3 at, float radius);                               // IS_SPHERE_VISIBLE
 // Is the player inside? Four probes: the interior id/room/scene natives (unverified in this game, so each one is
@@ -216,6 +218,15 @@ namespace vehicle {
 bool seatFree(Handle v, int seat);
 Handle pedInSeat(Handle v, int seat);
 bool driveTo(Handle v, Vec3 at, float speed, int style);  // TASK_VEHICLE_DRIVE_TO_COORD (fault-guarded)
+// Field-tested World API vehicle calls. All fault-guarded; a fault switches that native off for the session.
+bool prepare(Handle v);                                  // unfreeze + engine on (no wait)
+bool driveToEx(Handle v, Vec3 at, float speed, int style, float stopRange);  // TASK_VEHICLE_DRIVE_TO_COORD, -1 tail
+bool wander(Handle v, float speed, int style);           // TASK_VEHICLE_DRIVE_WANDER
+bool onGroundProperly(Handle v);                         // SET_VEHICLE_ON_GROUND_PROPERLY
+void missionEntity(Handle e);                            // SET_ENTITY_AS_MISSION_ENTITY
+int frozen(Handle v);                                    // _IS_ENTITY_FROZEN; -1 when unknown
+int driveTaskStatus(Handle driver);                      // raw GET_SCRIPT_TASK_STATUS of the drive-to task; -1 unknown
+int unload(Handle v, int flags);                         // TASK_LEAVE_VEHICLE on every occupant; ordered out, or -1
 }  // namespace vehicle
 
 // ---- the game's own map blips (minimap and pause map) ----------------------------------------

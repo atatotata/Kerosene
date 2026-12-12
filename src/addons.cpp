@@ -1107,6 +1107,9 @@ static bool ownsSide(const Addon& a, uint32_t side) {
 static bool ownsPed(const Addon& a, engine::Handle ped) {
     return std::find(a.world.peds.begin(), a.world.peds.end(), ped) != a.world.peds.end();
 }
+static bool ownsVehicle(const Addon& a, engine::Handle vehicle) {
+    return std::find(a.world.vehicles.begin(), a.world.vehicles.end(), vehicle) != a.world.vehicles.end();
+}
 static bool ownsBlip(const Addon& a, int32_t blip) {
     return std::find(a.world.blips.begin(), a.world.blips.end(), blip) != a.world.blips.end();
 }
@@ -1367,9 +1370,38 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
+    // Hardened spawn (World API contract): model first, collision at the spot (<= 1 s), ground snap, then settle the
+    // vehicle on the ground and mark it a mission entity so it does not despawn under the addon.
+    static double lastSpawnLog = 0;
+    const double spawnStarted = util::now();
+    if (!game::loadModel(key, 5000)) {
+        util::log("world: spawn_vehicle_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        return KEROSENE_ERROR;
+    }
+    engine::Vec3 spawnAt = toVec(at);
+    for (int i = 0; i < 10; ++i) {
+        if (engine::world::collisionLoaded(spawnAt)) break;
+        WAIT(100);
+    }
+    float groundZ = 0.f;
+    if (engine::world::groundZ(spawnAt, &groundZ)) spawnAt.z = groundZ + 0.05f;
     Vehicle v;
-    if (!game::createVehicle(key, toVector3(toVec(at)), heading, &v) || !v.valid()) return KEROSENE_ERROR;
+    const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
+    game::releaseModel(key);
+    if (!spawned) {
+        util::log("world: spawn_vehicle_crew: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f",
+                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        return KEROSENE_ERROR;
+    }
     const engine::Handle vh = toHandle(v);
+    engine::vehicle::missionEntity(vh);
+    engine::vehicle::onGroundProperly(vh);
+    const double nowSpawn = util::now();
+    if (nowSpawn - lastSpawnLog >= 2.0) {
+        lastSpawnLog = nowSpawn;
+        util::log("world: spawn_vehicle_crew 0x%016llX at %.1f %.1f %.1f (heading %.1f) in %.0f ms", (unsigned long long)key,
+                  spawnAt.x, spawnAt.y, spawnAt.z, double(heading), (nowSpawn - spawnStarted) * 1000.0);
+    }
     a->world.vehicles.push_back(vh);
     if (out_vehicle) *out_vehicle = toKeroHandle(vh);
     const uint64_t crewModel = resolveModel(category);
@@ -1568,6 +1600,260 @@ static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const Spa
               q.flags, r.ms, r.noCollision, r.noNode, r.roof, r.road, r.seen, r.noCover);
 }
 
+// ---- road nodes (World API vehicle extension) ---------------------------------------------------
+// Field-tested in game: the WITH_HEADING native first, then the nth-node ids
+// through GET_VEHICLE_NODE_POSITION, rejecting a node further than maxDist from `from`.
+static bool roadNodeNear(const engine::Vec3& from, float maxDist, engine::Vec3* out, float* heading) {
+    engine::Vec3 node{};
+    float hdg = 0.f;
+    if (engine::world::closestVehicleNode(from, &node, &hdg)) {
+        const float d = flatDistance(from, node);
+        if ((node.x != 0.f || node.y != 0.f) && std::isfinite(node.z) && d <= maxDist) {
+            *out = node;
+            if (heading) *heading = hdg;
+            return true;
+        }
+    }
+    float best = -1.f;
+    engine::Vec3 bestPos{};
+    float bestHdg = 0.f;
+    for (int nth = 1; nth <= 3; ++nth) {
+        engine::Vec3 pos{};
+        float h = 0.f;
+        const int id = engine::world::nthVehicleNodeIdWithHeading(from, nth, &pos, &h);
+        if (id <= 0) continue;
+        if (pos.x == 0.f && pos.y == 0.f && !engine::world::vehicleNodePosition(id, &pos)) continue;
+        if (pos.x == 0.f && pos.y == 0.f) continue;
+        const float d = flatDistance(from, pos);
+        if (d <= maxDist && (best < 0.f || d < best)) {
+            best = d;
+            bestPos = pos;
+            bestHdg = h;
+        }
+    }
+    if (best >= 0.f) {
+        *out = bestPos;
+        if (heading) *heading = bestHdg;
+        return true;
+    }
+    return false;
+}
+
+static const double kRoadSpawnBudget = 1.0;  // seconds of collision streaming, per call
+
+static bool findRoadSpawn(const KeroSpawnQuery& q, engine::Vec3* out, float* outHeading, SpawnTally* tally) {
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 playerAt{};
+    const bool playerKnown = engine::entity::exists(player);
+    if (playerKnown) playerAt = engine::entity::position(player);
+    engine::Vec3 centre = toVec(q.centre);
+    if (!haveShape(q.centre) && playerKnown) centre = playerAt;
+    const float minR = std::max(0.5f, q.min_radius);
+    const float maxR = std::min(kMaxSpawnRadius, std::max(minR, q.max_radius > minR ? q.max_radius : minR + 15.f));
+    const double started = util::now();
+    SpawnTally counts;
+    const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
+    for (int i = 0; i < tries; ++i) {
+        if (util::now() - started > kRoadSpawnBudget) { counts.budgetHit = true; break; }
+        const float angle = float(i) * 2.39996323f;
+        const float frac = float(i) * 0.61803399f - std::floor(float(i) * 0.61803399f);
+        const float radius = minR + (maxR - minR) * frac;
+        const engine::Vec3 cand{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+        bool loaded = false;
+        for (int wait = 0; wait < 10 && !loaded; ++wait) {
+            if (util::now() - started > kRoadSpawnBudget) { counts.budgetHit = true; break; }
+            loaded = engine::world::collisionLoaded(cand);
+            if (!loaded) WAIT(0);
+        }
+        if (counts.budgetHit) break;
+        if (!loaded) { ++counts.noCollision; continue; }
+        engine::Vec3 node{};
+        float heading = 0.f;
+        if (!roadNodeNear(cand, 25.f, &node, &heading)) { ++counts.noNode; continue; }
+        const float dCentre = flatDistance(centre, node);
+        if (dCentre < minR || dCentre > maxR) { ++counts.noNode; continue; }
+        if ((q.flags & KEROSENE_SPAWN_OUT_OF_SIGHT) && playerKnown &&
+            !outOfPlayerSight(node, engine::entity::position(player))) {
+            ++counts.seen;
+            continue;
+        }
+        *out = node;
+        if (outHeading) *outHeading = heading;
+        counts.ms = (util::now() - started) * 1000.0;
+        if (tally) *tally = counts;
+        return true;
+    }
+    // Nothing passed: the nearest node to the centre is still a road node, and better than nothing.
+    engine::Vec3 node{};
+    float heading = 0.f;
+    if (engine::world::closestVehicleNode(centre, &node, &heading)) {
+        *out = node;
+        if (outHeading) *outHeading = heading;
+        counts.ms = (util::now() - started) * 1000.0;
+        if (tally) *tally = counts;
+        return true;
+    }
+    float z = 0.f;
+    if (engine::world::groundZ(centre, &z)) centre.z = z;
+    *out = centre;
+    if (outHeading) *outHeading = 0.f;
+    counts.ms = (util::now() - started) * 1000.0;
+    if (tally) *tally = counts;
+    return false;
+}
+
+static void logRoadSpawn(const engine::Vec3& at, const SpawnTally& r) {
+    static double last = 0;
+    const double now = util::now();
+    if (now - last < 2.0) return;  // throttled like the spawn-point line
+    last = now;
+    util::log("world: road spawn %.1f %.1f %.1f in %.0f ms; rejects: collision %d, node %d, seen %d%s", at.x, at.y, at.z,
+              r.ms, r.noCollision, r.noNode, r.seen, r.budgetHit ? " (hit its 1 s budget)" : "");
+}
+
+// A road node between minD and maxD from `from`, in the direction of `toward`; the nearest node is the fallback.
+static bool roadNodeToward(const engine::Vec3& from, const engine::Vec3& toward, float minD, float maxD, engine::Vec3* out,
+                           float* heading) {
+    const float dx = toward.x - from.x, dy = toward.y - from.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.5f) return false;
+    const float mid = (minD + maxD) * 0.5f;
+    float bestScore = -1.f;
+    engine::Vec3 bestPos{};
+    float bestHdg = 0.f;
+    for (int i = 0; i < 5; ++i) {
+        const float d = minD + (maxD - minD) * float(i) / 4.f;
+        const engine::Vec3 wish{from.x + dx / len * d, from.y + dy / len * d, from.z};
+        engine::Vec3 node{};
+        float h = 0.f;
+        if (!roadNodeNear(wish, 25.f, &node, &h)) continue;
+        const float dn = flatDistance(from, node);
+        if (dn < minD || dn > maxD) continue;
+        const float score = std::fabs(dn - mid);
+        if (bestScore < 0.f || score < bestScore) {
+            bestScore = score;
+            bestPos = node;
+            bestHdg = h;
+        }
+    }
+    if (bestScore >= 0.f) {
+        *out = bestPos;
+        if (heading) *heading = bestHdg;
+        return true;
+    }
+    if (engine::world::closestVehicleNode(from, out, heading)) {
+        static double last = 0;
+        const double now = util::now();
+        if (now - last >= 2.0) {
+            last = now;
+            util::log("world: road node toward: no node in %.0f-%.0f m; using the nearest node instead", double(minD), double(maxD));
+        }
+        return true;
+    }
+    return false;
+}
+
+int32_t KEROSENE_CALL api_find_road_spawn(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos, float* out_heading) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!query || !out_pos || query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    engine::Vec3 at{};
+    float heading = 0.f;
+    SpawnTally tally;
+    const bool found = findRoadSpawn(*query, &at, &heading, &tally);
+    logRoadSpawn(at, tally);
+    out_pos->x = at.x;
+    out_pos->y = at.y;
+    out_pos->z = at.z;
+    if (out_heading) *out_heading = heading;
+    return found ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_road_node_toward(void* ctx, KeroVec3 from, KeroVec3 toward, float min_d, float max_d,
+                                           KeroVec3* out_pos, float* out_heading) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out_pos || !(min_d >= 0.f) || !(max_d > min_d)) return KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    engine::Vec3 at{};
+    float heading = 0.f;
+    if (!roadNodeToward(toVec(from), toVec(toward), min_d, max_d, &at, &heading)) return KEROSENE_ERROR;
+    out_pos->x = at.x;
+    out_pos->y = at.y;
+    out_pos->z = at.z;
+    if (out_heading) *out_heading = heading;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_vehicle_prepare(void* ctx, KeroHandle vehicle) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    return engine::vehicle::prepare(v) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_vehicle_drive_to_ex(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style,
+                                              float stop_range) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    if (!(speed > 0.f) || !(stop_range >= 0.f)) return KEROSENE_BAD_ARG;
+    return engine::vehicle::driveToEx(v, toVec(at), speed, style, stop_range) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_vehicle_wander(void* ctx, KeroHandle vehicle, float speed, int32_t style) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
+    return engine::vehicle::wander(v, speed, style) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_vehicle_info(void* ctx, KeroHandle vehicle, KeroVehicleInfoV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out) return KEROSENE_BAD_ARG;
+    if (out->size && out->size < sizeof(KeroVehicleInfoV1)) return KEROSENE_BAD_ARG;
+    const uint32_t size = out->size ? out->size : uint32_t(sizeof(KeroVehicleInfoV1));
+    KeroVehicleInfoV1 r{};
+    r.size = size;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v)) {
+        *out = r;  // exists = 0, everything else zero
+        return KEROSENE_BAD_HANDLE;
+    }
+    r.exists = 1;
+    const engine::Vec3 pos = engine::entity::position(v);
+    r.pos.x = pos.x;
+    r.pos.y = pos.y;
+    r.pos.z = pos.z;
+    r.heading = engine::entity::heading(v);
+    r.speed = engine::entity::speed(v);
+    r.health = float(engine::entity::health(v));
+    const engine::Handle driver = engine::vehicle::pedInSeat(v, -1);
+    r.driver = toKeroHandle(driver);
+    for (int seat = -1; seat <= 10; ++seat)
+        if (engine::vehicle::pedInSeat(v, seat).valid()) ++r.occupants;
+    r.frozen = engine::vehicle::frozen(v);
+    r.drive_task = driver.valid() ? engine::vehicle::driveTaskStatus(driver) : -1;
+    *out = r;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_vehicle_unload(void* ctx, KeroHandle vehicle, int32_t flags) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return -KEROSENE_BAD_HANDLE;
+    const int ordered = engine::vehicle::unload(v, flags);
+    if (ordered < 0) return -KEROSENE_ERROR;
+    return ordered;  // count ordered out (0 or more); any negative value is an error
+}
+
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -1736,6 +2022,13 @@ void fillApi(Addon& a) {
     t.player_side_relation = api_player_side_relation;
     t.ped_accuracy = api_ped_accuracy;
     t.blip_colour = api_blip_colour;
+    t.find_road_spawn = api_find_road_spawn;
+    t.road_node_toward = api_road_node_toward;
+    t.vehicle_prepare = api_vehicle_prepare;
+    t.vehicle_drive_to_ex = api_vehicle_drive_to_ex;
+    t.vehicle_wander = api_vehicle_wander;
+    t.vehicle_info = api_vehicle_info;
+    t.vehicle_unload = api_vehicle_unload;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

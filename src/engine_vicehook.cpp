@@ -328,6 +328,36 @@ bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* he
     if (heading) *heading = hdg[0];
     return true;
 }
+// GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING: the node's id (above 0) and its position/heading, or -1.
+int nthVehicleNodeIdWithHeading(Vec3 at, int nth, Vec3* out, float* heading) {
+    constexpr uint64_t kNth = 0x58088992BEEB1557ull;
+    if (!out || !nativeUsable(kNth)) return -1;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    __try {
+        const int id = vh::invoke<int>(kNth, toVector3(at), nth, pos, hdg, 1, 0.f, FALSE);
+        if (id <= 0) return -1;
+        out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+        if (heading) *heading = hdg[0];
+        return id;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kNth, "GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING");
+        return -1;
+    }
+}
+// GET_VEHICLE_NODE_POSITION: fills the position of a node id.
+bool vehicleNodePosition(int id, Vec3* out) {
+    constexpr uint64_t kNodePos = 0xDB211E0471728D00ull;
+    if (!out || id <= 0 || !nativeUsable(kNodePos)) return false;
+    alignas(16) float pos[4] = {};
+    __try {
+        vh::invoke<void>(kNodePos, id, pos);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kNodePos, "GET_VEHICLE_NODE_POSITION");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    return true;
+}
 int interiorFromCollision(Vec3 at) {
     constexpr uint64_t kInterior = 0xDE705969AFAB2E5Aull;  // GET_INTERIOR_FROM_COLLISION
     if (!nativeUsable(kInterior)) return 0;
@@ -615,6 +645,119 @@ bool driveTo(H v, Vec3 at, float speed, int style) {
         nativeFaulted(kDriveTo, "TASK_VEHICLE_DRIVE_TO_COORD");
         return false;
     }
+}
+namespace {
+// The 32-bit model hash the drive tasks want: joaat of the model name (the engine's keys are 64-bit Murmur hashes).
+uint32_t modelHash32(H v) {
+    const uint64_t key = game::modelOf(E(v));
+    const models::Model* m = models::find(models::VEHICLES, key);
+    const std::string name = m ? m->name : peds::nameOf(key);
+    return util::joaat(name.c_str());
+}
+constexpr uint64_t kFreezePos = 0x294E68AB82610485ull;      // FREEZE_ENTITY_POSITION
+constexpr uint64_t kEngineOn = 0x3465D18749B305EBull;       // SET_VEHICLE_ENGINE_ON
+constexpr uint64_t kDriveToCoord = 0x9A6288581D5D55D0ull;  // TASK_VEHICLE_DRIVE_TO_COORD
+constexpr uint64_t kDriveWander = 0x62CC82FFB7FEBD6Aull;   // TASK_VEHICLE_DRIVE_WANDER
+constexpr uint64_t kLeaveVehicle = 0x5B6F41FD2C24319Eull;  // TASK_LEAVE_VEHICLE
+constexpr uint64_t kOnGroundProperly = 0xFE1F80AD8D9CCCDAull;  // SET_VEHICLE_ON_GROUND_PROPERLY
+constexpr uint64_t kMissionEntity = 0xF7D1A79123E63D77ull;     // SET_ENTITY_AS_MISSION_ENTITY
+constexpr uint64_t kIsFrozen = 0xA848BFF0F7C2B682ull;          // _IS_ENTITY_FROZEN
+constexpr uint64_t kScriptTaskStatus = 0x79CD772A880E4147ull;  // GET_SCRIPT_TASK_STATUS
+}  // namespace
+bool prepare(H v) {
+    if (!entity::exists(v)) return false;
+    if (!!nativeUsable(kFreezePos)) {
+        __try {
+            vh::invoke<void>(kFreezePos, E(v), FALSE);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kFreezePos, "FREEZE_ENTITY_POSITION");
+        }
+    }
+    if (!!nativeUsable(kEngineOn)) {
+        __try {
+            vh::invoke<void>(kEngineOn, E(v), TRUE, TRUE, FALSE);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kEngineOn, "SET_VEHICLE_ENGINE_ON");
+        }
+    }
+    return true;
+}
+bool driveToEx(H v, Vec3 at, float speed, int style, float stopRange) {
+    if (!entity::exists(v) || !nativeUsable(kDriveToCoord)) return false;
+    const H driver = pedInSeat(v, -1);
+    if (!driver.valid()) return false;
+    const uint32_t mh = modelHash32(v);
+    __try {
+        vh::invoke<void>(kDriveToCoord, E(driver), E(v), toVector3(at), speed, 0, mh, style, stopRange, -1.f);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kDriveToCoord, "TASK_VEHICLE_DRIVE_TO_COORD");
+        return false;
+    }
+}
+bool wander(H v, float speed, int style) {
+    if (!entity::exists(v) || !nativeUsable(kDriveWander)) return false;
+    const H driver = pedInSeat(v, -1);
+    if (!driver.valid()) return false;
+    __try {
+        vh::invoke<void>(kDriveWander, E(driver), E(v), speed, uint32_t(style), FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kDriveWander, "TASK_VEHICLE_DRIVE_WANDER");
+        return false;
+    }
+}
+bool onGroundProperly(H v) {
+    if (!entity::exists(v) || !nativeUsable(kOnGroundProperly)) return false;
+    __try {
+        return vh::invoke<BOOL>(kOnGroundProperly, E(v), TRUE, 0, FALSE) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kOnGroundProperly, "SET_VEHICLE_ON_GROUND_PROPERLY");
+        return false;
+    }
+}
+void missionEntity(H e) {
+    if (!e.valid() || !nativeUsable(kMissionEntity)) return;
+    __try {
+        vh::invoke<void>(kMissionEntity, E(e), TRUE, TRUE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kMissionEntity, "SET_ENTITY_AS_MISSION_ENTITY");
+    }
+}
+int frozen(H v) {
+    if (!entity::exists(v) || !nativeUsable(kIsFrozen)) return -1;
+    __try {
+        return vh::invoke<BOOL>(kIsFrozen, E(v)) != FALSE ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kIsFrozen, "_IS_ENTITY_FROZEN");
+        return -1;
+    }
+}
+int driveTaskStatus(H driver) {
+    if (!driver.valid() || !nativeUsable(kScriptTaskStatus)) return -1;
+    const uint32_t task = util::joaat("TASK_VEHICLE_DRIVE_TO_COORD");
+    __try {
+        return vh::invoke<int>(kScriptTaskStatus, E(driver), task, FALSE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kScriptTaskStatus, "GET_SCRIPT_TASK_STATUS");
+        return -1;
+    }
+}
+int unload(H v, int flags) {
+    if (!entity::exists(v) || !nativeUsable(kLeaveVehicle)) return -1;
+    int ordered = 0;
+    for (int seat = -1; seat <= 10; ++seat) {
+        const H p = pedInSeat(v, seat);
+        if (!p.valid()) continue;
+        __try {
+            vh::invoke<void>(kLeaveVehicle, E(p), E(v), flags, Entity{}, Any(0), 0);
+            ++ordered;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kLeaveVehicle, "TASK_LEAVE_VEHICLE");
+            return -1;
+        }
+    }
+    return ordered;
 }
 }  // namespace vehicle
 
