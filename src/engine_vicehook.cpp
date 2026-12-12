@@ -275,6 +275,114 @@ Probe probe(Vec3 from, Vec3 to, H ignore, Vec3* hitAt, H* hitEntity) {
     if (hitAt) *hitAt = toVec3(at);
     if (hitEntity) *hitEntity = H{ent[0], ent[1]};
     return Probe::Hit;
+
+bool collisionLoaded(Vec3 at) {
+    constexpr uint64_t kRequest = 0x9D5FCC36F5C8DF0Eull;  // REQUEST_COLLISION_AT_COORD
+    constexpr uint64_t kLoaded = 0xEC63BA54940423B9ull;   // HAS_COLLISION_LOADED_AROUND_POSITION
+    if (!nativeUsable(kRequest) || !nativeUsable(kLoaded)) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kRequest, toVector3(at));
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kRequest, "REQUEST_COLLISION_AT_COORD");
+        return false;
+    }
+    KEROSENE_TRY {
+        return vh::invoke<BOOL>(kLoaded, toVector3(at)) != FALSE;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kLoaded, "HAS_COLLISION_LOADED_AROUND_POSITION");
+        return false;
+    }
+}
+bool safeCoordForPed(Vec3 at, bool onGround, int flags, Vec3* out) {
+    constexpr uint64_t kSafeCoord = 0x75BE663549E37178ull;  // GET_SAFE_COORD_FOR_PED
+    if (!out || !nativeUsable(kSafeCoord)) return false;
+    alignas(16) float cell[4] = {};
+    KEROSENE_TRY {
+        if (!vh::invoke<BOOL>(kSafeCoord, toVector3(at), onGround ? TRUE : FALSE, cell, flags)) return false;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kSafeCoord, "GET_SAFE_COORD_FOR_PED");
+        return false;
+    }
+    out->x = cell[0]; out->y = cell[1]; out->z = cell[2];
+    return true;
+}
+bool closestVehicleNode(Vec3 at, Vec3* out, float* heading) {
+    constexpr uint64_t kClosest = 0x34DBCCABDC3002B3ull;  // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING
+    if (!out || !nativeUsable(kClosest)) return false;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    KEROSENE_TRY {
+        if (!vh::invoke<BOOL>(kClosest, toVector3(at), pos, hdg, 1, 3.f, FALSE)) return false;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kClosest, "GET_CLOSEST_VEHICLE_NODE_WITH_HEADING");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    if (heading) *heading = hdg[0];
+    return true;
+}
+bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* heading) {
+    constexpr uint64_t kFavour = 0x9F9D0EB5D053DCA5ull;  // GET_NTH_CLOSEST_VEHICLE_NODE_FAVOUR_DIRECTION
+    if (!out || !nativeUsable(kFavour)) return false;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    KEROSENE_TRY {
+        if (!vh::invoke<BOOL>(kFavour, toVector3(at), toVector3(dir), nth, pos, hdg, 0)) return false;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kFavour, "GET_NTH_CLOSEST_VEHICLE_NODE_FAVOUR_DIRECTION");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    if (heading) *heading = hdg[0];
+    return true;
+}
+// GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING: the node's id (above 0) and its position/heading, or -1.
+int nthVehicleNodeIdWithHeading(Vec3 at, int nth, Vec3* out, float* heading) {
+    constexpr uint64_t kNth = 0x58088992BEEB1557ull;
+    if (!out || !nativeUsable(kNth)) return -1;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    KEROSENE_TRY {
+        const int id = vh::invoke<int>(kNth, toVector3(at), nth, pos, hdg, 1, 0.f, FALSE);
+        if (id <= 0) return -1;
+        out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+        if (heading) *heading = hdg[0];
+        return id;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kNth, "GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING");
+        return -1;
+    }
+}
+// GET_VEHICLE_NODE_POSITION: fills the position of a node id.
+bool vehicleNodePosition(int id, Vec3* out) {
+    constexpr uint64_t kNodePos = 0xDB211E0471728D00ull;
+    if (!out || id <= 0 || !nativeUsable(kNodePos)) return false;
+    alignas(16) float pos[4] = {};
+    KEROSENE_TRY {
+        vh::invoke<void>(kNodePos, id, pos);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kNodePos, "GET_VEHICLE_NODE_POSITION");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    return true;
+}
+int interiorFromCollision(Vec3 at) {
+    constexpr uint64_t kInterior = 0xDE705969AFAB2E5Aull;  // GET_INTERIOR_FROM_COLLISION
+    if (!nativeUsable(kInterior)) return 0;
+    KEROSENE_TRY {
+        return vh::invoke<int>(kInterior, toVector3(at));
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kInterior, "GET_INTERIOR_FROM_COLLISION");
+        return 0;
+    }
+}
+bool sphereVisible(Vec3 at, float radius) {
+    constexpr uint64_t kVisible = 0x05D67639D16BE4A0ull;  // IS_SPHERE_VISIBLE
+    if (!nativeUsable(kVisible)) return false;
+    KEROSENE_TRY {
+        return vh::invoke<BOOL>(kVisible, toVector3(at), radius) != FALSE;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kVisible, "IS_SPHERE_VISIBLE");
+        return false;
+    }
 }
 }  // namespace world
 
@@ -569,6 +677,133 @@ void fireBullet(Vec3 from, Vec3 to, int damage, uint32_t w, H owner) {
 namespace vehicle {
 bool seatFree(H v, int seat) { return VEHICLE::IS_VEHICLE_SEAT_FREE(E(v), seat) != FALSE; }
 H pedInSeat(H v, int seat) { return Hd(VEHICLE::GET_PED_IN_VEHICLE_SEAT(E(v), seat)); }
+bool driveTo(H v, Vec3 at, float speed, int style) {
+    constexpr uint64_t kDriveTo = 0x9A6288581D5D55D0ull;
+    if (!entity::exists(v) || !nativeUsable(kDriveTo)) return false;
+    H driver = pedInSeat(v, -1);
+    if (!driver.valid()) driver = world::player();
+    if (!driver.valid()) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kDriveTo, E(driver), E(v), toVector3(at), speed, 0, 0, style, 1.f, 0.f);
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kDriveTo, "TASK_VEHICLE_DRIVE_TO_COORD");
+        return false;
+    }
+}
+namespace {
+// The 32-bit model hash the drive tasks want: joaat of the model name (the engine's keys are 64-bit Murmur hashes).
+uint32_t modelHash32(H v) {
+    const uint64_t key = game::modelOf(E(v));
+    const models::Model* m = models::find(models::VEHICLES, key);
+    const std::string name = m ? m->name : peds::nameOf(key);
+    return util::joaat(name.c_str());
+}
+constexpr uint64_t kFreezePos = 0x294E68AB82610485ull;      // FREEZE_ENTITY_POSITION
+constexpr uint64_t kEngineOn = 0x3465D18749B305EBull;       // SET_VEHICLE_ENGINE_ON
+constexpr uint64_t kDriveToCoord = 0x9A6288581D5D55D0ull;  // TASK_VEHICLE_DRIVE_TO_COORD
+constexpr uint64_t kDriveWander = 0x62CC82FFB7FEBD6Aull;   // TASK_VEHICLE_DRIVE_WANDER
+constexpr uint64_t kLeaveVehicle = 0x5B6F41FD2C24319Eull;  // TASK_LEAVE_VEHICLE
+constexpr uint64_t kOnGroundProperly = 0xFE1F80AD8D9CCCDAull;  // SET_VEHICLE_ON_GROUND_PROPERLY
+constexpr uint64_t kMissionEntity = 0xF7D1A79123E63D77ull;     // SET_ENTITY_AS_MISSION_ENTITY
+constexpr uint64_t kIsFrozen = 0xA848BFF0F7C2B682ull;          // _IS_ENTITY_FROZEN
+constexpr uint64_t kScriptTaskStatus = 0x79CD772A880E4147ull;  // GET_SCRIPT_TASK_STATUS
+}  // namespace
+bool prepare(H v) {
+    if (!entity::exists(v)) return false;
+    if (!!nativeUsable(kFreezePos)) {
+        KEROSENE_TRY {
+            vh::invoke<void>(kFreezePos, E(v), FALSE);
+        } KEROSENE_EXCEPT {
+            nativeFaulted(kFreezePos, "FREEZE_ENTITY_POSITION");
+        }
+    }
+    if (!!nativeUsable(kEngineOn)) {
+        KEROSENE_TRY {
+            vh::invoke<void>(kEngineOn, E(v), TRUE, TRUE, FALSE);
+        } KEROSENE_EXCEPT {
+            nativeFaulted(kEngineOn, "SET_VEHICLE_ENGINE_ON");
+        }
+    }
+    return true;
+}
+bool driveToEx(H v, Vec3 at, float speed, int style, float stopRange) {
+    if (!entity::exists(v) || !nativeUsable(kDriveToCoord)) return false;
+    const H driver = pedInSeat(v, -1);
+    if (!driver.valid()) return false;
+    const uint32_t mh = modelHash32(v);
+    KEROSENE_TRY {
+        vh::invoke<void>(kDriveToCoord, E(driver), E(v), toVector3(at), speed, 0, mh, style, stopRange, -1.f);
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kDriveToCoord, "TASK_VEHICLE_DRIVE_TO_COORD");
+        return false;
+    }
+}
+bool wander(H v, float speed, int style) {
+    if (!entity::exists(v) || !nativeUsable(kDriveWander)) return false;
+    const H driver = pedInSeat(v, -1);
+    if (!driver.valid()) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kDriveWander, E(driver), E(v), speed, uint32_t(style), FALSE);
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kDriveWander, "TASK_VEHICLE_DRIVE_WANDER");
+        return false;
+    }
+}
+bool onGroundProperly(H v) {
+    if (!entity::exists(v) || !nativeUsable(kOnGroundProperly)) return false;
+    KEROSENE_TRY {
+        return vh::invoke<BOOL>(kOnGroundProperly, E(v), TRUE, 0, FALSE) != FALSE;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kOnGroundProperly, "SET_VEHICLE_ON_GROUND_PROPERLY");
+        return false;
+    }
+}
+void missionEntity(H e) {
+    if (!e.valid() || !nativeUsable(kMissionEntity)) return;
+    KEROSENE_TRY {
+        vh::invoke<void>(kMissionEntity, E(e), TRUE, TRUE);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kMissionEntity, "SET_ENTITY_AS_MISSION_ENTITY");
+    }
+}
+int frozen(H v) {
+    if (!entity::exists(v) || !nativeUsable(kIsFrozen)) return -1;
+    KEROSENE_TRY {
+        return vh::invoke<BOOL>(kIsFrozen, E(v)) != FALSE ? 1 : 0;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kIsFrozen, "_IS_ENTITY_FROZEN");
+        return -1;
+    }
+}
+int driveTaskStatus(H driver) {
+    if (!driver.valid() || !nativeUsable(kScriptTaskStatus)) return -1;
+    const uint32_t task = util::joaat("TASK_VEHICLE_DRIVE_TO_COORD");
+    KEROSENE_TRY {
+        return vh::invoke<int>(kScriptTaskStatus, E(driver), task, FALSE);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kScriptTaskStatus, "GET_SCRIPT_TASK_STATUS");
+        return -1;
+    }
+}
+int unload(H v, int flags) {
+    if (!entity::exists(v) || !nativeUsable(kLeaveVehicle)) return -1;
+    int ordered = 0;
+    for (int seat = -1; seat <= 10; ++seat) {
+        const H p = pedInSeat(v, seat);
+        if (!p.valid()) continue;
+        KEROSENE_TRY {
+            vh::invoke<void>(kLeaveVehicle, E(p), E(v), flags, Entity{}, Any(0), 0);
+            ++ordered;
+        } KEROSENE_EXCEPT {
+            nativeFaulted(kLeaveVehicle, "TASK_LEAVE_VEHICLE");
+            return -1;
+        }
+    }
+    return ordered;
+}
 }  // namespace vehicle
 
 // ---- map blips -------------------------------------------------------------------------------

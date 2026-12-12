@@ -1492,6 +1492,13 @@ Kerosene.
 | `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
 | `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
 | `blip_colour(blip, colour)` | UI | override the colour of one of your blips (`blip_colour_red`, a hash) |
+| `find_road_spawn(query, &pos, &heading)` | worker | a road node near the query centre, between `min_radius` and `max_radius`, obeying `OUT_OF_SIGHT` |
+| `road_node_toward(from, toward, min_d, max_d, &pos, &heading)` | worker | a road node `min_d..max_d` from `from` in the direction of `toward`; nearest node as fallback. `heading` may be `NULL` |
+| `vehicle_prepare(vehicle)` | UI | your vehicle: unfreeze and switch the engine on (it does not wait; wait 600 ms before driving) |
+| `vehicle_drive_to_ex(vehicle, at, speed, style, stop_range)` | UI | your vehicle: drive to `at` with a `KEROSENE_DRIVE_*` style and stop range |
+| `vehicle_wander(vehicle, speed, style)` | UI | your vehicle: wander |
+| `vehicle_info(vehicle, &info)` | UI | read-only on **any** vehicle: `KeroVehicleInfoV1` (exists, pos, heading, speed, health, driver, occupants, frozen, drive task status) |
+| `vehicle_unload(vehicle, flags)` | UI | your vehicle: order every occupant out; returns the number ordered out |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1500,6 +1507,17 @@ opaque 16-byte entity references (`KeroHandle`): compare and pass them back, nev
 Everything an addon creates is owned by it and is capped at **48 peds, 12 vehicles, 16 sides and 64 blips**. Over a
 cap the call returns `KEROSENE_LIMIT`. Owned peds, vehicles (occupants first), sides and blips are removed when the
 addon stops, is faulted off, or reloads. Spawns made outside a `post_job` worker return `KEROSENE_WRONG_FIBER`.
+
+**Vehicle commands.** `vehicle_drive_to_ex` and `vehicle_wander` need a driver in seat -1; they issue the task and
+return at once (`KEROSENE_BAD_HANDLE` when the vehicle is not yours, `KEROSENE_BAD_ARG` for a speed of 0 or less).
+`vehicle_prepare` unfreezes and starts the engine; give it about 600 ms before the drive order. The styles are
+`KEROSENE_DRIVE_NORMAL` (786603), `KEROSENE_DRIVE_RUSH` (1074528293) and `KEROSENE_DRIVE_AVOID` (6).
+`vehicle_unload` returns the number of occupants ordered out, **0 or more**; on an error it returns the
+`KEROSENE_*` code **negated**, so test for a negative value. `vehicle_info` sets `info.size = sizeof(KeroVehicleInfoV1)`
+before the call and works on any vehicle, not only yours. `spawn_vehicle_crew` keeps its signature and return value
+(crew made), but now loads the model (5 s), waits up to 1 s for collision at the spot, snaps to the ground, calls
+`SET_VEHICLE_ON_GROUND_PROPERLY` and makes the vehicle a mission entity; if the vehicle itself fails it returns
+`KEROSENE_ERROR` and `out_vehicle` is 0.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
 game where it is safe to stand: it requests collision and waits for it, then uses `GET_SAFE_COORD_FOR_PED` for foot or a
