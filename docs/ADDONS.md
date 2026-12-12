@@ -1520,14 +1520,24 @@ before the call and works on any vehicle, not only yours. `spawn_vehicle_crew` k
 `KEROSENE_ERROR` and `out_vehicle` is 0.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
-game where it is safe to stand: it requests collision and waits for it, then uses `GET_SAFE_COORD_FOR_PED` for foot or a
-vehicle node for road mode. The sample count grows with the ring: 12 at the old 80 m cap, up to 40 at the new **300 m**
-radius cap (`max_radius` is clamped to 300 m). Collision waits share a **0.8 s per-call budget**; when it runs out the
-search stops and falls back to a ground snap at the centre, and logs the budget hit. Flags reject points in the road
-(`AVOID_ROAD`), more than 6 m above or below the player or in a different interior (`AVOID_ROOF`), in the player's view
-(`OUT_OF_SIGHT`), or without something to hide behind within 3 m (`NEAR_COVER`). It also logs the method, elapsed time
-and rejection counts (one line per two seconds). `spawn_ped_placed` is `spawn_ped` with a query;
-`KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at `query->centre`.
+game where it is safe to stand: it requests collision once for the whole ring and waits at most two frames per
+candidate, then uses `GET_SAFE_COORD_FOR_PED` for foot or a vehicle node for road mode. A candidate whose ground Z
+already answers is accepted without waiting. The sample count grows with the ring: 12 at the old 80 m cap, up to 40
+at the new **300 m** radius cap (`max_radius` is clamped to 300 m). Collision waits share a **0.8 s per-call budget**
+(1 s for road spawns); when it runs out the search stops and falls back to a ring point at a rotated angle rather than
+the centre, so a burst of spawns does not stack. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above
+or below the player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without
+something to hide behind within 3 m (`NEAR_COVER`).
+
+`KeroSpawnQuery` appends three optional fields for spreading spawns; an older, shorter struct still works and gets
+the defaults. `seed` (0 = Kerosene rotates a per-addon counter) rotates the golden-angle start and radius fraction so
+identical queries do not try the same point or road node first. `min_separation` (0 = 2 m) rejects a point close to
+one of the addon's last 64 results; `avoid_player` (0 = 5 m) rejects a point close to the player. Both rejections
+count as `near` in the log. The log line names the method, the final `x y z`, the distance from the centre and from
+the player, elapsed time and rejection counts, up to four lines a second. `spawn_ped_placed` is `spawn_ped` with a
+query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at `query->centre`. When the
+search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge (still checked against the
+remembered points and the player) before creating the ped.
 
 **Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
 defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets
