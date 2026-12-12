@@ -163,8 +163,25 @@ enum { KEROSENE_PEDFLAG_PLAYER = 1, KEROSENE_PEDFLAG_BODYGUARD = 2, KEROSENE_PED
 /* Relationship levels, as SET_RELATIONSHIP_BETWEEN_GROUPS takes them. */
 enum { KEROSENE_REL_COMPANION = 0, KEROSENE_REL_RESPECT = 1, KEROSENE_REL_LIKE = 2,
        KEROSENE_REL_NEUTRAL = 3, KEROSENE_REL_DISLIKE = 4, KEROSENE_REL_HATE = 5 };
-/* Combat presets: hold position and fight, or advance on the target. */
-enum { KEROSENE_COMBAT_STAND = 0, KEROSENE_COMBAT_CHASE = 1 };
+/* Combat presets: hold position and fight, advance on the target, or use cover (hold / advance). */
+enum { KEROSENE_COMBAT_STAND = 0, KEROSENE_COMBAT_CHASE = 1,
+       KEROSENE_COMBAT_COVER_HOLD = 2,    /* cover on, Defensive movement, sphere defensive area at the ped */
+       KEROSENE_COMBAT_COVER_ADVANCE = 3  /* cover on, WillAdvance movement */ };
+
+/* A placement request for find_spawn_point / spawn_ped_placed (worker fiber). size = sizeof(KeroSpawnQuery). */
+typedef struct KeroSpawnQuery {
+    uint32_t size;
+    uint32_t mode;       /* KEROSENE_SPAWN_FOOT or KEROSENE_SPAWN_ROAD */
+    uint32_t flags;      /* KEROSENE_SPAWN_* below; KEROSENE_SPAWN_USE_PLACEMENT is for spawn_ped_placed */
+    KeroVec3 centre;
+    float min_radius, max_radius;
+    KeroHandle enemy;    /* near_cover / out_of_sight reference; all zero means the player */
+} KeroSpawnQuery;
+
+enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
+enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
+       KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
+       KEROSENE_SPAWN_USE_PLACEMENT = 16 };
 
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
@@ -330,6 +347,14 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* blip_remove)(void* ctx, int32_t blip);
 
     int32_t(KEROSENE_CALL* ped_leave_vehicle)(void* ctx, KeroHandle ped);
+
+    /* Placement (worker fiber). find_spawn_point samples rings around query->centre, asking the game for collision,
+     * pavement/road nodes, roofs, line of sight and cover; it falls back to a ground snap. Returns KEROSENE_OK and
+     * fills out, or KEROSENE_ERROR. spawn_ped_placed finds a point first when KEROSENE_SPAWN_USE_PLACEMENT is set,
+     * otherwise it spawns at query->centre (a null query means the player); it is spawn_ped with placement. */
+    int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
+    int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
+                                             KeroHandle* out);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
