@@ -605,7 +605,7 @@ typedef struct KeroSpawnQuery {
                               * handle when set, otherwise the player. Only read when the struct size covers it. */
 } KeroSpawnQuery;
 
-enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
+enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1, KEROSENE_SPAWN_WATER = 2 };
 enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16,
@@ -624,6 +624,19 @@ typedef struct KeroVehicleInfoV1 {
     int32_t  frozen;        /* 0/1, -1 unknown */
     int32_t  drive_task;    /* GET_SCRIPT_TASK_STATUS of the drive-to task: raw value, -1 unknown */
 } KeroVehicleInfoV1;
+
+/* places_near: a known airport, marina, helipad or train station. size = sizeof(KeroPlace). */
+typedef struct KeroPlace {
+    uint32_t size;          /* caller sets sizeof(KeroPlace) */
+    uint32_t kind;          /* 0 airport, 1 marina, 2 helipad, 3 train station */
+    KeroVec3 pos;
+    float heading;          /* 0 unless the data names a runway heading */
+    char name[48];
+} KeroPlace;
+
+/* The kind values places_near takes (order and values match the shipped Ped War 0.4.0 header). */
+enum { KEROSENE_PLACE_AIRPORT = 0, KEROSENE_PLACE_MARINA = 1, KEROSENE_PLACE_HELIPAD = 2,
+       KEROSENE_PLACE_STATION = 3 };
 
 enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
 
@@ -1117,7 +1130,8 @@ typedef struct KeroseneApiV1 {
 } KeroseneApiV1;
 
 /* Modes for air_task. */
-enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3 };
+enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3,
+       KEROSENE_AIR_LAND_RUNWAY = 4 };  /* planes only: TASK_PLANE_MISSION mission 20 to a runway point */
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInitFn)(const KeroseneApiV1* api);
