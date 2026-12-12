@@ -96,6 +96,7 @@ Open `ViceHook.log` (next to `ViceHook.dll`) and look for lines starting with `a
 ## Try the examples
 
 The Kerosene source has three example addons in `examples\`, and a test addon. Each folder has a `build.bat`: double-click it and it builds
+The Kerosene source has three example addons in `examples\`. Each folder has a `build.bat`: double-click it and it builds
 the `.asi` next to it. You need the same as for building Kerosene: Visual Studio 2022 or newer (Community is free) or
 the Build Tools, with the **Desktop development with C++** workload. Then install the `.asi` as above.
 
@@ -131,6 +132,9 @@ the Build Tools, with the **Desktop development with C++** workload. Then instal
   addon as services, an event and an interface, with a header (`wallet.h`) for the addons that use it. Bounties needs
   Wallet (`KEROSENE_ADDON_REQUIRES`): lose the police and it pays you through Wallet, *Buy a Snack* spends. Switch
   Wallet off and Bounties stops with it; take `Wallet.asi` out and Bounties waits and says why.
+- **World Addon** (`examples\world-addon`, builds `WorldAddon.asi`): the World API in a few calls. **List Nearby Peds**
+  counts the peds within 40 m (alive, animals, armed) with `peds_near` and `ped_info`; **Spawn Guard** posts a job and
+  spawns one gang guard next to you. It feature-detects the calls, so it refuses to start on an older Kerosene.
 
 ## Make your first addon
 
@@ -1464,6 +1468,38 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
+### World API (ABI 1.2)
+
+A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. Every call takes
+`ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
+instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
+Kerosene.
+
+| Call | Fiber | |
+|---|---|---|
+| `player_pos`, `wanted_get`, `wanted_clear` | UI | where the player is; the wanted level; clear it |
+| `peds_near(pos, radius, out, cap)` | UI | peds near a point (an all-zero `pos` means the player), nearest first |
+| `ped_info(ped, &info)` | UI | alive, health, position, human/animal, vehicle, side, home side, category, flags |
+| `side_create(name)` | UI | a relationship group (side) hash of your own |
+| `side_relation(a, b, level)` | UI | set how two of *your* sides feel (0 Companion .. 5 Hate) |
+| `ped_set_side`, `ped_get_side` | UI | put a ped on one of your sides; read any ped's side |
+| `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, stand or chase combat preset |
+| `ped_arm_set(ped, set)` | UI | give one of Kerosene's weapon sets (`giveWeaponSet` index) |
+| `spawn_ped`, `spawn_vehicle_crew`, `despawn` | worker | make and remove your own peds and vehicles: call from `post_job` |
+| `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
+| `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
+
+`spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
+`spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
+opaque 16-byte entity references (`KeroHandle`): compare and pass them back, never store them across a reload.
+
+Everything an addon creates is owned by it and is capped at **48 peds, 12 vehicles, 16 sides and 64 blips**. Over a
+cap the call returns `KEROSENE_LIMIT`. Owned peds, vehicles (occupants first), sides and blips are removed when the
+addon stops, is faulted off, or reloads. Spawns made outside a `post_job` worker return `KEROSENE_WRONG_FIBER`.
+
+**Sides are the safety rule.** `side_relation` only accepts two sides returned by your own `side_create`. A game-owned
+group (`CIVMALE`, `COP`, a gang …) is refused with `KEROSENE_BAD_ARG`: those groups are shared by the whole game, and
+changing them was suspected of a field crash. Give your peds a side of your own instead.
 
 ### Settings in settings.ini
 
