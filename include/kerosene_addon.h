@@ -525,6 +525,9 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* ped_release)(void* ctx, KeroHandle ped);
 } KeroseneApiV1;
 
+/* Modes for air_task. */
+enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3 };
+
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInitFn)(const KeroseneApiV1* api);
 typedef void(KEROSENE_CALL* KeroseneAddonShutdownFn)(void);
