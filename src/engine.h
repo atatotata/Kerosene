@@ -132,6 +132,7 @@ float heading(Handle e);                            // the game's own unit (radi
 void setHeading(Handle e, float h);
 Vec3 offset(Handle e, float right, float forward, float up);  // a point relative to the entity
 float speed(Handle e);                              // m/s
+float heightAboveGround(Handle e);                  // GET_ENTITY_HEIGHT_ABOVE_GROUND; -1 when it faults
 bool inAir(Handle e);
 int health(Handle e);
 int maxHealth(Handle e);
@@ -179,6 +180,14 @@ void resistKnockdown(Handle p);                     // bullet hits and bumps don
 void giveWeaponSet(Handle p, int index);            // the game's loadouts, see weaponSetNames()
 const char* const* weaponSetNames();
 int weaponSetCount();
+bool hasWeapon(Handle p, uint32_t hash);            // guarded HAS_PED_GOT_WEAPON
+uint32_t heldWeapon(Handle p);                      // guarded _GET_PED_CURRENT_HELD_WEAPON; 0 if it faults
+bool setCurrentWeapon(Handle p, uint32_t hash);     // guarded SET_CURRENT_PED_WEAPON
+void setCombatAbility(Handle p, int ability);       // guarded SET_PED_COMBAT_ABILITY
+void setCombatRange(Handle p, int range);           // guarded SET_PED_COMBAT_RANGE
+bool giveWeaponItem(Handle p, uint32_t hash);       // worker fiber only: item-async give with ammo, may wait
+bool giveWeaponItemAmmo(Handle p, uint32_t hash, int ammo);  // worker fiber only: same, with a count
+bool rappelFromHeli(Handle p);                      // TASK_RAPPEL_FROM_HELI(ped, 10.0) (fault-guarded)
 
 // Tasks
 void clearTasks(Handle p, bool immediately);
@@ -252,6 +261,17 @@ void missionEntity(Handle e);                            // SET_ENTITY_AS_MISSIO
 int frozen(Handle v);                                    // _IS_ENTITY_FROZEN; -1 when unknown
 int driveTaskStatus(Handle driver);                      // raw GET_SCRIPT_TASK_STATUS of the drive-to task; -1 unknown
 int unload(Handle v, int flags);                         // TASK_LEAVE_VEHICLE on every occupant; ordered out, or -1
+// Aircraft (by model key, from the model list and the mixed-category name list; not the running game).
+enum class AirKind : uint8_t { None, Heli, Plane };
+AirKind airKind(uint64_t modelKey);
+// The air calls. All fault-guarded; a fault switches that native off for the session.
+bool engineOn(Handle v);                                 // SET_VEHICLE_ENGINE_ON(v, TRUE, TRUE, FALSE)
+bool setVelocity(Handle v, Vec3 vel);                    // SET_ENTITY_VELOCITY
+bool taskHeliMission(Handle pilot, Handle v, Handle target, Vec3 at, int mission, float speed, float radius,
+                     float heading, int maxHeight, float minHeight);
+bool taskPlaneMission(Handle pilot, Handle v, Handle target, Vec3 at, int mission, float speed, float radius,
+                      int maxHeight);
+bool taskHeliChase(Handle pilot, Handle target, Vec3 offset);
 }  // namespace vehicle
 
 // ---- the game's own map blips (minimap and pause map) ----------------------------------------
