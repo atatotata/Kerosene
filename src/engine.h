@@ -150,6 +150,7 @@ bool inAnyVehicle(Handle p);                        // sitting in one now (IS_PE
 // Behaviour
 void ignoreEvents(Handle p);                        // no reacting to fear and shock events; keep our task
 void setAim(Handle p, int accuracy, int shootRate);
+bool setAccuracyGuarded(Handle p, int accuracy);    // SET_PED_ACCURACY 0-100, fault-guarded
 void setRagdoll(Handle p, bool allowed);            // from anything, the player's bumps included
 void resistKnockdown(Handle p);                     // bullet hits and bumps don't knock it over
 void giveWeaponSet(Handle p, int index);            // the game's loadouts, see weaponSetNames()
@@ -172,6 +173,7 @@ void clearDefensiveArea(Handle p);
 
 // Sides and groups
 uint32_t side(Handle p);                            // relationship group hash
+uint32_t sideGuarded(Handle p);                     // the same read, fault-guarded (0 when refused or off)
 void setSide(Handle p, uint32_t side);
 void setHomeSide(Handle p, uint32_t side);          // the group the game puts it back in (default: the model's own)
 void stripLaw(Handle p);                            // no police, guard or bounty role: it reports, arrests and chases no one
@@ -219,6 +221,14 @@ bool moveTo(int blip, Vec3 at);                     // SET_BLIP_COORDS (tested):
 bool exists(int blip);
 Vec3 position(int blip);
 void remove(int& blip);                             // and sets it to 0 (tested)
+// The same calls behind SEH, for callers that make many blips. A fault turns that native off for the session
+// (one log line) and the call returns as refused; guardOff() says any of the three has faulted.
+bool guardOff();
+int addGuarded(Vec3 at, uint32_t style);            // 0: refused, or off
+bool existsGuarded(int blip);                       // false when off
+void removeGuarded(int& blip);                      // sets it to 0; skipped (and zeroed) when remove is off
+bool setScaleGuarded(int blip, float scale);        // false: refused or off (an experimental blip size)
+bool setColourGuarded(int blip, uint32_t colour);   // _BLIP_OVERRIDE_COLOUR (0xB8122E322D15FD34); colour is a hash
 }  // namespace blips
 
 // ---- models (worker) -------------------------------------------------------------------------
