@@ -105,6 +105,19 @@ std::vector<H> vehiclesNear(H ped, int max) {
     return out;
 }
 bool groundZ(Vec3 at, float* z) { return game::groundZ(toVector3(at), z); }
+bool waterHeight(Vec3 at, float* surface) {
+    constexpr uint64_t kWaterHeight = 0xD77EC09603574DC0ull;  // GET_WATER_HEIGHT(Vector3, float* out)
+    if (!nativeUsable(kWaterHeight)) return false;
+    alignas(16) float cell[4] = {};
+    __try {
+        const bool ok = vh::invoke<BOOL>(kWaterHeight, toVector3(at), cell) != FALSE;
+        if (ok && surface) *surface = cell[0];
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kWaterHeight, "GET_WATER_HEIGHT");
+        return false;
+    }
+}
 // Interior natives: none of these has been confirmed in this game's SDK. Every call is individually guarded, and
 // a fault switches just that hash off for the session.
 namespace {
@@ -617,6 +630,38 @@ bool rappelFromHeli(H p) {
         return false;
     }
 }
+bool parachute(H p) {
+    constexpr uint64_t kTaskParachute = 0x68117E542D0E3AC3ull;  // TASK_PARACHUTE(Entity, BOOL, BOOL)
+    constexpr uint64_t kOpenParachute = 0xF4B8DDDEE91BD17Full;  // FORCE_PED_TO_OPEN_PARACHUTE(Entity)
+    if (!p.valid()) return false;
+    bool tasked = false;
+    if (nativeUsable(kTaskParachute)) {
+        __try {
+            vh::invoke<void>(kTaskParachute, E(p), TRUE, TRUE);
+            tasked = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kTaskParachute, "TASK_PARACHUTE");
+        }
+    }
+    if (nativeUsable(kOpenParachute)) {
+        __try {
+            vh::invoke<void>(kOpenParachute, E(p));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kOpenParachute, "FORCE_PED_TO_OPEN_PARACHUTE");
+        }
+    }
+    return tasked;
+}
+int parachuteState(H p) {
+    constexpr uint64_t kState = 0x833686498630267Dull;  // GET_PED_PARACHUTE_STATE(Entity)
+    if (!p.valid() || !nativeUsable(kState)) return -1;
+    __try {
+        return vh::invoke<int>(kState, E(p));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kState, "GET_PED_PARACHUTE_STATE");
+        return -1;
+    }
+}
 
 void clearTasks(H p, bool immediately) {
     if (immediately) TASK::CLEAR_PED_TASKS_IMMEDIATELY(E(p), FALSE, FALSE);
@@ -944,6 +989,127 @@ int unload(H v, int flags) {
         }
     }
     return ordered;
+}
+bool isBoat(uint64_t modelKey) {
+    constexpr uint64_t kIsBoat = 0xA48BC4EA86630383ull;  // IS_THIS_MODEL_A_BOAT
+    if (!modelKey || !nativeUsable(kIsBoat)) return false;
+    __try {
+        return vh::invoke<BOOL>(kIsBoat, static_cast<unsigned long long>(modelKey)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kIsBoat, "IS_THIS_MODEL_A_BOAT");
+        return false;
+    }
+}
+bool taskBoatMission(H driver, H boat, Vec3 at, float speed, int mission, int beach) {
+    constexpr uint64_t kBoatMission = 0xED8319C0EA379FECull;  // TASK_BOAT_MISSION
+    if (!driver.valid() || !boat.valid() || !nativeUsable(kBoatMission)) return false;
+    __try {
+        // driver, boat, no target vehicle/ped, destination, mission, speed, driving style, stop range, 0.
+        vh::invoke<void>(kBoatMission, E(driver), E(boat), Entity{}, Entity{}, toVector3(at), mission, speed,
+                         beach ? 786603 : 786603, 6.0f, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kBoatMission, "TASK_BOAT_MISSION");
+        return false;
+    }
+}
+bool setBoatAnchor(H v, bool on) {
+    constexpr uint64_t kAnchor = 0xFA46D9A65154FBB0ull;  // SET_BOAT_ANCHOR
+    if (!entity::exists(v) || !nativeUsable(kAnchor)) return false;
+    __try {
+        vh::invoke<void>(kAnchor, E(v), on ? TRUE : FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kAnchor, "SET_BOAT_ANCHOR");
+        return false;
+    }
+}
+bool setBoatIgnoreLandProbes(H v, bool on) {
+    constexpr uint64_t kIgnore = 0x5CFCF7E3AD0088EDull;  // SET_BOAT_IGNORE_LAND_PROBES
+    if (!entity::exists(v) || !nativeUsable(kIgnore)) return false;
+    __try {
+        vh::invoke<void>(kIgnore, E(v), on ? TRUE : FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kIgnore, "SET_BOAT_IGNORE_LAND_PROBES");
+        return false;
+    }
+}
+bool setBoatDisableAvoidance(H v, bool on) {
+    constexpr uint64_t kAvoid = 0xC680D1B468E61AB3ull;  // SET_BOAT_DISABLE_AVOIDANCE
+    if (!entity::exists(v) || !nativeUsable(kAvoid)) return false;
+    __try {
+        vh::invoke<void>(kAvoid, E(v), on ? TRUE : FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kAvoid, "SET_BOAT_DISABLE_AVOIDANCE");
+        return false;
+    }
+}
+bool setMissionTrainCoords(H t, Vec3 at, float heading) {
+    constexpr uint64_t kCoords = 0xADCBB200795B4854ull;  // SET_MISSION_TRAIN_COORDS(Entity, Vector3, float)
+    if (!entity::exists(t) || !nativeUsable(kCoords)) return false;
+    __try {
+        vh::invoke<void>(kCoords, E(t), toVector3(at), heading);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kCoords, "SET_MISSION_TRAIN_COORDS");
+        return false;
+    }
+}
+bool hasTrainLoaded(H t) {
+    constexpr uint64_t kLoaded = 0x2AF6DFA142C3B5D1ull;  // _HAS_TRAIN_LOADED
+    if (!entity::exists(t) || !nativeUsable(kLoaded)) return false;
+    __try {
+        return vh::invoke<BOOL>(kLoaded, E(t)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kLoaded, "_HAS_TRAIN_LOADED");
+        return false;
+    }
+}
+bool isOnTrainTrack(H e) {
+    constexpr uint64_t kOnTrack = 0x4B42F2AA7A8534F5ull;  // _IS_ENTITY_ON_TRAIN_TRACK
+    if (!entity::exists(e) || !nativeUsable(kOnTrack)) return false;
+    __try {
+        return vh::invoke<BOOL>(kOnTrack, E(e)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kOnTrack, "_IS_ENTITY_ON_TRAIN_TRACK");
+        return false;
+    }
+}
+bool setTrainSpeed(H t, float speed) {
+    constexpr uint64_t kSpeed = 0x0833504420459440ull;  // SET_TRAIN_SPEED
+    if (!entity::exists(t) || !nativeUsable(kSpeed)) return false;
+    __try {
+        vh::invoke<void>(kSpeed, E(t), speed);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSpeed, "SET_TRAIN_SPEED");
+        return false;
+    }
+}
+bool setTrainCruiseSpeed(H t, float speed) {
+    constexpr uint64_t kCruise = 0x169486C3FEFDE14Dull;  // SET_TRAIN_CRUISE_SPEED
+    if (!entity::exists(t) || !nativeUsable(kCruise)) return false;
+    __try {
+        vh::invoke<void>(kCruise, E(t), speed);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kCruise, "SET_TRAIN_CRUISE_SPEED");
+        return false;
+    }
+}
+bool deleteMissionTrain(H t) {
+    constexpr uint64_t kDelete = 0xF8174A8FF2C9CF04ull;  // DELETE_MISSION_TRAIN(Any: entity out cell)
+    if (!entity::exists(t) || !nativeUsable(kDelete)) return false;
+    alignas(16) uint64_t cell[2] = {t.a, t.b};
+    __try {
+        vh::invoke<void>(kDelete, cell);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kDelete, "DELETE_MISSION_TRAIN");
+        return false;
+    }
 }
 }  // namespace vehicle
 
