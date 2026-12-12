@@ -342,7 +342,8 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* despawn)(void* ctx, KeroHandle entity);  /* your own entities only */
     int32_t(KEROSENE_CALL* vehicle_drive_to)(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style);
 
-    /* Blips (UI fiber). sprite and colour are the game's hashes; colour is ignored when this build has no native. */
+    /* Blips (UI fiber). sprite and colour are the game's hashes; blip_attach leaves the style's own colour, and
+     * blip_colour (appended below) overrides it. */
     int32_t(KEROSENE_CALL* blip_attach)(void* ctx, KeroHandle entity, uint32_t sprite, uint32_t colour);
     int32_t(KEROSENE_CALL* blip_remove)(void* ctx, int32_t blip);
 
@@ -355,6 +356,22 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);
+
+    /* Sets the relation both ways between one of your own sides and the player's relationship group (UI fiber).
+     * `side` must have come from your own side_create: a game-owned or another addon's group is refused with
+     * KEROSENE_BAD_ARG and never written. Only your side and the player's group are touched. The owned->player
+     * relation is set back to KEROSENE_REL_NEUTRAL when the side is removed (that is, when the addon stops or is
+     * reloaded). `relation` is KEROSENE_REL_*. Returns KEROSENE_OK or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* player_side_relation)(void* ctx, uint32_t side, int32_t relation);
+
+    /* Accuracy 0-100 for one of your own peds (UI fiber), via a guarded SET_PED_ACCURACY. A ped the addon does
+     * not own, or one that is gone, gives KEROSENE_BAD_HANDLE; a value outside 0-100 gives KEROSENE_BAD_ARG. */
+    int32_t(KEROSENE_CALL* ped_accuracy)(void* ctx, KeroHandle ped, int32_t accuracy);
+
+    /* Overrides the colour of one of your blips (UI fiber); `colour` is the game's hash (blip_colour_red ...) and
+     * 0 is KEROSENE_BAD_ARG. Uses the guarded _BLIP_OVERRIDE_COLOUR (0xB8122E322D15FD34). KEROSENE_BAD_HANDLE for
+     * a blip the addon does not own. */
+    int32_t(KEROSENE_CALL* blip_colour)(void* ctx, int32_t blip, uint32_t colour);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);

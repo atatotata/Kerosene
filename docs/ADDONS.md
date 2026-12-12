@@ -363,13 +363,16 @@ Kerosene.
 | `ped_info(ped, &info)` | UI | alive, health, position, human/animal, vehicle, side, home side, category, flags |
 | `side_create(name)` | UI | a relationship group (side) hash of your own |
 | `side_relation(a, b, level)` | UI | set how two of *your* sides feel (0 Companion .. 5 Hate) |
+| `player_side_relation(side, level)` | UI | set how one of your sides and the player feel about each other, both ways |
 | `ped_set_side`, `ped_get_side` | UI | put a ped on one of your sides; read any ped's side |
+| `ped_accuracy(ped, accuracy)` | UI | accuracy 0-100 for one of your peds |
 | `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, combat preset (0 stand, 1 chase, 2 cover hold, 3 cover advance) |
 | `ped_arm_set(ped, set)` | UI | give one of Kerosene's weapon sets (`giveWeaponSet` index) |
 | `spawn_ped`, `spawn_vehicle_crew`, `despawn` | worker | make and remove your own peds and vehicles: call from `post_job` |
 | `find_spawn_point`, `spawn_ped_placed` | worker | place a ped or vehicle on pavement/road instead of mid-street or a roof |
 | `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
 | `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
+| `blip_colour(blip, colour)` | UI | override the colour of one of your blips (`blip_colour_red`, a hash) |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -379,13 +382,15 @@ Everything an addon creates is owned by it and is capped at **48 peds, 12 vehicl
 cap the call returns `KEROSENE_LIMIT`. Owned peds, vehicles (occupants first), sides and blips are removed when the
 addon stops, is faulted off, or reloads. Spawns made outside a `post_job` worker return `KEROSENE_WRONG_FIBER`.
 
-**Placement.** `find_spawn_point` samples up to 12 rings around `query->centre` (a zero centre means the player) and
-asks the game where it is safe to stand: it requests collision and waits for it, then uses `GET_SAFE_COORD_FOR_PED` for
-foot or a vehicle node for road mode. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above or below the
-player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without something to hide
-behind within 3 m (`NEAR_COVER`). It falls back to a ground snap at the centre, and logs the method and rejection counts
-(one line per two seconds). `spawn_ped_placed` is `spawn_ped` with a query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find
-a point first, otherwise it spawns at `query->centre`.
+**Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
+game where it is safe to stand: it requests collision and waits for it, then uses `GET_SAFE_COORD_FOR_PED` for foot or a
+vehicle node for road mode. The sample count grows with the ring: 12 at the old 80 m cap, up to 40 at the new **300 m**
+radius cap (`max_radius` is clamped to 300 m). Collision waits share a **0.8 s per-call budget**; when it runs out the
+search stops and falls back to a ground snap at the centre, and logs the budget hit. Flags reject points in the road
+(`AVOID_ROAD`), more than 6 m above or below the player or in a different interior (`AVOID_ROOF`), in the player's view
+(`OUT_OF_SIGHT`), or without something to hide behind within 3 m (`NEAR_COVER`). It also logs the method, elapsed time
+and rejection counts (one line per two seconds). `spawn_ped_placed` is `spawn_ped` with a query;
+`KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at `query->centre`.
 
 **Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
 defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets
@@ -395,6 +400,11 @@ game build.
 **Sides are the safety rule.** `side_relation` only accepts two sides returned by your own `side_create`. A game-owned
 group (`CIVMALE`, `COP`, a gang …) is refused with `KEROSENE_BAD_ARG`: those groups are shared by the whole game, and
 changing them was suspected of a field crash. Give your peds a side of your own instead.
+
+`player_side_relation` follows the same rule for the player: `side` must be one of yours, and only your side and the
+player's relationship group are written (both directions, so fights and help are mutual). `KEROSENE_BAD_ARG` when the
+side is not yours or the level is outside 0-5, `KEROSENE_BAD_HANDLE` when there is no player. When the side is removed
+(including when the addon stops or reloads) its relation to the player is set back to `KEROSENE_REL_NEUTRAL` (3).
 
 ### Settings in settings.ini
 
