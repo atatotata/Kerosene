@@ -1527,22 +1527,33 @@ at the new **300 m** radius cap (`max_radius` is clamped to 300 m). Collision wa
 (1 s for road spawns); when it runs out the search stops and falls back to a ring point at a rotated angle rather than
 the centre, so a burst of spawns does not stack. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above
 or below the player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without
-something to hide behind within 3 m (`NEAR_COVER`).
+something to hide behind within 3 m (`NEAR_COVER`, hard). `PREFER_COVER` (32, soft, foot only) instead scores up to six
+valid candidates: a candidate is covered when a chest-height (~1.0 m) line-of-sight probe toward `cover_from` hits
+something 0.5-4 m away, with partial credit when a second crouch-height (~0.5 m) probe hits within 4 m. The best covered
+candidate wins (`pavement+cover` in the log, with its cover distance and probes used); with none covered, `PREFER_COVER`
+returns the best normal candidate (`pavement (open)`) and never fails the query, while `NEAR_COVER` alone keeps its hard
+rejection. Placement probes have their own budget of twelve per query (six candidates, chest plus crouch), separate
+from the climb LOS throttle, are SEH-guarded, and share the session fault kill switch. Each addon keeps running covered
+and open result counters.
 
-`KeroSpawnQuery` appends three optional fields for spreading spawns; an older, shorter struct still works and gets
-the defaults. `seed` (0 = Kerosene rotates a per-addon counter) rotates the golden-angle start and radius fraction so
-identical queries do not try the same point or road node first. `min_separation` (0 = 2 m) rejects a point close to
-one of the addon's last 64 results; `avoid_player` (0 = 5 m) rejects a point close to the player. Both rejections
-count as `near` in the log. The log line names the method, the final `x y z`, the distance from the centre and from
-the player, elapsed time and rejection counts, up to four lines a second. `spawn_ped_placed` is `spawn_ped` with a
-query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at `query->centre`. When the
-search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge (still checked against the
-remembered points and the player) before creating the ped.
+`KeroSpawnQuery` appends four optional fields for spreading spawns and aiming cover; an older, shorter struct still
+works and gets the defaults, each field only read when its struct size covers it. `seed` (0 = Kerosene rotates a
+per-addon counter) rotates the golden-angle start and radius fraction so identical queries do not try the same point or
+road node first. `min_separation` (0 = 2 m) rejects a point close to one of the addon's last 64 results; `avoid_player`
+(0 = 5 m) rejects a point close to the player. Both rejections count as `near` in the log. `cover_from` is the point
+cover should face (for example the enemy area); a zero vector uses the `enemy` handle position when set, otherwise the
+player. The log line names the method, the final `x y z`, the distance from the centre and from
+the player, elapsed time, cover distance/probes and rejection counts, up to four lines a second. `spawn_ped_placed` is
+`spawn_ped` with a query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at
+`query->centre`. When the search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge (still
+checked against the remembered points and the player) before creating the ped.
 
 **Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
 defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets
-AlwaysFight or Stationary. The cover attribute and the sphere defensive area native are only signature-checked on this
-game build.
+AlwaysFight or Stationary. Cover use and AlwaysFight go through the build's own behaviour-flag table
+(`engine::combat::Flag::UseCover` -> 102 on build 1794606036, read from the executable and verified in game), as do the
+rest of the preset's flags; the sphere defensive area native is only signature-checked on this game build. The old extra
+`SET_PED_COMBAT_ATTRIBUTES(ped, 0)` used GTA V's `CanUseCover` id from a guide, which is not this game's id, and is gone.
 
 **Sides are the safety rule.** `side_relation` only accepts two sides returned by your own `side_create`. A game-owned
 group (`CIVMALE`, `COP`, a gang …) is refused with `KEROSENE_BAD_ARG`: those groups are shared by the whole game, and
