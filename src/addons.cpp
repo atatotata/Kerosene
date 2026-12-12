@@ -345,7 +345,13 @@ void worldCleanup(Addon& a) {
         engine::entity::remove(v);
     }
     a.world.vehicles.clear();
-    for (uint32_t s : a.world.sides) engine::ped::removeSide(s);
+    // A player relation set through player_side_relation goes back to neutral before the group is freed.
+    const engine::Handle player = engine::world::player();
+    const uint32_t playerGroup = engine::entity::exists(player) ? engine::ped::sideGuarded(player) : 0;
+    for (uint32_t s : a.world.sides) {
+        if (playerGroup) engine::ped::setSideRelation(s, playerGroup, KEROSENE_REL_NEUTRAL);
+        engine::ped::removeSide(s);
+    }
     a.world.sides.clear();
 }
 
@@ -1098,6 +1104,9 @@ static uint64_t resolveModel(uint64_t model) {
 static bool ownsSide(const Addon& a, uint32_t side) {
     return std::find(a.world.sides.begin(), a.world.sides.end(), side) != a.world.sides.end();
 }
+static bool ownsPed(const Addon& a, engine::Handle ped) {
+    return std::find(a.world.peds.begin(), a.world.peds.end(), ped) != a.world.peds.end();
+}
 static bool ownsBlip(const Addon& a, int32_t blip) {
     return std::find(a.world.blips.begin(), a.world.blips.end(), blip) != a.world.blips.end();
 }
@@ -1204,6 +1213,23 @@ int32_t KEROSENE_CALL api_side_relation(void* ctx, uint32_t a, uint32_t b, int32
     return engine::ped::setSideRelation(a, b, level) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
+int32_t KEROSENE_CALL api_player_side_relation(void* ctx, uint32_t side, int32_t relation) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (relation < KEROSENE_REL_COMPANION || relation > KEROSENE_REL_HATE) return KEROSENE_BAD_ARG;
+    // Only the caller's own side: game-owned and other addons' groups are never written.
+    if (!ownsSide(*a, side)) return KEROSENE_BAD_ARG;
+    const engine::Handle player = engine::world::player();
+    if (!engine::entity::exists(player)) return KEROSENE_BAD_HANDLE;
+    const uint32_t playerGroup = engine::ped::sideGuarded(player);
+    if (!playerGroup) return KEROSENE_ERROR;
+    if (playerGroup == side) return KEROSENE_BAD_ARG;
+    // Both directions, and only between the owned side and the player's group.
+    const bool toPlayer = engine::ped::setSideRelation(side, playerGroup, relation);
+    const bool toSide = engine::ped::setSideRelation(playerGroup, side, relation);
+    return (toPlayer && toSide) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
 int32_t KEROSENE_CALL api_ped_set_side(void* ctx, KeroHandle ped, uint32_t side) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -1290,6 +1316,17 @@ int32_t KEROSENE_CALL api_ped_arm_set(void* ctx, KeroHandle ped, int32_t set) {
     if (set < 0 || set >= engine::ped::weaponSetCount()) return KEROSENE_BAD_ARG;
     engine::ped::giveWeaponSet(p, set);
     return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_ped_accuracy(void* ctx, KeroHandle ped, int32_t accuracy) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (accuracy < 0 || accuracy > 100) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    // Only the addon's own peds: another addon's or a game ped is not ours to tune.
+    if (!ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    return engine::ped::setAccuracyGuarded(p, int(accuracy)) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float heading, KeroHandle* out) {  // (not in the table: upstream spawn_ped owns the name; see spawn_ped_placed)
@@ -1411,8 +1448,12 @@ static float flatDistance(const engine::Vec3& a, const engine::Vec3& b) {
 }
 // Samples rings around the centre. On success out is the point and method says which probe placed it. Failures fall
 // back to a ground snap at the centre (method "ground fallback") so a caller always gets somewhere reasonable.
+constexpr float kMaxSpawnRadius = 300.f;   // the largest radius a query may ask for
+constexpr double kSpawnBudget = 0.8;       // seconds one find_spawn_point may spend waiting for collision
 struct SpawnTally {
     int noCollision = 0, noNode = 0, roof = 0, road = 0, seen = 0, noCover = 0;
+    bool budgetHit = false;  // the per-call time budget stopped the collision waits
+    double ms = 0;           // time spent in the call
 };
 static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
                            SpawnTally* tally = nullptr) {
@@ -1423,7 +1464,8 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
     engine::Vec3 centre = toVec(q.centre);
     if (!haveShape(q.centre) && playerKnown) centre = playerAt;
     const float minR = std::max(0.5f, q.min_radius);
-    const float maxR = std::min(80.f, std::max(minR, q.max_radius > minR ? q.max_radius : minR + 15.f));
+    const float maxR = std::min(kMaxSpawnRadius, std::max(minR, q.max_radius > minR ? q.max_radius : minR + 15.f));
+    const double started = util::now();
     engine::Vec3 enemy = playerAt;
     if (q.enemy.a || q.enemy.b) {
         const engine::Handle e = toEngineHandle(q.enemy);
@@ -1434,8 +1476,10 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
     if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
     const bool road = q.mode == KEROSENE_SPAWN_ROAD;
     SpawnTally counts;
-    const int tries = 12;
+    // Samples scale with the ring: about one per 10 m of radius, 12 at the old 80 m cap, 40 at 300 m.
+    const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
     for (int i = 0; i < tries; ++i) {
+        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
         // Golden-angle ring: spreads samples without repeating an angle.
         const float angle = float(i) * 2.39996323f;
         const float frac = float(i) * 0.61803399f - std::floor(float(i) * 0.61803399f);
@@ -1444,9 +1488,11 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
 
         bool loaded = false;
         for (int wait = 0; wait < 6 && !loaded; ++wait) {
+            if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
             loaded = engine::world::collisionLoaded(cand);
             if (!loaded) WAIT(0);
         }
+        if (counts.budgetHit) break;
         if (!loaded) { ++counts.noCollision; continue; }
 
         engine::Vec3 snapped{};
@@ -1488,6 +1534,7 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
         }
         *out = cand;
         *method = road ? "road node" : "pavement";
+        counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
         return true;
     }
@@ -1502,18 +1549,23 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
         *out = centre;
         *method = "centre (no ground)";
     }
+    counts.ms = (util::now() - started) * 1000.0;
     if (tally) *tally = counts;
     return true;
 }
 static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const SpawnTally& r) {
+    // The budget line is never throttled: a hit is the one thing a caller should know about.
+    if (r.budgetHit)
+        util::log("world: spawn point search hit its %.0f ms budget after %.0f ms; falling back to the centre",
+                  kSpawnBudget * 1000.0, r.ms);
     static double last = 0;
     const double now = util::now();
     if (now - last < 2.0) return;  // throttled: one line per two seconds for all addons
     last = now;
-    util::log("world: spawn point %s for %s query (%.1f..%.1f m, flags %u); rejects: collision %d, node %d, roof %d, "
-              "road %d, seen %d, cover %d",
+    util::log("world: spawn point %s for %s query (%.1f..%.1f m, flags %u) in %.0f ms; rejects: collision %d, node %d, "
+              "roof %d, road %d, seen %d, cover %d",
               method, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius),
-              q.flags, r.noCollision, r.noNode, r.roof, r.road, r.seen, r.noCover);
+              q.flags, r.ms, r.noCollision, r.noNode, r.roof, r.road, r.seen, r.noCover);
 }
 
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
@@ -1597,6 +1649,14 @@ int32_t KEROSENE_CALL api_blip_remove(void* ctx, int32_t blip) {
     return KEROSENE_OK;
 }
 
+int32_t KEROSENE_CALL api_blip_colour(void* ctx, int32_t blip, uint32_t colour) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!colour) return KEROSENE_BAD_ARG;
+    if (!ownsBlip(*a, blip)) return KEROSENE_BAD_HANDLE;
+    return engine::blips::setColourGuarded(blip, colour) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
 void fillApi(Addon& a) {
     KeroseneApiV1& t = a.api;
     t = KeroseneApiV1{};
@@ -1673,6 +1733,9 @@ void fillApi(Addon& a) {
     t.ped_leave_vehicle = api_ped_leave_vehicle;
     t.find_spawn_point = api_find_spawn_point;
     t.spawn_ped_placed = api_spawn_ped_placed;
+    t.player_side_relation = api_player_side_relation;
+    t.ped_accuracy = api_ped_accuracy;
+    t.blip_colour = api_blip_colour;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
