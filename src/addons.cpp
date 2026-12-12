@@ -1319,18 +1319,39 @@ int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t pr
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
     if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
-    if (preset != KEROSENE_COMBAT_STAND && preset != KEROSENE_COMBAT_CHASE) return KEROSENE_BAD_ARG;
+    if (preset < KEROSENE_COMBAT_STAND || preset > KEROSENE_COMBAT_COVER_ADVANCE) return KEROSENE_BAD_ARG;
     using F = engine::combat::Flag;
+    const bool cover = preset == KEROSENE_COMBAT_COVER_HOLD || preset == KEROSENE_COMBAT_COVER_ADVANCE;
     engine::combat::Style s;
     s.ability = engine::combat::Ability::Professional;
-    s.movement = preset == KEROSENE_COMBAT_CHASE ? engine::combat::Movement::WillAdvance : engine::combat::Movement::Stationary;
     s.range = engine::combat::Range::Far;
     s.targetLoss = engine::combat::TargetLoss::NeverLoseTarget;
-    s.on = {F::AlwaysFight, F::DisableFleeFromCombat, F::DisableBulletReactions, F::DisableEntryReactions,
+    s.on = {F::DisableFleeFromCombat, F::DisableBulletReactions, F::DisableEntryReactions,
             F::CanFightArmedPedsWhenNotArmed};
-    s.off = {F::AlwaysFlee, F::CanBeOverwhelmed, F::CanCharge, F::UseCover};
-    if (preset == KEROSENE_COMBAT_CHASE) s.on.push_back(F::CanChaseTargetOnFoot);
+    s.off = {F::AlwaysFlee, F::CanBeOverwhelmed, F::CanCharge};
+    if (!cover) s.on.push_back(F::AlwaysFight);
+    if (preset == KEROSENE_COMBAT_STAND) {
+        s.movement = engine::combat::Movement::Stationary;
+        s.off.push_back(F::UseCover);
+    } else if (preset == KEROSENE_COMBAT_CHASE) {
+        s.movement = engine::combat::Movement::WillAdvance;
+        s.on.push_back(F::CanChaseTargetOnFoot);
+    } else {
+        // Cover presets: no AlwaysFight and no Stationary. Movement is Defensive (hold) or WillAdvance (advance).
+        s.movement = preset == KEROSENE_COMBAT_COVER_HOLD ? engine::combat::Movement::Defensive
+                                                          : engine::combat::Movement::WillAdvance;
+        s.on.push_back(F::UseCover);
+        if (preset == KEROSENE_COMBAT_COVER_HOLD) s.on.push_back(F::SwitchToAdvanceIfCantFindCover);
+        else s.on.push_back(F::CanChaseTargetOnFoot);
+    }
     engine::combat::apply(p, s);
+    if (cover) {
+        // GTA's CanUseCover combat attribute is 0; the attribute ids are not in this game's build table, so the id is
+        // the guide's, like the rest of the attribute table.
+        engine::combat::attribute(p, 0, true);
+        if (preset == KEROSENE_COMBAT_COVER_HOLD)
+            engine::combat::sphereDefensiveArea(p, engine::entity::position(p), 10.f, true, false, true);
+    }
     return KEROSENE_OK;
 }
 
@@ -1439,6 +1460,188 @@ int32_t KEROSENE_CALL api_ped_leave_vehicle(void* ctx, KeroHandle ped) {
     engine::ped::leaveVehicle(p);
     return KEROSENE_OK;
 }
+
+// ---- placement ---------------------------------------------------------------------------------
+// One tolerates a slow find: up to 6 frames of collision streaming per candidate. Nothing here waits beyond that.
+static bool outOfPlayerSight(const engine::Vec3& at, const engine::Vec3& eye) {
+    if (engine::world::sphereVisible(at, 1.5f)) return false;  // IS_SPHERE_VISIBLE true: they could see it
+    engine::world::ShapeResult los;
+    if (engine::world::losProbe(eye, at, &los) && los.hit) return true;  // a wall blocks the view
+    const engine::Vec3 cam = engine::screen::cameraPosition();
+    const float yaw = engine::screen::cameraYaw();
+    // cameraYaw: forward is (-sin yaw, cos yaw). Negative dot means behind the camera.
+    return (-std::sin(yaw)) * (at.x - cam.x) + std::cos(yaw) * (at.y - cam.y) < 0.f;
+}
+static bool coverWithin3m(const engine::Vec3& at, const engine::Vec3& enemy) {
+    engine::world::ShapeResult los;
+    const engine::Vec3 a{at.x, at.y, at.z + 1.2f}, b{enemy.x, enemy.y, enemy.z + 1.2f};
+    if (!engine::world::losProbe(a, b, &los) || !los.hit) return false;
+    return los.distance >= 0.f && los.distance <= 3.f;
+}
+static float flatDistance(const engine::Vec3& a, const engine::Vec3& b) {
+    const float dx = a.x - b.x, dy = a.y - b.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+// Samples rings around the centre. On success out is the point and method says which probe placed it. Failures fall
+// back to a ground snap at the centre (method "ground fallback") so a caller always gets somewhere reasonable.
+struct SpawnTally {
+    int noCollision = 0, noNode = 0, roof = 0, road = 0, seen = 0, noCover = 0;
+};
+static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
+                           SpawnTally* tally = nullptr) {
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 playerAt{};
+    const bool playerKnown = engine::entity::exists(player);
+    if (playerKnown) playerAt = engine::entity::position(player);
+    engine::Vec3 centre = toVec(q.centre);
+    if (!haveShape(q.centre) && playerKnown) centre = playerAt;
+    const float minR = std::max(0.5f, q.min_radius);
+    const float maxR = std::min(80.f, std::max(minR, q.max_radius > minR ? q.max_radius : minR + 15.f));
+    engine::Vec3 enemy = playerAt;
+    if (q.enemy.a || q.enemy.b) {
+        const engine::Handle e = toEngineHandle(q.enemy);
+        if (engine::entity::exists(e)) enemy = engine::entity::position(e);
+    }
+    const bool avoidRoof = (q.flags & KEROSENE_SPAWN_AVOID_ROOF) != 0;
+    engine::world::Inside insidePlayer;
+    if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
+    const bool road = q.mode == KEROSENE_SPAWN_ROAD;
+    SpawnTally counts;
+    const int tries = 12;
+    for (int i = 0; i < tries; ++i) {
+        // Golden-angle ring: spreads samples without repeating an angle.
+        const float angle = float(i) * 2.39996323f;
+        const float frac = float(i) * 0.61803399f - std::floor(float(i) * 0.61803399f);
+        const float radius = minR + (maxR - minR) * frac;
+        engine::Vec3 cand{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+
+        bool loaded = false;
+        for (int wait = 0; wait < 6 && !loaded; ++wait) {
+            loaded = engine::world::collisionLoaded(cand);
+            if (!loaded) WAIT(0);
+        }
+        if (!loaded) { ++counts.noCollision; continue; }
+
+        engine::Vec3 snapped{};
+        float heading = 0.f;
+        if (road) {
+            const engine::Vec3 dir{cand.x - centre.x, cand.y - centre.y, 0.f};
+            if (!engine::world::vehicleNodeFavourDirection(cand, dir, 1, &snapped, &heading) &&
+                !engine::world::closestVehicleNode(cand, &snapped, &heading)) {
+                ++counts.noNode;
+                continue;
+            }
+        } else {
+            if (!engine::world::safeCoordForPed(cand, true, 16, &snapped)) { ++counts.noNode; continue; }
+            if (q.flags & KEROSENE_SPAWN_AVOID_ROAD) {
+                engine::Vec3 node{};
+                if (engine::world::closestVehicleNode(snapped, &node, nullptr) && flatDistance(snapped, node) < 4.f) {
+                    ++counts.road;
+                    continue;
+                }
+            }
+        }
+        cand = snapped;
+
+        if (avoidRoof && playerKnown) {
+            if (std::fabs(cand.z - playerAt.z) > 6.f) { ++counts.roof; continue; }
+            if (insidePlayer.positive && engine::world::interiorFromCollision(cand) != insidePlayer.id) {
+                ++counts.roof;
+                continue;
+            }
+        }
+        if ((q.flags & KEROSENE_SPAWN_OUT_OF_SIGHT) && playerKnown &&
+            !outOfPlayerSight(cand, engine::entity::position(player))) {
+            ++counts.seen;
+            continue;
+        }
+        if ((q.flags & KEROSENE_SPAWN_NEAR_COVER) && !coverWithin3m(cand, enemy)) {
+            ++counts.noCover;
+            continue;
+        }
+        *out = cand;
+        *method = road ? "road node" : "pavement";
+        if (tally) *tally = counts;
+        return true;
+    }
+
+    // Nothing passed: keep the old behaviour, the centre snapped to the ground.
+    float z = 0.f;
+    if (engine::world::groundZ(centre, &z)) {
+        centre.z = z;
+        *out = centre;
+        *method = "ground fallback";
+    } else {
+        *out = centre;
+        *method = "centre (no ground)";
+    }
+    if (tally) *tally = counts;
+    return true;
+}
+static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const SpawnTally& r) {
+    static double last = 0;
+    const double now = util::now();
+    if (now - last < 2.0) return;  // throttled: one line per two seconds for all addons
+    last = now;
+    util::log("world: spawn point %s for %s query (%.1f..%.1f m, flags %u); rejects: collision %d, node %d, roof %d, "
+              "road %d, seen %d, cover %d",
+              method, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius),
+              q.flags, r.noCollision, r.noNode, r.roof, r.road, r.seen, r.noCover);
+}
+
+int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!query || !out || query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    engine::Vec3 at{};
+    std::string method;
+    SpawnTally tally;
+    if (!findSpawnPoint(*query, &at, &method, &tally)) return KEROSENE_ERROR;
+    logSpawnPoint(method.c_str(), *query, tally);
+    out->x = at.x; out->y = at.y; out->z = at.z;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
+                                           KeroHandle* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out) *out = KEROSENE_HANDLE_NONE;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    const uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    if (a->world.peds.size() >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    engine::Vec3 at{};
+    if (query) {
+        if (query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+        if (query->flags & KEROSENE_SPAWN_USE_PLACEMENT) {
+            std::string method;
+            SpawnTally tally;
+            if (!findSpawnPoint(*query, &at, &method, &tally)) return KEROSENE_ERROR;
+            logSpawnPoint(method.c_str(), *query, tally);
+        } else {
+            at = toVec(query->centre);
+            if (!haveShape(query->centre)) {
+                const engine::Handle p = engine::world::player();
+                if (engine::entity::exists(p)) at = engine::entity::position(p);
+            }
+        }
+    } else {
+        const engine::Handle p = engine::world::player();
+        if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;
+        at = engine::entity::position(p);
+    }
+    engine::Handle h;
+    if (!engine::assets::createPed(key, at, heading, &h) || !h.valid()) return KEROSENE_ERROR;
+    a->world.peds.push_back(h);
+    if (out) *out = toKeroHandle(h);
+    return KEROSENE_OK;
+}
+
 
 int32_t KEROSENE_CALL api_blip_attach(void* ctx, KeroHandle entity, uint32_t sprite, uint32_t colour) {
     Addon* a = byContext(ctx);
@@ -2549,6 +2752,8 @@ void fillApi(Addon& a) {
     t.blip_attach = api_blip_attach;
     t.blip_remove = api_blip_remove;
     t.ped_leave_vehicle = api_ped_leave_vehicle;
+    t.find_spawn_point = api_find_spawn_point;
+    t.spawn_ped_placed = api_spawn_ped_placed;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

@@ -59,6 +59,14 @@ std::vector<Handle> nearbyVehicles(float radius, int max);  // not the one you'r
 std::vector<Handle> pedsNear(Handle ped, int max);       // the game's nearby list of any ped (yours is short, ~16)
 std::vector<Handle> vehiclesNear(Handle ped, int max);   // the vehicles in that ped's nearby list
 bool groundZ(Vec3 at, float* z);
+// Placement probes (used by the World API's find_spawn_point; all fault-guarded). collisionLoaded also requests the
+// collision; call it in a loop with a frame wait. The vehicle-node pair fills a point and its road heading.
+bool collisionLoaded(Vec3 at);
+bool safeCoordForPed(Vec3 at, bool onGround, int flags, Vec3* out);       // GET_SAFE_COORD_FOR_PED
+bool closestVehicleNode(Vec3 at, Vec3* out, float* heading);              // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING
+bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* heading);
+int interiorFromCollision(Vec3 at);                                       // GET_INTERIOR_FROM_COLLISION
+bool sphereVisible(Vec3 at, float radius);                               // IS_SPHERE_VISIBLE
 // Is the player inside? Four probes: the interior id/room/scene natives (unverified in this game, so each one is
 // fault-guarded) and a roof test: groundZ always probes from z=1000, so a ground above the player means cover.
 // A positive native sample needs 2 of 3 probes to agree. If the natives fault or disagree with the outdoors roof
@@ -289,6 +297,8 @@ struct Style {
     std::vector<std::pair<Float, float>> floats;
 };
 void apply(Handle p, const Style& s);
+void attribute(Handle p, int attribute, bool on);  // SET_PED_COMBAT_ATTRIBUTES (fault-guarded)
+void sphereDefensiveArea(Handle p, Vec3 at, float radius, bool p3, bool p4, bool p5);  // fault-guarded
 int flag(Handle p, Flag f);       // 1 or 0 as the game holds it; -1: this build has no id for it
 float value(Handle p, Float f);   // NAN: this build has no id for it
 int movement(Handle p);           // the game's movement id as it holds it

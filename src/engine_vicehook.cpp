@@ -35,7 +35,6 @@ const builds::BuildData& table() {
     }();
     return d;
 }
-
 // A guard for the World API wrappers below. game::nativeOk says whether this build has the native at all; the
 // fault list makes the answer sticky for the session, so a wrapper that faulted once is never invoked again and
 // the fault is logged once, keyed by native id.
@@ -69,17 +68,6 @@ H playerVehicle() { return Hd(game::vehicle()); }
 int wantedLevel() {
     const uint64_t id = table().vicehook.getPlayerWantedLevel;
     return id ? vh::invoke<int>(id, game::player()) : 0;  // takes the player index, not the ped
-}
-bool clearWanted() {
-    constexpr uint64_t kClearWanted = 0x6D738559B1B46693ull;
-    if (!nativeUsable(kClearWanted)) return false;
-    __try {
-        vh::invoke<void>(kClearWanted, game::player());  // the player index, as the wanted getter
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kClearWanted, "CLEAR_PLAYER_WANTED_LEVEL");
-        return false;
-    }
 }
 bool playerShooting() { return PED::IS_PED_SHOOTING(game::me()) != FALSE; }
 H aimedEntity() { return Hd(game::aimedEntity()); }
@@ -117,48 +105,60 @@ std::vector<H> vehiclesNear(H ped, int max) {
     return out;
 }
 bool groundZ(Vec3 at, float* z) { return game::groundZ(toVector3(at), z); }
-// Interior natives: none has been confirmed in this game's SDK. Each call is existence-checked and SEH-guarded;
-// a fault leaves that probe unanswered instead of taking the game down.
+// Interior natives: none of these has been confirmed in this game's SDK. Every call is individually guarded, and
+// a fault switches just that hash off for the session.
 namespace {
 constexpr uint64_t kInterior = 0xA89B909E4BE89767ull, kValidInterior = 0xA6086093FE83E4CEull,
                    kRoomKey = 0x14AD5039F891B91Full, kInteriorScene = 0xAF04EFE13F20E9E6ull;
+constexpr uint64_t kShapeStart = 0x5CE1AA79C886F927ull, kShapeResult = 0xAEF704E212175383ull;
+bool g_insideValidated = false;
+bool g_losFaulted = false;  // any fault in a LOS probe turns every probe path off for the rest of the session
+double g_losProbeAt = -1.0e9;  // last plain probe, shared by every caller: at most one per 250 ms
+// Placement probes have their own budget: a spawn query may spend up to maxProbes without touching the plain
+// probe throttle above, and a fault here still sets g_losFaulted (all probes off).
+int g_placementProbesLeft = 0;
 }  // namespace
 bool inside(Inside* out) {
     Inside r;
-    const Entity e = toEntity(player());
-    if (game::nativeOk(kInterior)) {
+    const H me = player();
+    const Entity e = E(me);
+    if (nativeUsable(kInterior)) {
         KEROSENE_TRY {
-            r.id = INTERIOR::GET_INTERIOR_FROM_ENTITY(e);
+            r.id = vh::invoke<int>(kInterior, e);
             r.nativeAnswered = true;
         } KEROSENE_EXCEPT {
+            nativeFaulted(kInterior, "GET_INTERIOR_FROM_ENTITY");
             r.fallback = true;
         }
     } else {
         r.fallback = true;
     }
-    if (r.id > 0 && game::nativeOk(kValidInterior)) {
+    if (r.id > 0 && nativeUsable(kValidInterior)) {
         KEROSENE_TRY {
-            r.valid = INTERIOR::IS_VALID_INTERIOR(r.id) != FALSE ? 1 : 0;
+            r.valid = vh::invoke<BOOL>(kValidInterior, r.id) != FALSE ? 1 : 0;
             r.nativeAnswered = true;
         } KEROSENE_EXCEPT {
+            nativeFaulted(kValidInterior, "IS_VALID_INTERIOR");
             r.fallback = true;
         }
     }
-    if (game::nativeOk(kRoomKey)) {
+    if (nativeUsable(kRoomKey)) {
         KEROSENE_TRY {
-            r.room = uint64_t(INTERIOR::GET_ROOM_KEY_FROM_ENTITY(e));
+            r.room = vh::invoke<uint64_t>(kRoomKey, e);
             r.nativeAnswered = true;
         } KEROSENE_EXCEPT {
+            nativeFaulted(kRoomKey, "GET_ROOM_KEY_FROM_ENTITY");
             r.fallback = true;
         }
     } else {
         r.fallback = true;
     }
-    if (game::nativeOk(kInteriorScene)) {
+    if (nativeUsable(kInteriorScene)) {
         KEROSENE_TRY {
-            r.scene = INTERIOR::IS_INTERIOR_SCENE(e) != FALSE ? 1 : 0;
+            r.scene = vh::invoke<BOOL>(kInteriorScene, e) != FALSE ? 1 : 0;
             r.nativeAnswered = true;
         } KEROSENE_EXCEPT {
+            nativeFaulted(kInteriorScene, "IS_INTERIOR_SCENE");
             r.fallback = true;
         }
     } else {
@@ -173,6 +173,19 @@ bool inside(Inside* out) {
         r.roof = gz > p.z + 2.5f;
     }
 
+    if (!g_insideValidated && r.roofKnown && !r.roof) {
+        g_insideValidated = true;
+        if (r.id != 0) {
+            // Clearly outdoors and ground-level: an interior id here means the native's ids are not this game's.
+            util::log("engine: interior natives disagree outdoors (id %d); using the roof test", r.id);
+            nativeFaulted(kInterior, "GET_INTERIOR_FROM_ENTITY (outdoor check)");
+            nativeFaulted(kValidInterior, "IS_VALID_INTERIOR (outdoor check)");
+            nativeFaulted(kRoomKey, "GET_ROOM_KEY_FROM_ENTITY (outdoor check)");
+            nativeFaulted(kInteriorScene, "IS_INTERIOR_SCENE (outdoor check)");
+            r.fallback = true;
+        }
+    }
+
     if (!r.fallback) {
         const int yes = (r.id > 0 && r.valid ? 1 : 0) + (r.room != 0 ? 1 : 0) + (r.scene != 0 ? 1 : 0);
         r.positive = yes >= 2;
@@ -182,39 +195,32 @@ bool inside(Inside* out) {
     if (out) *out = r;
     return r.positive;
 }
-namespace {
-constexpr uint64_t kShapeStart = 0x5CE1AA79C886F927ull, kShapeResult = 0xAEF704E212175383ull;
-bool g_losFaulted = false;     // any fault in losProbe turns climb probes off for the rest of the session
-double g_losProbeAt = -1.0e9;  // last probe, shared by every caller: at most one per 250 ms
-}  // namespace
-bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, H ignore) {
+// The probe itself, after a caller has checked its own throttle/budget. Keeps every SEH guard and the session kill
+// switch in one place, so a fault in either path turns all probes off.
+static bool losProbeCore(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
     ShapeResult r;
-    if (g_losFaulted || !game::nativeOk(kShapeStart)) return false;
-    // Global throttle: guards probe from one queue, so a whole squad cannot fire shape tests together.
-    const double now = util::now();
-    if (now - g_losProbeAt < 0.25) return false;
-    g_losProbeAt = now;
     const H ign = ignore.valid() ? ignore : player();
     int h = -1;
     KEROSENE_TRY {
-        h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(toVector3(from), toVector3(to), -1, E(ign), 7);
+        h = vh::invoke<int>(kShapeStart, toVector3(from), toVector3(to), -1, E(ign), 7);
     } KEROSENE_EXCEPT {
+        nativeFaulted(kShapeStart, "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE");
         g_losFaulted = true;
-        util::log("bg path: los probe faulted (start); climb probes off for this session, straight go-to only");
+        util::log("engine: los probe faulted (start); every probe is off for this session, straight go-to only");
         return false;
     }
     // A failed start has no handle to query: never call GET_SHAPE_TEST_RESULT with it.
-    if (h <= 0 || !game::nativeOk(kShapeResult)) return false;
-    // The result native writes four 16-byte cells. They must be 16-byte aligned: handing it ShapeResult's arrays
-    // directly was 8-byte aligned and faulted in the field.
+    if (h <= 0 || !nativeUsable(kShapeResult)) return false;
+    // The result native writes four 16-byte cells. They must be 16-byte aligned: a plain uint64_t[2] local is only
+    // 8-byte aligned (ShapeResult's arrays used to be handed over directly, which is the crash this fixes).
     alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, entity[2] = {};
     KEROSENE_TRY {
-        r.status = int(SHAPETEST::GET_SHAPE_TEST_RESULT(h, reinterpret_cast<Any>(hit), reinterpret_cast<Any>(end),
-                                                       reinterpret_cast<Any>(normal), reinterpret_cast<Any>(entity), FALSE));
+        r.status = int(vh::invoke<uint32_t>(kShapeResult, h, hit, end, normal, entity, FALSE));
         r.answered = true;
     } KEROSENE_EXCEPT {
+        nativeFaulted(kShapeResult, "GET_SHAPE_TEST_RESULT");
         g_losFaulted = true;
-        util::log("bg path: los probe faulted (result); climb probes off for this session, straight go-to only");
+        util::log("engine: los probe faulted (result); every probe is off for this session, straight go-to only");
         return false;
     }
     std::memcpy(r.hitRaw, hit, sizeof(hit));
@@ -228,6 +234,23 @@ bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, H ignore) {
     }
     if (out) *out = r;
     return r.answered;
+}
+bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
+    if (g_losFaulted || !nativeUsable(kShapeStart)) return false;
+    // Global throttle: callers probe from one queue, so they cannot all fire shape tests together.
+    const double now = util::now();
+    if (now - g_losProbeAt < 0.25) return false;
+    g_losProbeAt = now;
+    return losProbeCore(from, to, out, ignore);
+}
+void beginPlacementProbes(int maxProbes) { g_placementProbesLeft = maxProbes > 0 ? maxProbes : 0; }
+bool losProbeBudgeted(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
+    if (g_losFaulted || !nativeUsable(kShapeStart)) return false;
+    if (g_placementProbesLeft <= 0) return false;
+    // Own counter only: a spawn query may spend its budget in one frame, and the plain throttle at g_losProbeAt is
+    // neither read nor written here.
+    --g_placementProbesLeft;
+    return losProbeCore(from, to, out, ignore);
 }
 bool waypoint(Vec3* out) {
     if (!HUD::IS_WAYPOINT_ACTIVE()) return false;  // the pair Teleport to Waypoint uses (tested in game)
@@ -479,60 +502,7 @@ bool inGroup(H p, H g) { return PED::IS_PED_GROUP_MEMBER(E(p), E(g), FALSE) != F
 void joinGroup(H p, H g) { PED::SET_PED_AS_GROUP_MEMBER(E(p), E(g)); }
 void leaveGroup(H p) { PED::REMOVE_PED_FROM_GROUP(E(p)); }
 void setGroupTeleport(H p, H g, bool allowed) { PED::SET_PED_CAN_TELEPORT_TO_GROUP_LEADER(E(p), E(g), allowed ? TRUE : FALSE); }
-
-uint32_t createSide(const char* name) {
-    constexpr uint64_t kAddGroup = 0xD6A6DBC9C781CF9Aull;
-    if (!name || !*name || !nativeUsable(kAddGroup)) return 0;
-    alignas(16) uint32_t cell[4] = {};
-    __try {
-        vh::invoke<BOOL>(kAddGroup, name, cell);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kAddGroup, "ADD_RELATIONSHIP_GROUP");
-        return 0;
-    }
-    const uint32_t hash = cell[0] ? cell[0] : util::joaat(name);
-    util::log("engine: side %08X (%s) created", hash, name);
-    return hash;
-}
-bool setSideRelation(uint32_t a, uint32_t b, int level) {
-    constexpr uint64_t kSetRelation = 0xC8A5C85240DA1476ull;
-    if (!a || !b || !nativeUsable(kSetRelation)) return false;
-    __try {
-        vh::invoke<void>(kSetRelation, level, a, b);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kSetRelation, "SET_RELATIONSHIP_BETWEEN_GROUPS");
-        return false;
-    }
-}
-bool removeSide(uint32_t side) {
-    constexpr uint64_t kRemoveGroup = 0x54C6C25D4945DBBBull;
-    if (!side || !nativeUsable(kRemoveGroup)) return false;
-    __try {
-        vh::invoke<void>(kRemoveGroup, side);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kRemoveGroup, "REMOVE_RELATIONSHIP_GROUP");
-        return false;
-    }
-}
 }  // namespace ped
-
-// ---- ped tags --------------------------------------------------------------------------------
-namespace tags {
-namespace {
-constexpr uint64_t kArmed = 0xF5C1568E3496F097ull;
-}  // namespace
-bool pedArmed(H p, int type) {
-    if (!nativeUsable(kArmed)) return false;
-    __try {
-        return WEAPON::IS_PED_ARMED(E(p), type) != FALSE;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kArmed, "IS_PED_ARMED");
-        return false;
-    }
-}
-}  // namespace tags
 
 // ---- vehicle ---------------------------------------------------------------------------------
 // ---- weapon ----------------------------------------------------------------------------------
@@ -578,20 +548,6 @@ void fireBullet(Vec3 from, Vec3 to, int damage, uint32_t w, H owner) {
 namespace vehicle {
 bool seatFree(H v, int seat) { return VEHICLE::IS_VEHICLE_SEAT_FREE(E(v), seat) != FALSE; }
 H pedInSeat(H v, int seat) { return Hd(VEHICLE::GET_PED_IN_VEHICLE_SEAT(E(v), seat)); }
-bool driveTo(H v, Vec3 at, float speed, int style) {
-    constexpr uint64_t kDriveTo = 0x9A6288581D5D55D0ull;
-    if (!entity::exists(v) || !nativeUsable(kDriveTo)) return false;
-    H driver = pedInSeat(v, -1);
-    if (!driver.valid()) driver = world::player();
-    if (!driver.valid()) return false;
-    __try {
-        vh::invoke<void>(kDriveTo, E(driver), E(v), toVector3(at), speed, 0, 0, style, 1.f, 0.f);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kDriveTo, "TASK_VEHICLE_DRIVE_TO_COORD");
-        return false;
-    }
-}
 }  // namespace vehicle
 
 // ---- map blips -------------------------------------------------------------------------------

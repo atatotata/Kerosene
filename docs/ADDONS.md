@@ -134,7 +134,7 @@ the Build Tools, with the **Desktop development with C++** workload. Then instal
   Wallet off and Bounties stops with it; take `Wallet.asi` out and Bounties waits and says why.
 - **World Addon** (`examples\world-addon`, builds `WorldAddon.asi`): the World API in a few calls. **List Nearby Peds**
   counts the peds within 40 m (alive, animals, armed) with `peds_near` and `ped_info`; **Spawn Guard** posts a job and
-  spawns one gang guard next to you. It feature-detects the calls, so it refuses to start on an older Kerosene.
+  spawns one gang guard next to you, using `find_spawn_point` so it lands on pavement rather than in the road. It feature-detects the calls, so it refuses to start on an older Kerosene.
 
 ## Make your first addon
 
@@ -1483,9 +1483,10 @@ Kerosene.
 | `side_create(name)` | UI | a relationship group (side) hash of your own |
 | `side_relation(a, b, level)` | UI | set how two of *your* sides feel (0 Companion .. 5 Hate) |
 | `ped_set_side`, `ped_get_side` | UI | put a ped on one of your sides; read any ped's side |
-| `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, stand or chase combat preset |
+| `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, combat preset (0 stand, 1 chase, 2 cover hold, 3 cover advance) |
 | `ped_arm_set(ped, set)` | UI | give one of Kerosene's weapon sets (`giveWeaponSet` index) |
 | `spawn_ped`, `spawn_vehicle_crew`, `despawn` | worker | make and remove your own peds and vehicles: call from `post_job` |
+| `find_spawn_point`, `spawn_ped_placed` | worker | place a ped or vehicle on pavement/road instead of mid-street or a roof |
 | `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
 | `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
 
@@ -1496,6 +1497,19 @@ opaque 16-byte entity references (`KeroHandle`): compare and pass them back, nev
 Everything an addon creates is owned by it and is capped at **48 peds, 12 vehicles, 16 sides and 64 blips**. Over a
 cap the call returns `KEROSENE_LIMIT`. Owned peds, vehicles (occupants first), sides and blips are removed when the
 addon stops, is faulted off, or reloads. Spawns made outside a `post_job` worker return `KEROSENE_WRONG_FIBER`.
+
+**Placement.** `find_spawn_point` samples up to 12 rings around `query->centre` (a zero centre means the player) and
+asks the game where it is safe to stand: it requests collision and waits for it, then uses `GET_SAFE_COORD_FOR_PED` for
+foot or a vehicle node for road mode. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above or below the
+player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without something to hide
+behind within 3 m (`NEAR_COVER`). It falls back to a ground snap at the centre, and logs the method and rejection counts
+(one line per two seconds). `spawn_ped_placed` is `spawn_ped` with a query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find
+a point first, otherwise it spawns at `query->centre`.
+
+**Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
+defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets
+AlwaysFight or Stationary. The cover attribute and the sphere defensive area native are only signature-checked on this
+game build.
 
 **Sides are the safety rule.** `side_relation` only accepts two sides returned by your own `side_create`. A game-owned
 group (`CIVMALE`, `COP`, a gang …) is refused with `KEROSENE_BAD_ARG`: those groups are shared by the whole game, and
