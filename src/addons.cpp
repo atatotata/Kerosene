@@ -2172,6 +2172,155 @@ int32_t KEROSENE_CALL api_vehicle_unload(void* ctx, KeroHandle vehicle, int32_t 
     return ordered;  // count ordered out (0 or more); any negative value is an error
 }
 
+int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t weapon_hash, int32_t ammo, int32_t equip) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (!weapon_hash || ammo < 0) return KEROSENE_BAD_ARG;
+    // VI_GIVE_ITEM_TO_PED_ASYNC reports through a task and the wrapper waits on it: worker fiber only.
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (!engine::ped::giveWeaponItemAmmo(p, weapon_hash, ammo)) return KEROSENE_ERROR;
+    if (!engine::ped::hasWeapon(p, weapon_hash)) return KEROSENE_ERROR;
+    if (equip) engine::ped::setCurrentWeapon(p, weapon_hash);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                         int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                         int32_t peds_cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
+    if (!out_peds) peds_cap = 0;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (crew < 0 || peds_cap < 0) return KEROSENE_BAD_ARG;
+    if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
+    const uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    const engine::vehicle::AirKind air = engine::vehicle::airKind(key);
+    if (air == engine::vehicle::AirKind::None) {
+        util::log("world: spawn_air_crew: 0x%016llX is not a helicopter or plane", (unsigned long long)key);
+        return KEROSENE_BAD_ARG;
+    }
+    if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
+        limitReached(*a, "world vehicles");
+        return KEROSENE_LIMIT;
+    }
+    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    if (!game::loadModel(key, 5000)) {
+        util::log("world: spawn_air_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        return KEROSENE_ERROR;
+    }
+    // at.z is the altitude above the ground; no collision wait or ground snap (the aircraft starts in the air).
+    engine::Vec3 spawnAt = toVec(at);
+    float groundZ = 0.f;
+    if (engine::world::groundZ(spawnAt, &groundZ)) spawnAt.z = groundZ + std::max(30.f, at.z);
+    else spawnAt.z += std::max(30.f, at.z);
+    Vehicle v;
+    const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
+    game::releaseModel(key);
+    if (!spawned) {
+        util::log("world: spawn_air_crew: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f",
+                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        return KEROSENE_ERROR;
+    }
+    const engine::Handle vh = toHandle(v);
+    engine::vehicle::missionEntity(vh);
+    engine::vehicle::engineOn(vh);
+    if (air == engine::vehicle::AirKind::Plane) {
+        // A plane spawned in the air stalls without airspeed: point it along `heading` at about 40 m/s.
+        const engine::Vec3 vel{-std::sin(heading) * 40.f, std::cos(heading) * 40.f, 0.f};
+        engine::vehicle::setVelocity(vh, vel);
+    }
+    a->world.vehicles.push_back(vh);
+    if (out_vehicle) *out_vehicle = toKeroHandle(vh);
+    util::log("world: spawn_air_crew 0x%016llX (%s) at %.1f %.1f %.1f (heading %.1f)", (unsigned long long)key,
+              air == engine::vehicle::AirKind::Plane ? "plane" : "heli", spawnAt.x, spawnAt.y, spawnAt.z,
+              double(heading));
+    const uint64_t crewModel = resolveModel(uint64_t(category));
+    int32_t made = 0;
+    for (int32_t i = 0; i < crew && i < peds_cap; ++i) {
+        engine::Handle ph;
+        engine::Vec3 spot = spawnAt;
+        spot.x += 0.5f * float(i + 1);
+        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
+        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : i - 1);
+        a->world.peds.push_back(ph);
+        out_peds[i] = toKeroHandle(ph);
+        ++made;
+    }
+    return made;
+}
+
+int32_t KEROSENE_CALL api_air_task(void* ctx, KeroHandle vehicle, int32_t mode, KeroVec3 at, KeroHandle target,
+                                   float speed, float radius, float altitude) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v) || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
+    if (mode < KEROSENE_AIR_GOTO || mode > KEROSENE_AIR_LAND) return KEROSENE_BAD_ARG;
+    if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
+    const engine::Handle tgt = toEngineHandle(target);
+    if (mode == KEROSENE_AIR_CHASE && !tgt.valid()) return KEROSENE_BAD_ARG;
+    const engine::vehicle::AirKind air = engine::vehicle::airKind(engine::entity::model(v));
+    if (air == engine::vehicle::AirKind::None) return KEROSENE_BAD_ARG;
+    const engine::Handle pilot = engine::vehicle::pedInSeat(v, -1);
+    if (!pilot.valid()) return KEROSENE_ERROR;
+    // Mission ids are GTA V's eVehicleMission, as in src\autodrive.cpp: 4 goto, 9 circle, 6 attack, 20 land.
+    constexpr int kGoto = 4, kCircle = 9, kAttack = 6, kLand = 20;
+    if (air == engine::vehicle::AirKind::Heli) {
+        if (mode == KEROSENE_AIR_CHASE && tgt.valid()) {
+            const engine::Vec3 off{0.f, 0.f, altitude};
+            return engine::vehicle::taskHeliChase(pilot, tgt, off) ? KEROSENE_OK : KEROSENE_ERROR;
+        }
+        const int mission = mode == KEROSENE_AIR_CIRCLE ? kCircle : (mode == KEROSENE_AIR_LAND ? kLand : kGoto);
+        const float r = mode == KEROSENE_AIR_CIRCLE ? (radius > 0.f ? radius : 60.f) : 20.f;
+        const int maxHeight = altitude > 0.f ? int(altitude) : (mode == KEROSENE_AIR_LAND ? 0 : 150);
+        const float minHeight = mode == KEROSENE_AIR_LAND ? 0.f : 40.f;
+        return engine::vehicle::taskHeliMission(pilot, v, tgt, toVec(at), mission, speed, r, -1.f, maxHeight, minHeight)
+                   ? KEROSENE_OK
+                   : KEROSENE_ERROR;
+    }
+    // Planes: goto, circle (mission 9) and chase (attack 6). A plane cannot hover to land here.
+    if (mode == KEROSENE_AIR_LAND) return KEROSENE_ERROR;
+    if (mode == KEROSENE_AIR_CHASE && !tgt.valid()) return KEROSENE_BAD_ARG;
+    const int mission = mode == KEROSENE_AIR_CHASE ? kAttack : (mode == KEROSENE_AIR_CIRCLE ? kCircle : kGoto);
+    const float r = mode == KEROSENE_AIR_CIRCLE ? (radius > 0.f ? radius : 60.f) : 50.f;
+    const int maxHeight = altitude > 0.f ? int(altitude) : 300;
+    engine::Vec3 dest = toVec(at);
+    if (mode == KEROSENE_AIR_CHASE && tgt.valid()) {
+        dest = engine::entity::position(tgt);
+        dest.z += altitude;
+    }
+    return engine::vehicle::taskPlaneMission(pilot, v, mode == KEROSENE_AIR_CHASE ? tgt : engine::Handle{}, dest,
+                                             mission, speed, r, maxHeight)
+               ? KEROSENE_OK
+               : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_rappel(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    const engine::Handle v = engine::ped::vehicleUsing(p);
+    if (!v.valid() || !ownsVehicle(*a, v)) return KEROSENE_ERROR;
+    if (engine::vehicle::airKind(engine::entity::model(v)) != engine::vehicle::AirKind::Heli) return KEROSENE_ERROR;
+    return engine::ped::rappelFromHeli(p) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+float KEROSENE_CALL api_entity_height_above_ground(void* ctx, KeroHandle entity) {
+    Addon* a = byContext(ctx);
+    if (!a) return -1.f;
+    const engine::Handle e = toEngineHandle(entity);
+    if (!engine::entity::exists(e)) return -1.f;
+    return engine::entity::heightAboveGround(e);
+}
+
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -3375,6 +3524,11 @@ void fillApi(Addon& a) {
     t.vehicle_wander = api_vehicle_wander;
     t.vehicle_info = api_vehicle_info;
     t.vehicle_unload = api_vehicle_unload;
+    t.ped_give_weapon = api_ped_give_weapon;
+    t.spawn_air_crew = api_spawn_air_crew;
+    t.air_task = api_air_task;
+    t.ped_rappel = api_ped_rappel;
+    t.entity_height_above_ground = api_entity_height_above_ground;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

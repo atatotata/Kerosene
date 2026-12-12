@@ -407,6 +407,16 @@ float heading(H e) { return game::heading(E(e)); }
 void setHeading(H e, float h) { ENTITY::SET_ENTITY_HEADING(E(e), h); }
 Vec3 offset(H e, float r, float f, float u) { return toVec3(game::offset(E(e), r, f, u)); }
 float speed(H e) { return ENTITY::GET_ENTITY_SPEED(E(e)); }
+float heightAboveGround(H e) {
+    constexpr uint64_t kHeight = 0x5F709C16F2C4A451ull;  // GET_ENTITY_HEIGHT_ABOVE_GROUND
+    if (!e.valid() || !nativeUsable(kHeight) || !game::nativeOk(kHeight)) return -1.f;
+    __try {
+        return vh::invoke<float>(kHeight, E(e), FALSE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kHeight, "GET_ENTITY_HEIGHT_ABOVE_GROUND");
+        return -1.f;
+    }
+}
 bool inAir(H e) { return ENTITY::IS_ENTITY_IN_AIR(E(e)) != FALSE; }
 int health(H e) { return ENTITY::GET_ENTITY_HEALTH(E(e)); }
 int maxHealth(H e) { return ENTITY::GET_ENTITY_MAX_HEALTH(E(e), FALSE); }
@@ -457,6 +467,11 @@ void shieldFrom(H e, uint32_t side) { ENTITY::SET_ENTITY_CAN_BE_DAMAGED_BY_RELAT
 
 // ---- ped -------------------------------------------------------------------------------------
 namespace ped {
+namespace {
+constexpr uint64_t kHasWeapon = 0x770BD74372134FD0ull, kHeldWeapon = 0xA8FED2547BDA3A0Full,
+                   kSetCurrentWeapon = 0xAB6883F352096D4Dull, kCombatAbility = 0xC94D0257389DD3F2ull,
+                   kCombatRange = 0x4DC1B684C39F98B8ull;
+}  // namespace
 bool isPlayer(H p) { return PED::IS_PED_A_PLAYER(E(p)) != FALSE; }
 bool isHuman(H p) { return PED::IS_PED_HUMAN(E(p)) != FALSE; }
 bool isRagdoll(H p) { return PED::IS_PED_RAGDOLL(E(p)) != FALSE; }
@@ -554,6 +569,54 @@ void resistKnockdown(H p) {
 void giveWeaponSet(H p, int index) { game::giveWeaponSet(E(p), index); }
 const char* const* weaponSetNames() { return game::kWeaponSetNames; }
 int weaponSetCount() { return game::kWeaponSetCount; }
+bool hasWeapon(H p, uint32_t hash) {
+    if (!nativeUsable(kHasWeapon)) return false;
+    __try { return vh::invoke<BOOL>(kHasWeapon, E(p), hash, 0, FALSE) != FALSE; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kHasWeapon, "HAS_PED_GOT_WEAPON"); return false; }
+}
+uint32_t heldWeapon(H p) {
+    if (!nativeUsable(kHeldWeapon)) return 0;
+    __try { return uint32_t(vh::invoke<Hash>(kHeldWeapon, E(p))); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kHeldWeapon, "_GET_PED_CURRENT_HELD_WEAPON"); return 0; }
+}
+bool setCurrentWeapon(H p, uint32_t hash) {
+    if (!nativeUsable(kSetCurrentWeapon)) return false;
+    __try { vh::invoke<void>(kSetCurrentWeapon, E(p), hash, TRUE, 0, FALSE, FALSE, 0); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kSetCurrentWeapon, "SET_CURRENT_PED_WEAPON"); return false; }
+}
+void setCombatAbility(H p, int ability) {
+    if (!nativeUsable(kCombatAbility)) return;
+    __try { vh::invoke<void>(kCombatAbility, E(p), ability); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kCombatAbility, "SET_PED_COMBAT_ABILITY"); }
+}
+void setCombatRange(H p, int range) {
+    if (!nativeUsable(kCombatRange)) return;
+    __try { vh::invoke<void>(kCombatRange, E(p), range); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kCombatRange, "SET_PED_COMBAT_RANGE"); }
+}
+bool giveWeaponItem(H p, uint32_t hash) {
+    std::string why;
+    const bool ok = vspawn::giveItem(toEntity(p), hash, 1, &why);
+    if (!ok) util::log("world: give item %08X failed: %s", hash, why.c_str());
+    return ok;
+}
+bool giveWeaponItemAmmo(H p, uint32_t hash, int ammo) {
+    std::string why;
+    const bool ok = vspawn::giveItem(toEntity(p), hash, ammo > 0 ? ammo : 1, &why);
+    if (!ok) util::log("world: give item %08X x%d failed: %s", hash, ammo, why.c_str());
+    return ok;
+}
+bool rappelFromHeli(H p) {
+    constexpr uint64_t kRappel = 0xED06E9B6F696C4FCull;  // TASK_RAPPEL_FROM_HELI
+    if (!p.valid() || !nativeUsable(kRappel) || !game::nativeOk(kRappel)) return false;
+    __try {
+        vh::invoke<void>(kRappel, E(p), 10.0f);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kRappel, "TASK_RAPPEL_FROM_HELI");
+        return false;
+    }
+}
 
 void clearTasks(H p, bool immediately) {
     if (immediately) TASK::CLEAR_PED_TASKS_IMMEDIATELY(E(p), FALSE, FALSE);
@@ -767,6 +830,84 @@ void missionEntity(H e) {
         vh::invoke<void>(kMissionEntity, E(e), TRUE, TRUE);
     } KEROSENE_EXCEPT {
         nativeFaulted(kMissionEntity, "SET_ENTITY_AS_MISSION_ENTITY");
+    }
+}
+AirKind airKind(uint64_t key) {
+    if (!key) return AirKind::None;
+    const models::Model* m = models::find(models::VEHICLES, key);
+    const std::string category = m ? m->category : std::string();
+    const std::string name = m ? m->name : std::string();
+    if (category == "Helicopters") return AirKind::Heli;
+    if (category == "Planes") return AirKind::Plane;
+    // Aircraft filed under Emergency & Military (the same list vehicles.cpp keeps out of Grip / Vehicle Jump).
+    static const char* const kHelis[] = {"buzzard", "cargobob", "maverick", "polmav", "valkyrie", "supervolito",
+                                         "swift", "volatus", "seasparrow"};
+    static const char* const kPlanes[] = {"crake", "lazer", "jet", "jet2", "dodo", "duster", "duster2", "nimbus",
+                                          "shamal", "mallard", "mammatus", "luxor", "titan", "velum", "miljet",
+                                          "strikeforce"};
+    for (const char* n : kHelis)
+        if (name == n) return AirKind::Heli;
+    for (const char* n : kPlanes)
+        if (name == n) return AirKind::Plane;
+    return AirKind::None;
+}
+bool engineOn(H v) {
+    if (!entity::exists(v) || !nativeUsable(kEngineOn) || !game::nativeOk(kEngineOn)) return false;
+    __try {
+        vh::invoke<void>(kEngineOn, E(v), TRUE, TRUE, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kEngineOn, "SET_VEHICLE_ENGINE_ON");
+        return false;
+    }
+}
+bool setVelocity(H v, Vec3 vel) {
+    constexpr uint64_t kVelocity = 0x91692E90E3664484ull;  // SET_ENTITY_VELOCITY
+    if (!entity::exists(v) || !nativeUsable(kVelocity) || !game::nativeOk(kVelocity)) return false;
+    __try {
+        vh::invoke<void>(kVelocity, E(v), toVector3(vel));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kVelocity, "SET_ENTITY_VELOCITY");
+        return false;
+    }
+}
+bool taskHeliMission(H pilot, H v, H target, Vec3 at, int mission, float speed, float radius, float heading,
+                     int maxHeight, float minHeight) {
+    constexpr uint64_t kHeliMission = 0x785D414B252FD61Eull;  // TASK_HELI_MISSION
+    if (!pilot.valid() || !entity::exists(v) || !nativeUsable(kHeliMission) || !game::nativeOk(kHeliMission))
+        return false;
+    __try {
+        vh::invoke<void>(kHeliMission, E(pilot), E(v), Entity{}, E(target), toVector3(at), mission, speed, radius,
+                         heading, maxHeight, minHeight, 0, Vector3{}, Vector3{});
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kHeliMission, "TASK_HELI_MISSION");
+        return false;
+    }
+}
+bool taskPlaneMission(H pilot, H v, H target, Vec3 at, int mission, float speed, float radius, int maxHeight) {
+    constexpr uint64_t kPlaneMission = 0xAB17C477DC8FC32Eull;  // TASK_PLANE_MISSION
+    if (!pilot.valid() || !entity::exists(v) || !nativeUsable(kPlaneMission) || !game::nativeOk(kPlaneMission))
+        return false;
+    __try {
+        vh::invoke<void>(kPlaneMission, E(pilot), E(v), Entity{}, E(target), toVector3(at), mission, speed, radius,
+                         -1.f, maxHeight, Vector3{}, Vector3{});
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kPlaneMission, "TASK_PLANE_MISSION");
+        return false;
+    }
+}
+bool taskHeliChase(H pilot, H target, Vec3 offset) {
+    constexpr uint64_t kHeliChase = 0xC72F525F537C4E24ull;  // TASK_HELI_CHASE
+    if (!pilot.valid() || !target.valid() || !nativeUsable(kHeliChase) || !game::nativeOk(kHeliChase)) return false;
+    __try {
+        vh::invoke<void>(kHeliChase, E(pilot), E(target), toVector3(offset));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kHeliChase, "TASK_HELI_CHASE");
+        return false;
     }
 }
 int frozen(H v) {
