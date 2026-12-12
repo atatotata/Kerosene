@@ -48,9 +48,22 @@ void onList(void*) {
 void guardJob(void*) {
     KeroVec3 at{};
     if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) return;
-    at.x += 1.5f;
     KeroHandle ped = KEROSENE_HANDLE_NONE;
-    const int32_t rc = g_api->spawn_ped(g_api->context, KEROSENE_CATEGORY_GANG, at, 0.f, &ped);
+    int32_t rc;
+    if (KEROSENE_API_HAS(g_api, spawn_ped_placed) && KEROSENE_API_HAS(g_api, find_spawn_point)) {
+        // Ask for pavement out of the road and off roofs; the query's USE_PLACEMENT flag turns placement on.
+        KeroSpawnQuery q{};
+        q.size = sizeof q;
+        q.mode = KEROSENE_SPAWN_FOOT;
+        q.flags = KEROSENE_SPAWN_USE_PLACEMENT | KEROSENE_SPAWN_AVOID_ROAD | KEROSENE_SPAWN_AVOID_ROOF;
+        q.centre = at;
+        q.min_radius = 3.f;
+        q.max_radius = 15.f;
+        rc = g_api->spawn_ped_placed(g_api->context, KEROSENE_CATEGORY_GANG, &q, 0.f, &ped);
+    } else {
+        at.x += 1.5f;
+        rc = g_api->spawn_ped(g_api->context, KEROSENE_CATEGORY_GANG, at, 0.f, &ped);
+    }
     if (rc == KEROSENE_OK) {
         g_api->notify(g_api->context, "World: guard spawned.");
     } else {
