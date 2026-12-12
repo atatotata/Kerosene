@@ -11,8 +11,11 @@
 extern bool g_unloaded;  // main.cpp: Unload Kerosene was used (nothing new is started after that)
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -127,6 +130,11 @@ struct Addon {
     std::vector<KeroItem> restore;        // items whose saved value is to be handed to the addon on the next tick
     std::vector<Entity> spawned;          // (API 1.2) made by its spawn calls; pruned of what is gone when it's at the limit
     World world;                          // World API entities, sides and blips this addon owns
+    // Placement memory: the last 64 points find_spawn_point / find_road_spawn / spawn_ped_placed returned to this
+    // addon (a ring), so a burst of spawns spreads out instead of stacking on one pavement node. Cleared with the world.
+    engine::Vec3 spawnPoints[64]{};
+    int spawnPointCount = 0, spawnPointNext = 0;
+    std::atomic<uint32_t> spawnSeq{0};    // rotating start for a query whose seed is 0
 };
 
 // An event waiting to be delivered on the UI fiber (spawns and model changes happen on the worker fiber).
@@ -345,6 +353,8 @@ void worldCleanup(Addon& a) {
         engine::entity::remove(v);
     }
     a.world.vehicles.clear();
+    a.spawnPointCount = 0;
+    a.spawnPointNext = 0;
     // A player relation set through player_side_relation goes back to neutral before the group is freed.
     const engine::Handle player = engine::world::player();
     const uint32_t playerGroup = engine::entity::exists(player) ? engine::ped::sideGuarded(player) : 0;
@@ -1478,17 +1488,52 @@ static float flatDistance(const engine::Vec3& a, const engine::Vec3& b) {
     const float dx = a.x - b.x, dy = a.y - b.y;
     return std::sqrt(dx * dx + dy * dy);
 }
-// Samples rings around the centre. On success out is the point and method says which probe placed it. Failures fall
-// back to a ground snap at the centre (method "ground fallback") so a caller always gets somewhere reasonable.
+// Samples rings around the centre. On success out is the point and method says which probe placed it. Nothing is
+// ever placed at the exact centre: when no sample passes, a ring point at a rotated angle is ground-snapped and kept
+// apart from previous results, with a random 1.5-4 m scatter as the last resort (method "ring fallback").
 constexpr float kMaxSpawnRadius = 300.f;   // the largest radius a query may ask for
 constexpr double kSpawnBudget = 0.8;       // seconds one find_spawn_point may spend waiting for collision
+constexpr int kSpawnMemory = 64;           // recent points remembered per addon
+constexpr uint32_t kSpawnQueryV1Size = uint32_t(offsetof(KeroSpawnQuery, seed));  // struct size before the appended fields
 struct SpawnTally {
-    int noCollision = 0, noNode = 0, roof = 0, road = 0, seen = 0, noCover = 0;
+    int noCollision = 0, noNode = 0, tooNear = 0, roof = 0, road = 0, seen = 0, noCover = 0;
     bool budgetHit = false;  // the per-call time budget stopped the collision waits
     double ms = 0;           // time spent in the call
 };
-static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
+
+// The appended fields, with their defaults. A shorter (older) query keeps working and gets them.
+struct SpawnExtras {
+    uint32_t seed = 0;
+    float minSep = 2.0f;
+    float avoidPlayer = 5.0f;
+};
+static SpawnExtras spawnExtras(const KeroSpawnQuery& q) {
+    SpawnExtras e;
+    const size_t base = offsetof(KeroSpawnQuery, seed);
+    if (q.size >= base + sizeof(uint32_t)) e.seed = q.seed;
+    if (q.size >= base + sizeof(uint32_t) + sizeof(float) && q.min_separation > 0.f) e.minSep = q.min_separation;
+    if (q.size >= base + 2 * sizeof(uint32_t) + sizeof(float) && q.avoid_player > 0.f) e.avoidPlayer = q.avoid_player;
+    return e;
+}
+static uint32_t spawnSeed(Addon& a, const SpawnExtras& e) {
+    if (e.seed) return e.seed;
+    return a.spawnSeq.fetch_add(1, std::memory_order_relaxed) + 1u;  // a fresh start for every search
+}
+static void rememberSpawn(Addon& a, const engine::Vec3& p) {
+    a.spawnPoints[a.spawnPointNext] = p;
+    a.spawnPointNext = (a.spawnPointNext + 1) % kSpawnMemory;
+    if (a.spawnPointCount < kSpawnMemory) ++a.spawnPointCount;
+}
+static bool nearRemembered(const Addon& a, const engine::Vec3& p, float minSep) {
+    if (!(minSep > 0.f)) return false;
+    for (int i = 0; i < a.spawnPointCount; ++i)
+        if (flatDistance(p, a.spawnPoints[i]) < minSep) return true;
+    return false;
+}
+
+static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
                            SpawnTally* tally = nullptr) {
+    const SpawnExtras ex = spawnExtras(q);
     const engine::Handle player = engine::world::player();
     engine::Vec3 playerAt{};
     const bool playerKnown = engine::entity::exists(player);
@@ -1508,24 +1553,35 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
     if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
     const bool road = q.mode == KEROSENE_SPAWN_ROAD;
     SpawnTally counts;
+    // The start of the golden-angle sequence is rotated per search, so identical queries do not all try the same first
+    // point (the old fixed i=0 start always sampled centre+(minR,0,0) and snapped to the same pavement node).
+    const uint32_t seed = spawnSeed(a, ex);
+    const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
+    // One collision request covers the whole ring; per-candidate waits are short (below).
+    engine::world::collisionLoaded(centre);
     // Samples scale with the ring: about one per 10 m of radius, 12 at the old 80 m cap, 40 at 300 m.
     const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
     for (int i = 0; i < tries; ++i) {
         if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
         // Golden-angle ring: spreads samples without repeating an angle.
-        const float angle = float(i) * 2.39996323f;
-        const float frac = float(i) * 0.61803399f - std::floor(float(i) * 0.61803399f);
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(i) * 2.39996323f;
         const float radius = minR + (maxR - minR) * frac;
         engine::Vec3 cand{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
 
-        bool loaded = false;
-        for (int wait = 0; wait < 6 && !loaded; ++wait) {
+        // At most two frames per candidate; a candidate whose ground Z already answers needs no wait at all.
+        bool loaded = engine::world::collisionLoaded(cand);
+        for (int wait = 0; wait < 2 && !loaded; ++wait) {
             if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
+            WAIT(0);
             loaded = engine::world::collisionLoaded(cand);
-            if (!loaded) WAIT(0);
         }
         if (counts.budgetHit) break;
-        if (!loaded) { ++counts.noCollision; continue; }
+        float ground = 0.f;
+        const bool haveGround = engine::world::groundZ(cand, &ground);
+        if (!loaded && !haveGround) { ++counts.noCollision; continue; }
 
         engine::Vec3 snapped{};
         float heading = 0.f;
@@ -1537,7 +1593,11 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
                 continue;
             }
         } else {
-            if (!engine::world::safeCoordForPed(cand, true, 16, &snapped)) { ++counts.noNode; continue; }
+            if (!engine::world::safeCoordForPed(cand, true, 16, &snapped)) {
+                if (!haveGround) { ++counts.noNode; continue; }
+                snapped = cand;  // collision is still streaming: the ground probe already knows where it is
+                snapped.z = ground;
+            }
             if (q.flags & KEROSENE_SPAWN_AVOID_ROAD) {
                 engine::Vec3 node{};
                 if (engine::world::closestVehicleNode(snapped, &node, nullptr) && flatDistance(snapped, node) < 4.f) {
@@ -1564,40 +1624,74 @@ static bool findSpawnPoint(const KeroSpawnQuery& q, engine::Vec3* out, std::stri
             ++counts.noCover;
             continue;
         }
+        if (nearRemembered(a, cand, ex.minSep)) { ++counts.tooNear; continue; }
+        if (playerKnown && flatDistance(cand, playerAt) < ex.avoidPlayer) { ++counts.tooNear; continue; }
         *out = cand;
         *method = road ? "road node" : "pavement";
+        rememberSpawn(a, cand);
         counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
         return true;
     }
 
-    // Nothing passed: keep the old behaviour, the centre snapped to the ground.
-    float z = 0.f;
-    if (engine::world::groundZ(centre, &z)) {
-        centre.z = z;
-        *out = centre;
-        *method = "ground fallback";
-    } else {
-        *out = centre;
-        *method = "centre (no ground)";
+    // Nothing passed: never the exact centre. Try up to eight ring angles (rotated by the seed), ground-snapped and
+    // kept apart from previous results; if all are rejected or too close, add a random 1.5-4 m scatter.
+    engine::Vec3 fb{};
+    bool placed = false;
+    for (int k = 0; k < 8 && !placed; ++k) {
+        float frac = startFrac + float(k) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(k) * 2.39996323f;
+        const float radius = minR + (maxR - minR) * frac;
+        engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+        float z = 0.f;
+        if (engine::world::groundZ(p, &z)) p.z = z;
+        if (nearRemembered(a, p, ex.minSep)) continue;
+        if (playerKnown && flatDistance(p, playerAt) < ex.avoidPlayer) continue;
+        fb = p;
+        placed = true;
     }
+    if (!placed) {
+        float frac = startFrac + float(std::rand() % 1000) * 0.001f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(std::rand() % 628) * 0.01f;
+        const float radius = minR + (maxR - minR) * frac;
+        const float scatter = 1.5f + float(std::rand() % 2501) * 0.001f;  // 1.5..4.0 m
+        const float sa = float(std::rand() % 628) * 0.01f;
+        fb = {centre.x + std::cos(angle) * radius + std::cos(sa) * scatter,
+              centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
+        float z = 0.f;
+        if (engine::world::groundZ(fb, &z)) fb.z = z;
+    }
+    *out = fb;
+    *method = "ring fallback";
+    rememberSpawn(a, fb);
     counts.ms = (util::now() - started) * 1000.0;
     if (tally) *tally = counts;
     return true;
 }
-static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const SpawnTally& r) {
-    // The budget line is never throttled: a hit is the one thing a caller should know about.
-    if (r.budgetHit)
-        util::log("world: spawn point search hit its %.0f ms budget after %.0f ms; falling back to the centre",
-                  kSpawnBudget * 1000.0, r.ms);
-    static double last = 0;
+static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const SpawnTally& r, const engine::Vec3& at) {
+    // Up to four lines a second across all addons: enough to see a burst, not enough to flood the log.
+    static double win = -1e9;
+    static int lines = 0;
     const double now = util::now();
-    if (now - last < 2.0) return;  // throttled: one line per two seconds for all addons
-    last = now;
-    util::log("world: spawn point %s for %s query (%.1f..%.1f m, flags %u) in %.0f ms; rejects: collision %d, node %d, "
-              "roof %d, road %d, seen %d, cover %d",
-              method, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius),
-              q.flags, r.ms, r.noCollision, r.noNode, r.roof, r.road, r.seen, r.noCover);
+    if (now - win >= 1.0) { win = now; lines = 0; }
+    if (lines >= 4) return;
+    ++lines;
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 playerAt{};
+    const bool playerKnown = engine::entity::exists(player);
+    if (playerKnown) playerAt = engine::entity::position(player);
+    engine::Vec3 centre = toVec(q.centre);
+    if (!haveShape(q.centre) && playerKnown) centre = playerAt;
+    const float dCentre = flatDistance(centre, at);
+    const float dPlayer = playerKnown ? flatDistance(playerAt, at) : -1.f;
+    util::log("world: spawn point %s at %.1f %.1f %.1f (%.1f m from centre, %.1f m from player) for %s query "
+              "(%.1f..%.1f m, flags %u) in %.0f ms%s; rejects: collision %d, node %d, near %d, roof %d, road %d, "
+              "seen %d, cover %d",
+              method, at.x, at.y, at.z, dCentre, dPlayer, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot",
+              double(q.min_radius), double(q.max_radius), q.flags, r.ms, r.budgetHit ? " (hit its budget)" : "",
+              r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen, r.noCover);
 }
 
 // ---- road nodes (World API vehicle extension) ---------------------------------------------------
@@ -1641,7 +1735,8 @@ static bool roadNodeNear(const engine::Vec3& from, float maxDist, engine::Vec3* 
 
 static const double kRoadSpawnBudget = 1.0;  // seconds of collision streaming, per call
 
-static bool findRoadSpawn(const KeroSpawnQuery& q, engine::Vec3* out, float* outHeading, SpawnTally* tally) {
+static bool findRoadSpawn(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, float* outHeading, SpawnTally* tally) {
+    const SpawnExtras ex = spawnExtras(q);
     const engine::Handle player = engine::world::player();
     engine::Vec3 playerAt{};
     const bool playerKnown = engine::entity::exists(player);
@@ -1652,21 +1747,31 @@ static bool findRoadSpawn(const KeroSpawnQuery& q, engine::Vec3* out, float* out
     const float maxR = std::min(kMaxSpawnRadius, std::max(minR, q.max_radius > minR ? q.max_radius : minR + 15.f));
     const double started = util::now();
     SpawnTally counts;
+    // Same seeded rotation as findSpawnPoint: two identical road queries no longer start on the same node.
+    const uint32_t seed = spawnSeed(a, ex);
+    const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
+    engine::world::collisionLoaded(centre);  // one request for the whole ring
     const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
     for (int i = 0; i < tries; ++i) {
         if (util::now() - started > kRoadSpawnBudget) { counts.budgetHit = true; break; }
-        const float angle = float(i) * 2.39996323f;
-        const float frac = float(i) * 0.61803399f - std::floor(float(i) * 0.61803399f);
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(i) * 2.39996323f;
         const float radius = minR + (maxR - minR) * frac;
         const engine::Vec3 cand{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
-        bool loaded = false;
-        for (int wait = 0; wait < 10 && !loaded; ++wait) {
+        // Two frames at most; if the ground already answers, try the node without waiting further.
+        bool loaded = engine::world::collisionLoaded(cand);
+        for (int wait = 0; wait < 2 && !loaded; ++wait) {
             if (util::now() - started > kRoadSpawnBudget) { counts.budgetHit = true; break; }
+            WAIT(0);
             loaded = engine::world::collisionLoaded(cand);
-            if (!loaded) WAIT(0);
         }
         if (counts.budgetHit) break;
-        if (!loaded) { ++counts.noCollision; continue; }
+        if (!loaded) {
+            float gz = 0.f;
+            if (!engine::world::groundZ(cand, &gz)) { ++counts.noCollision; continue; }
+        }
         engine::Vec3 node{};
         float heading = 0.f;
         if (!roadNodeNear(cand, 25.f, &node, &heading)) { ++counts.noNode; continue; }
@@ -1677,52 +1782,87 @@ static bool findRoadSpawn(const KeroSpawnQuery& q, engine::Vec3* out, float* out
             ++counts.seen;
             continue;
         }
+        if (nearRemembered(a, node, ex.minSep)) { ++counts.tooNear; continue; }
+        if (playerKnown && flatDistance(node, playerAt) < ex.avoidPlayer) { ++counts.tooNear; continue; }
         *out = node;
         if (outHeading) *outHeading = heading;
+        rememberSpawn(a, node);
         counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
         return true;
     }
-    // Nothing passed: the nearest node to the centre is still a road node, and better than nothing.
-    engine::Vec3 node{};
-    float heading = 0.f;
-    if (engine::world::closestVehicleNode(centre, &node, &heading)) {
+    // Nothing passed: a road node on a seeded ring around the centre (never the centre itself), kept apart from
+    // previous results. If no node is reachable, a ground-snapped ring point is the caller's error fallback.
+    for (int k = 0; k < 8; ++k) {
+        float frac = startFrac + float(k) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(k) * 2.39996323f;
+        const float radius = minR + (maxR - minR) * frac;
+        const engine::Vec3 wish{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+        engine::Vec3 node{};
+        float heading = 0.f;
+        if (!roadNodeNear(wish, 25.f, &node, &heading)) continue;
+        if (nearRemembered(a, node, ex.minSep)) continue;
+        if (playerKnown && flatDistance(node, playerAt) < ex.avoidPlayer) continue;
         *out = node;
         if (outHeading) *outHeading = heading;
+        rememberSpawn(a, node);
         counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
         return true;
     }
+    float frac = startFrac + float(std::rand() % 1000) * 0.001f;
+    frac -= std::floor(frac);
+    const float angle = startAngle + float(std::rand() % 628) * 0.01f;
+    const float radius = minR + (maxR - minR) * frac;
+    engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
     float z = 0.f;
-    if (engine::world::groundZ(centre, &z)) centre.z = z;
-    *out = centre;
+    if (engine::world::groundZ(p, &z)) p.z = z;
+    *out = p;
     if (outHeading) *outHeading = 0.f;
+    rememberSpawn(a, p);
     counts.ms = (util::now() - started) * 1000.0;
     if (tally) *tally = counts;
     return false;
 }
 
-static void logRoadSpawn(const engine::Vec3& at, const SpawnTally& r) {
-    static double last = 0;
+static void logRoadSpawn(const char* method, const engine::Vec3& at, const SpawnTally& r, const KeroSpawnQuery& q) {
+    static double win = -1e9;
+    static int lines = 0;
     const double now = util::now();
-    if (now - last < 2.0) return;  // throttled like the spawn-point line
-    last = now;
-    util::log("world: road spawn %.1f %.1f %.1f in %.0f ms; rejects: collision %d, node %d, seen %d%s", at.x, at.y, at.z,
-              r.ms, r.noCollision, r.noNode, r.seen, r.budgetHit ? " (hit its 1 s budget)" : "");
+    if (now - win >= 1.0) { win = now; lines = 0; }
+    if (lines >= 4) return;  // up to four lines a second, like the spawn-point log
+    ++lines;
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 playerAt{};
+    const bool playerKnown = engine::entity::exists(player);
+    if (playerKnown) playerAt = engine::entity::position(player);
+    engine::Vec3 centre = toVec(q.centre);
+    if (!haveShape(q.centre) && playerKnown) centre = playerAt;
+    const float dCentre = flatDistance(centre, at);
+    const float dPlayer = playerKnown ? flatDistance(playerAt, at) : -1.f;
+    util::log("world: road spawn %s at %.1f %.1f %.1f (%.1f m from centre, %.1f m from player) in %.0f ms%s; "
+              "rejects: collision %d, node %d, near %d, seen %d",
+              method, at.x, at.y, at.z, dCentre, dPlayer, r.ms, r.budgetHit ? " (hit its 1 s budget)" : "",
+              r.noCollision, r.noNode, r.tooNear, r.seen);
 }
 
 // A road node between minD and maxD from `from`, in the direction of `toward`; the nearest node is the fallback.
-static bool roadNodeToward(const engine::Vec3& from, const engine::Vec3& toward, float minD, float maxD, engine::Vec3* out,
-                           float* heading) {
+// `seed` rotates the golden-angle fraction, so repeated calls do not all probe the same distance first.
+static bool roadNodeToward(const engine::Vec3& from, const engine::Vec3& toward, float minD, float maxD, uint32_t seed,
+                           engine::Vec3* out, float* heading) {
     const float dx = toward.x - from.x, dy = toward.y - from.y;
     const float len = std::sqrt(dx * dx + dy * dy);
     if (len < 0.5f) return false;
     const float mid = (minD + maxD) * 0.5f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
     float bestScore = -1.f;
     engine::Vec3 bestPos{};
     float bestHdg = 0.f;
     for (int i = 0; i < 5; ++i) {
-        const float d = minD + (maxD - minD) * float(i) / 4.f;
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float d = minD + (maxD - minD) * frac;
         const engine::Vec3 wish{from.x + dx / len * d, from.y + dy / len * d, from.z};
         engine::Vec3 node{};
         float h = 0.f;
@@ -1756,13 +1896,13 @@ static bool roadNodeToward(const engine::Vec3& from, const engine::Vec3& toward,
 int32_t KEROSENE_CALL api_find_road_spawn(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos, float* out_heading) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
-    if (!query || !out_pos || query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+    if (!query || !out_pos || query->size < kSpawnQueryV1Size) return KEROSENE_BAD_ARG;
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     engine::Vec3 at{};
     float heading = 0.f;
     SpawnTally tally;
-    const bool found = findRoadSpawn(*query, &at, &heading, &tally);
-    logRoadSpawn(at, tally);
+    const bool found = findRoadSpawn(*a, *query, &at, &heading, &tally);
+    logRoadSpawn(found ? "road node" : "ring fallback", at, tally, *query);
     out_pos->x = at.x;
     out_pos->y = at.y;
     out_pos->z = at.z;
@@ -1778,7 +1918,8 @@ int32_t KEROSENE_CALL api_road_node_toward(void* ctx, KeroVec3 from, KeroVec3 to
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     engine::Vec3 at{};
     float heading = 0.f;
-    if (!roadNodeToward(toVec(from), toVec(toward), min_d, max_d, &at, &heading)) return KEROSENE_ERROR;
+    const uint32_t seed = a->spawnSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (!roadNodeToward(toVec(from), toVec(toward), min_d, max_d, seed, &at, &heading)) return KEROSENE_ERROR;
     out_pos->x = at.x;
     out_pos->y = at.y;
     out_pos->z = at.z;
@@ -1857,13 +1998,13 @@ int32_t KEROSENE_CALL api_vehicle_unload(void* ctx, KeroHandle vehicle, int32_t 
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
-    if (!query || !out || query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+    if (!query || !out || query->size < kSpawnQueryV1Size) return KEROSENE_BAD_ARG;
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     engine::Vec3 at{};
     std::string method;
     SpawnTally tally;
-    if (!findSpawnPoint(*query, &at, &method, &tally)) return KEROSENE_ERROR;
-    logSpawnPoint(method.c_str(), *query, tally);
+    if (!findSpawnPoint(*a, *query, &at, &method, &tally)) return KEROSENE_ERROR;
+    logSpawnPoint(method.c_str(), *query, tally, at);
     out->x = at.x; out->y = at.y; out->z = at.z;
     return KEROSENE_OK;
 }
@@ -1882,12 +2023,32 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
     }
     engine::Vec3 at{};
     if (query) {
-        if (query->size < sizeof(KeroSpawnQuery)) return KEROSENE_BAD_ARG;
+        if (query->size < kSpawnQueryV1Size) return KEROSENE_BAD_ARG;
         if (query->flags & KEROSENE_SPAWN_USE_PLACEMENT) {
             std::string method;
             SpawnTally tally;
-            if (!findSpawnPoint(*query, &at, &method, &tally)) return KEROSENE_ERROR;
-            logSpawnPoint(method.c_str(), *query, tally);
+            if (!findSpawnPoint(*a, *query, &at, &method, &tally)) return KEROSENE_ERROR;
+            if (method == "ring fallback") {
+                // A fallback point gets a small random nudge, still apart from earlier results and the player.
+                const SpawnExtras ex = spawnExtras(*query);
+                const engine::Handle p = engine::world::player();
+                engine::Vec3 playerAt{};
+                const bool playerKnown = engine::entity::exists(p);
+                if (playerKnown) playerAt = engine::entity::position(p);
+                for (int k = 0; k < 8; ++k) {
+                    const float a2 = float(std::rand() % 628) * 0.01f;
+                    const float r2 = 0.5f + float(std::rand() % 1001) * 0.001f;  // 0.5..1.5 m
+                    engine::Vec3 p2{at.x + std::cos(a2) * r2, at.y + std::sin(a2) * r2, at.z};
+                    float z = 0.f;
+                    if (engine::world::groundZ(p2, &z)) p2.z = z;
+                    if (nearRemembered(*a, p2, ex.minSep)) continue;
+                    if (playerKnown && flatDistance(p2, playerAt) < ex.avoidPlayer) continue;
+                    at = p2;
+                    rememberSpawn(*a, at);
+                    break;
+                }
+            }
+            logSpawnPoint(method.c_str(), *query, tally, at);
         } else {
             at = toVec(query->centre);
             if (!haveShape(query->centre)) {
