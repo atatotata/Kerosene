@@ -35,6 +35,24 @@ const builds::BuildData& table() {
     }();
     return d;
 }
+
+// A guard for the World API wrappers below. game::nativeOk says whether this build has the native at all; the
+// fault list makes the answer sticky for the session, so a wrapper that faulted once is never invoked again and
+// the fault is logged once, keyed by native id.
+std::vector<uint64_t> g_faulted;
+bool nativeUsable(uint64_t id) {
+    if (!game::nativeOk(id)) return false;
+    for (uint64_t f : g_faulted)
+        if (f == id) return false;
+    return true;
+}
+void nativeFaulted(uint64_t id, const char* name) {
+    for (uint64_t f : g_faulted)
+        if (f == id) return;
+    g_faulted.push_back(id);
+    util::log("engine: native %016llX (%s) faulted; it is off for the rest of the session",
+              static_cast<unsigned long long>(id), name);
+}
 }  // namespace
 
 // ---- build -----------------------------------------------------------------------------------
@@ -51,6 +69,17 @@ H playerVehicle() { return Hd(game::vehicle()); }
 int wantedLevel() {
     const uint64_t id = table().vicehook.getPlayerWantedLevel;
     return id ? vh::invoke<int>(id, game::player()) : 0;  // takes the player index, not the ped
+}
+bool clearWanted() {
+    constexpr uint64_t kClearWanted = 0x6D738559B1B46693ull;
+    if (!nativeUsable(kClearWanted)) return false;
+    __try {
+        vh::invoke<void>(kClearWanted, game::player());  // the player index, as the wanted getter
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kClearWanted, "CLEAR_PLAYER_WANTED_LEVEL");
+        return false;
+    }
 }
 bool playerShooting() { return PED::IS_PED_SHOOTING(game::me()) != FALSE; }
 H aimedEntity() { return Hd(game::aimedEntity()); }
@@ -450,7 +479,60 @@ bool inGroup(H p, H g) { return PED::IS_PED_GROUP_MEMBER(E(p), E(g), FALSE) != F
 void joinGroup(H p, H g) { PED::SET_PED_AS_GROUP_MEMBER(E(p), E(g)); }
 void leaveGroup(H p) { PED::REMOVE_PED_FROM_GROUP(E(p)); }
 void setGroupTeleport(H p, H g, bool allowed) { PED::SET_PED_CAN_TELEPORT_TO_GROUP_LEADER(E(p), E(g), allowed ? TRUE : FALSE); }
+
+uint32_t createSide(const char* name) {
+    constexpr uint64_t kAddGroup = 0xD6A6DBC9C781CF9Aull;
+    if (!name || !*name || !nativeUsable(kAddGroup)) return 0;
+    alignas(16) uint32_t cell[4] = {};
+    __try {
+        vh::invoke<BOOL>(kAddGroup, name, cell);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kAddGroup, "ADD_RELATIONSHIP_GROUP");
+        return 0;
+    }
+    const uint32_t hash = cell[0] ? cell[0] : util::joaat(name);
+    util::log("engine: side %08X (%s) created", hash, name);
+    return hash;
+}
+bool setSideRelation(uint32_t a, uint32_t b, int level) {
+    constexpr uint64_t kSetRelation = 0xC8A5C85240DA1476ull;
+    if (!a || !b || !nativeUsable(kSetRelation)) return false;
+    __try {
+        vh::invoke<void>(kSetRelation, level, a, b);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSetRelation, "SET_RELATIONSHIP_BETWEEN_GROUPS");
+        return false;
+    }
+}
+bool removeSide(uint32_t side) {
+    constexpr uint64_t kRemoveGroup = 0x54C6C25D4945DBBBull;
+    if (!side || !nativeUsable(kRemoveGroup)) return false;
+    __try {
+        vh::invoke<void>(kRemoveGroup, side);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kRemoveGroup, "REMOVE_RELATIONSHIP_GROUP");
+        return false;
+    }
+}
 }  // namespace ped
+
+// ---- ped tags --------------------------------------------------------------------------------
+namespace tags {
+namespace {
+constexpr uint64_t kArmed = 0xF5C1568E3496F097ull;
+}  // namespace
+bool pedArmed(H p, int type) {
+    if (!nativeUsable(kArmed)) return false;
+    __try {
+        return WEAPON::IS_PED_ARMED(E(p), type) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kArmed, "IS_PED_ARMED");
+        return false;
+    }
+}
+}  // namespace tags
 
 // ---- vehicle ---------------------------------------------------------------------------------
 // ---- weapon ----------------------------------------------------------------------------------
@@ -496,6 +578,20 @@ void fireBullet(Vec3 from, Vec3 to, int damage, uint32_t w, H owner) {
 namespace vehicle {
 bool seatFree(H v, int seat) { return VEHICLE::IS_VEHICLE_SEAT_FREE(E(v), seat) != FALSE; }
 H pedInSeat(H v, int seat) { return Hd(VEHICLE::GET_PED_IN_VEHICLE_SEAT(E(v), seat)); }
+bool driveTo(H v, Vec3 at, float speed, int style) {
+    constexpr uint64_t kDriveTo = 0x9A6288581D5D55D0ull;
+    if (!entity::exists(v) || !nativeUsable(kDriveTo)) return false;
+    H driver = pedInSeat(v, -1);
+    if (!driver.valid()) driver = world::player();
+    if (!driver.valid()) return false;
+    __try {
+        vh::invoke<void>(kDriveTo, E(driver), E(v), toVector3(at), speed, 0, 0, style, 1.f, 0.f);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kDriveTo, "TASK_VEHICLE_DRIVE_TO_COORD");
+        return false;
+    }
+}
 }  // namespace vehicle
 
 // ---- map blips -------------------------------------------------------------------------------

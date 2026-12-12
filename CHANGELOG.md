@@ -2011,6 +2011,12 @@ Everyone Ignores You and Auto Repair in a parked car are fixed (#207, #186).
     839 checks in the main run.
   - Credits: Settings > About > Translation (all eight languages), README, TRANSLATING.md. KNOWN-LIMITS.md: the other
     six languages lack 0.12.0's texts (about 450 to 540 each).
+## Unreleased
+
+**A generic World API lets an addon read nearby peds, create its own sides, and spawn and command peds and vehicles, with every entity it makes cleaned up for it.**
+
+Added
+- **World API for addons (ABI 1.2).** `peds_near` and `ped_info`, addon-owned relationship sides with relations restricted to them, fight/go-to/combat/weapon-set tasks, worker-only ped and vehicle-crew spawns, despawn, drive-to, leave-vehicle, player position, wanted level and clear, and blips. Per-addon caps are 48 peds, 12 vehicles, 16 sides and 64 blips; everything is tracked and removed on unload, fault and reload. New fields sit at the end of the API table and are found with `KEROSENE_API_HAS`; the loader now requires only a matching major version, so a newer-minor addon still loads on an older host. Example in `examples\world-addon`.
 
 ## 0.12.0-alpha (2026-12-13)
 

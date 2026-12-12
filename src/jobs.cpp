@@ -15,6 +15,7 @@ struct Job {
 };
 std::vector<Job> g_queue;
 std::string g_current;
+bool g_onWorker = false;
 }  // namespace
 
 bool post(const char* label, std::function<void()> fn) {
@@ -29,6 +30,7 @@ bool post(const char* label, std::function<void()> fn) {
 size_t queued() { return g_queue.size(); }
 bool busy() { return !g_current.empty() || !g_queue.empty(); }
 const char* current() { return g_current.c_str(); }
+bool onWorker() { return g_onWorker; }
 
 void workerMain() {
     // One worker per copy of Kerosene: a second start of this fiber (a host that runs a script twice) does nothing,
@@ -44,7 +46,9 @@ void workerMain() {
             Job job = std::move(g_queue.front());
             g_queue.erase(g_queue.begin());
             g_current = job.label;
+            g_onWorker = true;
             job.fn();
+            g_onWorker = false;
             g_current.clear();
         }
         WAIT(0);
