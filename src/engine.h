@@ -98,6 +98,11 @@ struct ShapeResult {
 // ignore: the entity the ray starts inside and must not hit. Default is the player, which is right for the aim
 // probe; climb probes start at a guard, so they pass that guard.
 bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore = {});
+// Placement probes have their own budget, so they never steal the shared climb probe throttle. Begin a fresh budget
+// (maxProbes) at the start of a placement query; losProbeBudgeted spends from it and shares the session
+// fault kill switch: one fault turns both paths off. Worker fiber only.
+void beginPlacementProbes(int maxProbes);
+bool losProbeBudgeted(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore = {});
 bool waypoint(Vec3* out);                           // false: no waypoint set (z may be 0: not loaded yet)
 void clock(int* hours, int* minutes);               // the game's time of day
 bool playerAiming();                                // free aiming with a weapon (corroborated, not verified)
