@@ -417,7 +417,34 @@ typedef struct KeroseneApiV1 {
     /* Your own vehicle: TASK_LEAVE_VEHICLE(occupant, vehicle, flags) for every occupant. Returns the number ordered
      * out (0 or more), or the KEROSENE_* error code negated (a negative value) on failure. */
     int32_t(KEROSENE_CALL* vehicle_unload)(void* ctx, KeroHandle vehicle, int32_t flags);
+
+    /* ---- World API air extension (ABI 1.2, appended) ---- */
+    /* Your own ped: give a weapon item (a 32-bit joaat hash as in src/weapons_default.inc). Worker fiber only: the
+     * item give waits. Returns KEROSENE_OK once HAS_PED_GOT_WEAPON is true, or KEROSENE_ERROR. `equip` also makes it
+     * the current weapon (SET_CURRENT_PED_WEAPON). */
+    int32_t(KEROSENE_CALL* ped_give_weapon)(void* ctx, KeroHandle ped, uint32_t weapon_hash, int32_t ammo,
+                                             int32_t equip);
+    /* Worker fiber only: spawn an aircraft (helicopter or plane) with crew seated directly. `at.z` is the altitude
+     * above the ground, at least 30 m. No collision wait or ground snap; the engine starts at once, a plane gets
+     * forward velocity so it does not stall. Returns the crew made, or a KEROSENE_* code; a non-aircraft model is
+     * KEROSENE_BAD_ARG. Same caps and ownership as spawn_vehicle_crew. */
+    int32_t(KEROSENE_CALL* spawn_air_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                            int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                            int32_t peds_cap);
+    /* Your own aircraft: give its pilot (seat -1) an air task. mode is KEROSENE_AIR_*; `at` is the destination (goto
+     * / circle / land), `target` the entity to chase, `speed` m/s, `radius` m (circle; 0 uses 60), `altitude` m (chase
+     * height offset / minimum cruise height). Helicopter or plane is chosen by the model. LAND is a helicopter only. */
+    int32_t(KEROSENE_CALL* air_task)(void* ctx, KeroHandle vehicle, int32_t mode, KeroVec3 at, KeroHandle target,
+                                      float speed, float radius, float altitude);
+    /* Your own ped in one of your helicopters: TASK_RAPPEL_FROM_HELI(ped, 10.0). KEROSENE_ERROR when the ped is not
+     * in a helicopter. */
+    int32_t(KEROSENE_CALL* ped_rappel)(void* ctx, KeroHandle ped);
+    /* This build's GET_ENTITY_HEIGHT_ABOVE_GROUND for any entity, or -1 when the native is missing or faulted. */
+    float(KEROSENE_CALL* entity_height_above_ground)(void* ctx, KeroHandle entity);
 } KeroseneApiV1;
+
+/* Modes for air_task. */
+enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3 };
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInitFn)(const KeroseneApiV1* api);

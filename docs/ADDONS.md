@@ -380,6 +380,11 @@ Kerosene.
 | `vehicle_wander(vehicle, speed, style)` | UI | your vehicle: wander |
 | `vehicle_info(vehicle, &info)` | UI | read-only on **any** vehicle: `KeroVehicleInfoV1` (exists, pos, heading, speed, health, driver, occupants, frozen, drive task status) |
 | `vehicle_unload(vehicle, flags)` | UI | your vehicle: order every occupant out; returns the number ordered out |
+| `ped_give_weapon(ped, hash, ammo, equip)` | worker | your ped: give a weapon item (32-bit joaat hash); `equip` also selects it. Waits, so post it |
+| `spawn_air_crew(model, at, heading, crew, category, &vehicle, &peds, cap)` | worker | an aircraft 30 m or more above the ground with crew seated at once |
+| `air_task(vehicle, mode, at, target, speed, radius, altitude)` | UI | your aircraft's pilot: `KEROSENE_AIR_GOTO`, `_CIRCLE`, `_CHASE`, `_LAND` |
+| `ped_rappel(ped)` | UI | your ped in one of your helicopters: `TASK_RAPPEL_FROM_HELI` |
+| `entity_height_above_ground(entity)` | UI | `GET_ENTITY_HEIGHT_ABOVE_GROUND` for any ped or vehicle; -1 when unavailable |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -399,6 +404,21 @@ before the call and works on any vehicle, not only yours. `spawn_vehicle_crew` k
 (crew made), but now loads the model (5 s), waits up to 1 s for collision at the spot, snaps to the ground, calls
 `SET_VEHICLE_ON_GROUND_PROPERLY` and makes the vehicle a mission entity; if the vehicle itself fails it returns
 `KEROSENE_ERROR` and `out_vehicle` is 0.
+
+**Air.** `spawn_air_crew` takes a helicopter or plane model (a non-aircraft model is `KEROSENE_BAD_ARG`)
+and spawns it `at.z` metres above the ground, never below 30 m. It skips the collision wait, ground snap and
+`SET_VEHICLE_ON_GROUND_PROPERLY`: the aircraft is a mission entity, its engine is switched on at once, and a plane gets
+about 40 m/s of forward velocity so it does not stall. Crew is seated directly with `SET_PED_INTO_VEHICLE` (seat -1,
+then 0, 1, ...). The usual vehicle and ped caps and ownership apply; the return value is the crew made.
+`air_task` needs a pilot in seat -1 and picks the task by model: helicopters use `TASK_HELI_MISSION` (goto 4, circle 9,
+land 20) or `TASK_HELI_CHASE` for `_CHASE` with `altitude` as the height offset; planes use `TASK_PLANE_MISSION`
+(goto 4, circle 9, attack 6 for `_CHASE`). `radius` is the circle radius (0 means 60 m) and `altitude` is the
+minimum/maximum cruise height (chase: the offset). `_LAND` is a helicopter only (`KEROSENE_ERROR` otherwise). The
+mission ids are GTA V's, as in `src\autodrive.cpp`; this build has no blades-full-speed native, so the game's pilot AI
+spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters to `TASK_RAPPEL_FROM_HELI(ped, 10.0)`.
+`ped_give_weapon` uses the inventory item give (`VI_GIVE_ITEM_TO_PED_ASYNC`), which waits, and returns `KEROSENE_ERROR`
+unless `HAS_PED_GOT_WEAPON` is true afterwards. These five calls append to the end of the table; `KEROSENE_API_HAS`
+finds them and the minor stays 2.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
 game where it is safe to stand: it requests collision once for the whole ring and waits at most two frames per
