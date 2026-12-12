@@ -131,6 +131,64 @@ typedef void(KEROSENE_CALL* KeroStringFn)(void* user, const char* value); /* the
 typedef void(KEROSENE_CALL* KeroTextFn)(void* user, char* out, uint32_t capacity);
 typedef void(KEROSENE_CALL* KeroJobFn)(void* user);
 
+/* ---- World API (ABI 1.2) ------------------------------------------------------------------------------------ */
+/* An opaque world entity (ped, vehicle or blip). All zero is invalid; a handle stops being valid when the entity is
+ * gone, when Kerosene reloads, or when your addon stops. The game's entity reference is two 64-bit cells, so a handle
+ * carries both without narrowing. Initialize one with KEROSENE_HANDLE_NONE. */
+typedef struct KeroHandle { uint64_t a, b; } KeroHandle;
+#define KEROSENE_HANDLE_NONE {0u, 0u}
+
+typedef struct KeroVec3 { float x, y, z; } KeroVec3;
+
+/* ped_info: what a ped is and where. size = sizeof(KeroPedInfoV1). */
+typedef struct KeroPedInfoV1 {
+    uint32_t size;
+    uint64_t model;      /* the game's 64-bit model key */
+    uint32_t kind;       /* KEROSENE_KIND_*: human or animal */
+    uint32_t alive;      /* 1 alive, 0 dead or dying */
+    uint32_t in_vehicle; /* 1 in or using one now */
+    KeroHandle vehicle;  /* the vehicle in use, else all zero */
+    uint32_t side;       /* relationship group hash (ped::side) */
+    uint32_t home_side;  /* the group the game puts it back in */
+    uint32_t category;   /* KEROSENE_CATEGORY_*: law, gang, service, ambient, animal, other */
+    uint32_t flags;      /* KEROSENE_PEDFLAG_* */
+    KeroVec3 pos;
+    float heading;
+    int32_t health, max_health;
+} KeroPedInfoV1;
+
+enum { KEROSENE_KIND_PED = 0, KEROSENE_KIND_ANIMAL = 1 };
+enum { KEROSENE_CATEGORY_OTHER = 0, KEROSENE_CATEGORY_LAW = 1, KEROSENE_CATEGORY_GANG = 2,
+       KEROSENE_CATEGORY_SERVICE = 3, KEROSENE_CATEGORY_AMBIENT = 4, KEROSENE_CATEGORY_ANIMAL = 5 };
+enum { KEROSENE_PEDFLAG_PLAYER = 1, KEROSENE_PEDFLAG_BODYGUARD = 2, KEROSENE_PEDFLAG_ARMED = 4,
+       KEROSENE_PEDFLAG_IN_COMBAT = 8 };
+/* Relationship levels, as SET_RELATIONSHIP_BETWEEN_GROUPS takes them. */
+enum { KEROSENE_REL_COMPANION = 0, KEROSENE_REL_RESPECT = 1, KEROSENE_REL_LIKE = 2,
+       KEROSENE_REL_NEUTRAL = 3, KEROSENE_REL_DISLIKE = 4, KEROSENE_REL_HATE = 5 };
+/* Combat presets: hold position and fight, advance on the target, or use cover (hold / advance). */
+enum { KEROSENE_COMBAT_STAND = 0, KEROSENE_COMBAT_CHASE = 1,
+       KEROSENE_COMBAT_COVER_HOLD = 2,    /* cover on, Defensive movement, sphere defensive area at the ped */
+       KEROSENE_COMBAT_COVER_ADVANCE = 3  /* cover on, WillAdvance movement */ };
+
+/* A placement request for find_spawn_point / spawn_ped_placed (worker fiber). size = sizeof(KeroSpawnQuery). */
+typedef struct KeroSpawnQuery {
+    uint32_t size;
+    uint32_t mode;       /* KEROSENE_SPAWN_FOOT or KEROSENE_SPAWN_ROAD */
+    uint32_t flags;      /* KEROSENE_SPAWN_* below; KEROSENE_SPAWN_USE_PLACEMENT is for spawn_ped_placed */
+    KeroVec3 centre;
+    float min_radius, max_radius;
+    KeroHandle enemy;    /* near_cover / out_of_sight reference; all zero means the player */
+} KeroSpawnQuery;
+
+enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
+enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
+       KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
+       KEROSENE_SPAWN_USE_PLACEMENT = 16 };
+
+/* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
+enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
+       KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64 };
+
 /* Filled in by the addon in kerosene_addon_info. id must be unique: [A-Za-z0-9._-], e.g. "io.github.you.chaos". */
 typedef struct KeroseneAddonInfoV1 {
     uint32_t size;

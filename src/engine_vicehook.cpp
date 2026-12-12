@@ -99,6 +99,153 @@ std::vector<H> vehiclesNear(H ped, int max) {
     return out;
 }
 bool groundZ(Vec3 at, float* z) { return game::groundZ(toVector3(at), z); }
+// Interior natives: none of these has been confirmed in this game's SDK. Every call is individually guarded, and
+// a fault switches just that hash off for the session.
+namespace {
+constexpr uint64_t kInterior = 0xA89B909E4BE89767ull, kValidInterior = 0xA6086093FE83E4CEull,
+                   kRoomKey = 0x14AD5039F891B91Full, kInteriorScene = 0xAF04EFE13F20E9E6ull;
+constexpr uint64_t kShapeStart = 0x5CE1AA79C886F927ull, kShapeResult = 0xAEF704E212175383ull;
+bool g_insideValidated = false;
+bool g_losFaulted = false;  // any fault in a LOS probe turns every probe path off for the rest of the session
+double g_losProbeAt = -1.0e9;  // last plain probe, shared by every caller: at most one per 250 ms
+// Placement probes have their own budget: a spawn query may spend up to maxProbes without touching the plain
+// probe throttle above, and a fault here still sets g_losFaulted (all probes off).
+int g_placementProbesLeft = 0;
+}  // namespace
+bool inside(Inside* out) {
+    Inside r;
+    const H me = player();
+    const Entity e = E(me);
+    if (nativeUsable(kInterior)) {
+        __try {
+            r.id = vh::invoke<int>(kInterior, e);
+            r.nativeAnswered = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kInterior, "GET_INTERIOR_FROM_ENTITY");
+            r.fallback = true;
+        }
+    } else {
+        r.fallback = true;
+    }
+    if (r.id > 0 && nativeUsable(kValidInterior)) {
+        __try {
+            r.valid = vh::invoke<BOOL>(kValidInterior, r.id) != FALSE ? 1 : 0;
+            r.nativeAnswered = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kValidInterior, "IS_VALID_INTERIOR");
+            r.fallback = true;
+        }
+    }
+    if (nativeUsable(kRoomKey)) {
+        __try {
+            r.room = vh::invoke<uint64_t>(kRoomKey, e);
+            r.nativeAnswered = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kRoomKey, "GET_ROOM_KEY_FROM_ENTITY");
+            r.fallback = true;
+        }
+    } else {
+        r.fallback = true;
+    }
+    if (nativeUsable(kInteriorScene)) {
+        __try {
+            r.scene = vh::invoke<BOOL>(kInteriorScene, e) != FALSE ? 1 : 0;
+            r.nativeAnswered = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeFaulted(kInteriorScene, "IS_INTERIOR_SCENE");
+            r.fallback = true;
+        }
+    } else {
+        r.fallback = true;
+    }
+
+    const Vector3 p = game::coords(e);
+    float gz = 0.f;
+    if (groundZ(toVec3(p), &gz)) {
+        r.roofKnown = true;
+        r.roofZ = gz;
+        r.roof = gz > p.z + 2.5f;
+    }
+
+    if (!g_insideValidated && r.roofKnown && !r.roof) {
+        g_insideValidated = true;
+        if (r.id != 0) {
+            // Clearly outdoors and ground-level: an interior id here means the native's ids are not this game's.
+            util::log("engine: interior natives disagree outdoors (id %d); using the roof test", r.id);
+            nativeFaulted(kInterior, "GET_INTERIOR_FROM_ENTITY (outdoor check)");
+            nativeFaulted(kValidInterior, "IS_VALID_INTERIOR (outdoor check)");
+            nativeFaulted(kRoomKey, "GET_ROOM_KEY_FROM_ENTITY (outdoor check)");
+            nativeFaulted(kInteriorScene, "IS_INTERIOR_SCENE (outdoor check)");
+            r.fallback = true;
+        }
+    }
+
+    if (!r.fallback) {
+        const int yes = (r.id > 0 && r.valid ? 1 : 0) + (r.room != 0 ? 1 : 0) + (r.scene != 0 ? 1 : 0);
+        r.positive = yes >= 2;
+    } else {
+        r.positive = r.roof;
+    }
+    if (out) *out = r;
+    return r.positive;
+}
+// The probe itself, after a caller has checked its own throttle/budget. Keeps every SEH guard and the session kill
+// switch in one place, so a fault in either path turns all probes off.
+static bool losProbeCore(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
+    ShapeResult r;
+    const H ign = ignore.valid() ? ignore : player();
+    int h = -1;
+    __try {
+        h = vh::invoke<int>(kShapeStart, toVector3(from), toVector3(to), -1, E(ign), 7);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kShapeStart, "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE");
+        g_losFaulted = true;
+        util::log("engine: los probe faulted (start); every probe is off for this session, straight go-to only");
+        return false;
+    }
+    // A failed start has no handle to query: never call GET_SHAPE_TEST_RESULT with it.
+    if (h <= 0 || !nativeUsable(kShapeResult)) return false;
+    // The result native writes four 16-byte cells. They must be 16-byte aligned: a plain uint64_t[2] local is only
+    // 8-byte aligned (ShapeResult's arrays used to be handed over directly, which is the crash this fixes).
+    alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, entity[2] = {};
+    __try {
+        r.status = int(vh::invoke<uint32_t>(kShapeResult, h, hit, end, normal, entity, FALSE));
+        r.answered = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kShapeResult, "GET_SHAPE_TEST_RESULT");
+        g_losFaulted = true;
+        util::log("engine: los probe faulted (result); every probe is off for this session, straight go-to only");
+        return false;
+    }
+    std::memcpy(r.hitRaw, hit, sizeof(hit));
+    std::memcpy(r.endRaw, end, sizeof(end));
+    std::memcpy(r.normalRaw, normal, sizeof(normal));
+    std::memcpy(r.entityRaw, entity, sizeof(entity));
+    r.hit = r.status == 2 && (r.hitRaw[0] & 0xFF) != 0;
+    if (r.hit) {
+        std::memcpy(&r.point, r.endRaw, sizeof(Vec3));
+        r.distance = dist(from, r.point);
+    }
+    if (out) *out = r;
+    return r.answered;
+}
+bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
+    if (g_losFaulted || !nativeUsable(kShapeStart)) return false;
+    // Global throttle: callers probe from one queue, so they cannot all fire shape tests together.
+    const double now = util::now();
+    if (now - g_losProbeAt < 0.25) return false;
+    g_losProbeAt = now;
+    return losProbeCore(from, to, out, ignore);
+}
+void beginPlacementProbes(int maxProbes) { g_placementProbesLeft = maxProbes > 0 ? maxProbes : 0; }
+bool losProbeBudgeted(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore) {
+    if (g_losFaulted || !nativeUsable(kShapeStart)) return false;
+    if (g_placementProbesLeft <= 0) return false;
+    // Own counter only: a spawn query may spend its budget in one frame, and the plain throttle at g_losProbeAt is
+    // neither read nor written here.
+    --g_placementProbesLeft;
+    return losProbeCore(from, to, out, ignore);
+}
 bool waypoint(Vec3* out) {
     if (!HUD::IS_WAYPOINT_ACTIVE()) return false;  // the pair Teleport to Waypoint uses (tested in game)
     *out = toVec3(MAP::_GET_WAYPOINT_COORDS());
@@ -122,6 +269,84 @@ Probe probe(Vec3 from, Vec3 to, H ignore, Vec3* hitAt, H* hitEntity) {
     if (hitAt) *hitAt = toVec3(at);
     if (hitEntity) *hitEntity = H{ent[0], ent[1]};
     return Probe::Hit;
+
+bool collisionLoaded(Vec3 at) {
+    constexpr uint64_t kRequest = 0x9D5FCC36F5C8DF0Eull;  // REQUEST_COLLISION_AT_COORD
+    constexpr uint64_t kLoaded = 0xEC63BA54940423B9ull;   // HAS_COLLISION_LOADED_AROUND_POSITION
+    if (!nativeUsable(kRequest) || !nativeUsable(kLoaded)) return false;
+    __try {
+        vh::invoke<void>(kRequest, toVector3(at));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kRequest, "REQUEST_COLLISION_AT_COORD");
+        return false;
+    }
+    __try {
+        return vh::invoke<BOOL>(kLoaded, toVector3(at)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kLoaded, "HAS_COLLISION_LOADED_AROUND_POSITION");
+        return false;
+    }
+}
+bool safeCoordForPed(Vec3 at, bool onGround, int flags, Vec3* out) {
+    constexpr uint64_t kSafeCoord = 0x75BE663549E37178ull;  // GET_SAFE_COORD_FOR_PED
+    if (!out || !nativeUsable(kSafeCoord)) return false;
+    alignas(16) float cell[4] = {};
+    __try {
+        if (!vh::invoke<BOOL>(kSafeCoord, toVector3(at), onGround ? TRUE : FALSE, cell, flags)) return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSafeCoord, "GET_SAFE_COORD_FOR_PED");
+        return false;
+    }
+    out->x = cell[0]; out->y = cell[1]; out->z = cell[2];
+    return true;
+}
+bool closestVehicleNode(Vec3 at, Vec3* out, float* heading) {
+    constexpr uint64_t kClosest = 0x34DBCCABDC3002B3ull;  // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING
+    if (!out || !nativeUsable(kClosest)) return false;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    __try {
+        if (!vh::invoke<BOOL>(kClosest, toVector3(at), pos, hdg, 1, 3.f, FALSE)) return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kClosest, "GET_CLOSEST_VEHICLE_NODE_WITH_HEADING");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    if (heading) *heading = hdg[0];
+    return true;
+}
+bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* heading) {
+    constexpr uint64_t kFavour = 0x9F9D0EB5D053DCA5ull;  // GET_NTH_CLOSEST_VEHICLE_NODE_FAVOUR_DIRECTION
+    if (!out || !nativeUsable(kFavour)) return false;
+    alignas(16) float pos[4] = {}, hdg[4] = {};
+    __try {
+        if (!vh::invoke<BOOL>(kFavour, toVector3(at), toVector3(dir), nth, pos, hdg, 0)) return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kFavour, "GET_NTH_CLOSEST_VEHICLE_NODE_FAVOUR_DIRECTION");
+        return false;
+    }
+    out->x = pos[0]; out->y = pos[1]; out->z = pos[2];
+    if (heading) *heading = hdg[0];
+    return true;
+}
+int interiorFromCollision(Vec3 at) {
+    constexpr uint64_t kInterior = 0xDE705969AFAB2E5Aull;  // GET_INTERIOR_FROM_COLLISION
+    if (!nativeUsable(kInterior)) return 0;
+    __try {
+        return vh::invoke<int>(kInterior, toVector3(at));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kInterior, "GET_INTERIOR_FROM_COLLISION");
+        return 0;
+    }
+}
+bool sphereVisible(Vec3 at, float radius) {
+    constexpr uint64_t kVisible = 0x05D67639D16BE4A0ull;  // IS_SPHERE_VISIBLE
+    if (!nativeUsable(kVisible)) return false;
+    __try {
+        return vh::invoke<BOOL>(kVisible, toVector3(at), radius) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kVisible, "IS_SPHERE_VISIBLE");
+        return false;
+    }
 }
 }  // namespace world
 
@@ -453,6 +678,18 @@ float value(H p, Float f) {
     return PED::GET_COMBAT_FLOAT(E(p), id);
 }
 int movement(H p) { return PED::GET_PED_COMBAT_MOVEMENT(E(p)); }
+void attribute(H h, int a, bool on) {
+    constexpr uint64_t kAttribute = 0xF86A1FE660886B8Cull;  // SET_PED_COMBAT_ATTRIBUTES
+    if (!nativeUsable(kAttribute)) return;
+    __try { vh::invoke<void>(kAttribute, E(h), a, on ? TRUE : FALSE); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kAttribute, "SET_PED_COMBAT_ATTRIBUTES"); }
+}
+void sphereDefensiveArea(H h, Vec3 at, float radius, bool p3, bool p4, bool p5) {
+    constexpr uint64_t kSphere = 0x8C68B7FB62CEAE5Cull;  // SET_PED_SPHERE_DEFENSIVE_AREA
+    if (!nativeUsable(kSphere)) return;
+    __try { vh::invoke<void>(kSphere, E(h), toVector3(at), radius, p3 ? TRUE : FALSE, p4 ? TRUE : FALSE, p5 ? TRUE : FALSE); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kSphere, "SET_PED_SPHERE_DEFENSIVE_AREA"); }
+}
 }  // namespace combat
 
 }  // namespace engine

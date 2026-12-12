@@ -57,6 +57,45 @@ std::vector<Handle> nearbyVehicles(float radius, int max);  // not the one you'r
 std::vector<Handle> pedsNear(Handle ped, int max);       // the game's nearby list of any ped (yours is short, ~16)
 std::vector<Handle> vehiclesNear(Handle ped, int max);   // the vehicles in that ped's nearby list
 bool groundZ(Vec3 at, float* z);
+// Placement probes (used by the World API's find_spawn_point; all fault-guarded). collisionLoaded also requests the
+// collision; call it in a loop with a frame wait. The vehicle-node pair fills a point and its road heading.
+bool collisionLoaded(Vec3 at);
+bool safeCoordForPed(Vec3 at, bool onGround, int flags, Vec3* out);       // GET_SAFE_COORD_FOR_PED
+bool closestVehicleNode(Vec3 at, Vec3* out, float* heading);              // GET_CLOSEST_VEHICLE_NODE_WITH_HEADING
+bool vehicleNodeFavourDirection(Vec3 at, Vec3 dir, int nth, Vec3* out, float* heading);
+int interiorFromCollision(Vec3 at);                                       // GET_INTERIOR_FROM_COLLISION
+bool sphereVisible(Vec3 at, float radius);                               // IS_SPHERE_VISIBLE
+// Is the player inside? Four probes: the interior id/room/scene natives (unverified in this game, so each one is
+// fault-guarded) and a roof test: groundZ always probes from z=1000, so a ground above the player means cover.
+// A positive native sample needs 2 of 3 probes to agree. If the natives fault or disagree with the outdoors roof
+// test, fallback is set and positive follows the roof test. Neither probe answering leaves positive false and
+// nativeAnswered/roofKnown false; a caller can then keep doing what it was doing.
+struct Inside {
+    int id = 0;               // GET_INTERIOR_FROM_ENTITY (0: none)
+    int valid = 0;            // IS_VALID_INTERIOR(id)
+    uint64_t room = 0;        // GET_ROOM_KEY_FROM_ENTITY
+    int scene = 0;            // IS_INTERIOR_SCENE
+    float roofZ = 0;          // ground probe from z=1000
+    bool roof = false;        // roofZ > player z + 2.5 m
+    bool roofKnown = false;   // the ground probe answered
+    bool nativeAnswered = false;  // at least one of the three interior natives answered
+    bool fallback = false;    // natives faulted or were marked off after an outdoor disagreement
+    bool positive = false;    // inside by the 2-of-3 vote, or by the roof test in fallback
+};
+bool inside(Inside* out);
+// One LOS shape probe. Raw result cells are kept for the lab: only the SDK's status==2 hit bit and the
+// reported end point are interpreted beyond logging.
+struct ShapeResult {
+    int status = 0;
+    bool answered = false;
+    bool hit = false;
+    alignas(16) uint64_t hitRaw[2] = {}, endRaw[2] = {}, normalRaw[2] = {}, entityRaw[2] = {};
+    Vec3 point;
+    float distance = -1.f;
+};
+// ignore: the entity the ray starts inside and must not hit. Default is the player, which is right for the aim
+// probe; climb probes start at a guard, so they pass that guard.
+bool losProbe(Vec3 from, Vec3 to, ShapeResult* out, Handle ignore = {});
 bool waypoint(Vec3* out);                           // false: no waypoint set (z may be 0: not loaded yet)
 void clock(int* hours, int* minutes);               // the game's time of day
 bool playerAiming();                                // free aiming with a weapon (corroborated, not verified)
@@ -238,6 +277,8 @@ struct Style {
     std::vector<std::pair<Float, float>> floats;
 };
 void apply(Handle p, const Style& s);
+void attribute(Handle p, int attribute, bool on);  // SET_PED_COMBAT_ATTRIBUTES (fault-guarded)
+void sphereDefensiveArea(Handle p, Vec3 at, float radius, bool p3, bool p4, bool p5);  // fault-guarded
 int flag(Handle p, Flag f);       // 1 or 0 as the game holds it; -1: this build has no id for it
 float value(Handle p, Float f);   // NAN: this build has no id for it
 int movement(Handle p);           // the game's movement id as it holds it
