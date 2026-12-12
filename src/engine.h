@@ -48,6 +48,7 @@ namespace world {
 Handle player();                                    // the ped you control
 Handle playerVehicle();                             // the vehicle you're using, or none
 int wantedLevel();
+bool clearWanted();                                // CLEAR_PLAYER_WANTED_LEVEL (fault-guarded)
 bool playerShooting();
 Handle aimedEntity();                               // what you're free-aiming at right now
 Handle recentAimedPed(double maxAgeSeconds);        // the ped you aim at, or aimed at within that time
@@ -128,6 +129,7 @@ void clearTasks(Handle p, bool immediately);
 void fight(Handle p, Handle target);
 void follow(Handle p, Handle leader, Vec3 offset, float pace);  // pace: 1 walk, 2 run, 3 sprint
 void standStill(Handle p);
+bool goToCoord(Handle p, Vec3 at, float speed, Handle veh = Handle{}, bool stopRange = false, uint32_t hash = 0, float stopDistance = 0.f);
 void leaveVehicle(Handle p);
 bool putInVehicle(Handle p, Handle vehicle, int seat);
 void registerTarget(Handle p, Handle target);       // tells a fighting ped about another enemy
@@ -149,6 +151,11 @@ bool inGroup(Handle p, Handle group);
 void joinGroup(Handle p, Handle group);
 void leaveGroup(Handle p);
 void setGroupTeleport(Handle p, Handle group, bool allowed);  // the game's "pop to the leader"
+// Relationship groups. createSide makes a group you own; removeSide frees it. All fault-guarded: a native that
+// faults is off for the session and the call reads as 0 / false.
+uint32_t createSide(const char* name);              // the group hash, or 0
+bool setSideRelation(uint32_t a, uint32_t b, int level);
+bool removeSide(uint32_t side);
 }  // namespace ped
 
 // ---- weapons ---------------------------------------------------------------------------------
@@ -157,10 +164,17 @@ uint32_t held(Handle p);                            // the weapon in its hands (
 bool isGun(uint32_t weapon);                        // fires bullets: not unarmed, melee, a throwable or a tool
 void fireBullet(Vec3 from, Vec3 to, int damage, uint32_t weapon, Handle owner);  // one bullet of it, owner's shot
 }  // namespace weapon
+// ---- ped tags ---------------------------------------------------------------------------------
+// Reads the World API needs to describe a ped. Fault-guarded like the other probes: a fault turns that read off
+// for the session with a single log line, and it reads as false.
+namespace tags {
+bool pedArmed(Handle p, int type);  // IS_PED_ARMED (type 1 melee, 2 gun: the split is unverified)
+}  // namespace tags
 
 namespace vehicle {
 bool seatFree(Handle v, int seat);
 Handle pedInSeat(Handle v, int seat);
+bool driveTo(Handle v, Vec3 at, float speed, int style);  // TASK_VEHICLE_DRIVE_TO_COORD (fault-guarded)
 }  // namespace vehicle
 
 // ---- the game's own map blips (minimap and pause map) ----------------------------------------

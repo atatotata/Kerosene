@@ -1,5 +1,7 @@
 /* Kerosene addon API, version 1.2 (Kerosene 0.12.1 and later; 1.0 and 1.1: Kerosene 0.10.0 and later). See docs/ADDONS.md.
  * By NaVAWU (github.com/NaVAWU), pull request #30. 1.2, spawning through Kerosene: Kyuhl (github.com/Kyuhl), pull request #102.
+ * 1.2 in this fork also appends the World API after Kyuhl's fields (ABI minor 3): everything from player_pos down. Check
+ * KEROSENE_API_HAS(api, field) before using it; upstream 0.12.1+ has a shorter table (minor 2) and the check is false.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
 #ifndef KEROSENE_ADDON_H
@@ -14,7 +16,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 2u
+#define KEROSENE_ADDON_ABI_MINOR 3u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -35,7 +37,8 @@ enum {
     KEROSENE_DUPLICATE_ID = 6,  /* another addon already uses this id */
     KEROSENE_LIMIT = 7,  /* a size or count limit was reached */
     KEROSENE_NOT_ACTIVE = 8,  /* the addon is off, faulted or going away */
-    KEROSENE_NOT_IN_JOB = 9   /* (ABI 1.2) the call must be made from inside one of your own post_job jobs */
+    KEROSENE_NOT_IN_JOB = 9,  /* (ABI 1.2) the call must be made from inside one of your own post_job jobs */
+    KEROSENE_WRONG_FIBER = KEROSENE_NOT_IN_JOB  /* World API spelling of the same code */
 };
 
 /* Why kerosene_addon_init is being called (api->init_reason). */
@@ -282,6 +285,162 @@ typedef struct KeroseneApiV1 {
     /* Where the ped you control stands: out[0..2] x, y, z and out[3] its heading in radians. KEROSENE_ERROR when there is no
      * player ped yet (a loading screen). From anywhere. */
     int32_t(KEROSENE_CALL* get_player_position)(void* ctx, float out[4]);
+    /* ---- World API (ABI 1.3 in this fork): all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
+    /* World API spawn_ped (KeroVec3 form) is NOT here: upstream 1.2's spawn_ped (same name, different
+     * signature) sits above; this fork's placement spawn is spawn_ped_placed below (null query = at the
+     * query centre / player). Dropped in the 0.13.1 rebase; existing callers use spawn_ped_placed. */
+    /* Reads (UI fiber). Return values are counts / levels, or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* player_pos)(void* ctx, KeroVec3* out);
+    int32_t(KEROSENE_CALL* wanted_get)(void* ctx);
+    int32_t(KEROSENE_CALL* wanted_clear)(void* ctx);
+    /* Peds within radius of pos (all-zero pos: the player), nearest first; the count written, at most cap. */
+    uint32_t(KEROSENE_CALL* peds_near)(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap);
+    int32_t(KEROSENE_CALL* ped_info)(void* ctx, KeroHandle ped, KeroPedInfoV1* out);
+
+    /* Relationship groups / sides (UI fiber). side_create gives a hash you own; it is removed when your addon stops.
+     * Only addon-owned sides may be changed: relations on a game-owned group are refused (KEROSENE_BAD_ARG). */
+    uint32_t(KEROSENE_CALL* side_create)(void* ctx, const char* name);
+    int32_t(KEROSENE_CALL* side_relation)(void* ctx, uint32_t a, uint32_t b, int32_t level);
+    int32_t(KEROSENE_CALL* ped_set_side)(void* ctx, KeroHandle ped, uint32_t side);
+    uint32_t(KEROSENE_CALL* ped_get_side)(void* ctx, KeroHandle ped);
+
+    /* Tasks and combat (UI fiber). */
+    int32_t(KEROSENE_CALL* ped_fight)(void* ctx, KeroHandle ped, KeroHandle target);
+    int32_t(KEROSENE_CALL* ped_go_to)(void* ctx, KeroHandle ped, KeroVec3 at, float speed);
+    int32_t(KEROSENE_CALL* ped_combat_style)(void* ctx, KeroHandle ped, int32_t preset);
+    int32_t(KEROSENE_CALL* ped_arm_set)(void* ctx, KeroHandle ped, int32_t set);   /* giveWeaponSet index */
+
+    /* Spawning: worker fiber only (call from post_job), else KEROSENE_WRONG_FIBER. A model of 0 is KEROSENE_BAD_ARG;
+     * 1..KEROSENE_CATEGORY_ANIMAL picks a default model for that category. Spawned entities are owned by the calling
+     * addon and cleaned up for it. */
+    /* Spawns a vehicle with up to crew peds in its seats (category picks their model). Fills out_vehicle and up to
+     * peds_cap handles in out_peds; returns the number of crew made, or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* spawn_vehicle_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                               uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                               uint32_t peds_cap);
+    int32_t(KEROSENE_CALL* despawn)(void* ctx, KeroHandle entity);  /* your own entities only */
+    int32_t(KEROSENE_CALL* vehicle_drive_to)(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style);
+
+    /* Blips (UI fiber). sprite and colour are the game's hashes; blip_attach leaves the style's own colour, and
+     * blip_colour (appended below) overrides it. */
+    int32_t(KEROSENE_CALL* blip_attach)(void* ctx, KeroHandle entity, uint32_t sprite, uint32_t colour);
+    int32_t(KEROSENE_CALL* blip_remove)(void* ctx, int32_t blip);
+
+    int32_t(KEROSENE_CALL* ped_leave_vehicle)(void* ctx, KeroHandle ped);
+
+    /* Placement (worker fiber). find_spawn_point samples rings around query->centre, asking the game for collision,
+     * pavement/road nodes, roofs, line of sight and cover; it falls back to a ground snap. Returns KEROSENE_OK and
+     * fills out, or KEROSENE_ERROR. spawn_ped_placed finds a point first when KEROSENE_SPAWN_USE_PLACEMENT is set,
+     * otherwise it spawns at query->centre (a null query means the player); it is spawn_ped with placement. */
+    int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
+    int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
+                                             KeroHandle* out);
+
+    /* Sets the relation both ways between one of your own sides and the player's relationship group (UI fiber).
+     * `side` must have come from your own side_create: a game-owned or another addon's group is refused with
+     * KEROSENE_BAD_ARG and never written. Only your side and the player's group are touched. The owned->player
+     * relation is set back to KEROSENE_REL_NEUTRAL when the side is removed (that is, when the addon stops or is
+     * reloaded). `relation` is KEROSENE_REL_*. Returns KEROSENE_OK or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* player_side_relation)(void* ctx, uint32_t side, int32_t relation);
+
+    /* Accuracy 0-100 for one of your own peds (UI fiber), via a guarded SET_PED_ACCURACY. A ped the addon does
+     * not own, or one that is gone, gives KEROSENE_BAD_HANDLE; a value outside 0-100 gives KEROSENE_BAD_ARG. */
+    int32_t(KEROSENE_CALL* ped_accuracy)(void* ctx, KeroHandle ped, int32_t accuracy);
+
+    /* Overrides the colour of one of your blips (UI fiber); `colour` is the game's hash (blip_colour_red ...) and
+     * 0 is KEROSENE_BAD_ARG. Uses the guarded _BLIP_OVERRIDE_COLOUR (0xB8122E322D15FD34). KEROSENE_BAD_HANDLE for
+     * a blip the addon does not own. */
+    int32_t(KEROSENE_CALL* blip_colour)(void* ctx, int32_t blip, uint32_t colour);
+
+    /* ---- World API vehicle extension (ABI 1.2, appended) ---- */
+    /* Worker fiber only: a road node near query->centre between min_radius and max_radius, obeying
+     * KEROSENE_SPAWN_OUT_OF_SIGHT. Fills the node position and its heading. */
+    int32_t(KEROSENE_CALL* find_road_spawn)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos, float* out_heading);
+    /* Worker fiber only: a road node between min_d and max_d from `from` in the direction of `toward`, falling back to
+     * the nearest node. out_heading may be NULL. */
+    int32_t(KEROSENE_CALL* road_node_toward)(void* ctx, KeroVec3 from, KeroVec3 toward, float min_d, float max_d,
+                                              KeroVec3* out_pos, float* out_heading);
+    /* Your own vehicle: unfreeze and switch the engine on. It does not wait; wait at least 600 ms before driving. */
+    int32_t(KEROSENE_CALL* vehicle_prepare)(void* ctx, KeroHandle vehicle);
+    /* Your own vehicle: TASK_VEHICLE_DRIVE_TO_COORD(driver, vehicle, at, speed, 0, model hash, style, stop_range, -1). */
+    int32_t(KEROSENE_CALL* vehicle_drive_to_ex)(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style,
+                                                 float stop_range);
+    /* Your own vehicle: TASK_VEHICLE_DRIVE_WANDER. */
+    int32_t(KEROSENE_CALL* vehicle_wander)(void* ctx, KeroHandle vehicle, float speed, int32_t style);
+    /* Read-only on any vehicle: fills out (set out->size first). */
+    int32_t(KEROSENE_CALL* vehicle_info)(void* ctx, KeroHandle vehicle, KeroVehicleInfoV1* out);
+    /* Your own vehicle: TASK_LEAVE_VEHICLE(occupant, vehicle, flags) for every occupant. Returns the number ordered
+     * out (0 or more), or the KEROSENE_* error code negated (a negative value) on failure. */
+    int32_t(KEROSENE_CALL* vehicle_unload)(void* ctx, KeroHandle vehicle, int32_t flags);
+
+    /* ---- World API air extension (ABI 1.2, appended) ---- */
+    /* Your own ped: give a weapon item (a 32-bit joaat hash as in src/weapons_default.inc). Worker fiber only: the
+     * item give waits. Returns KEROSENE_OK once HAS_PED_GOT_WEAPON is true, or KEROSENE_ERROR. `equip` also makes it
+     * the current weapon (SET_CURRENT_PED_WEAPON). */
+    int32_t(KEROSENE_CALL* ped_give_weapon)(void* ctx, KeroHandle ped, uint32_t weapon_hash, int32_t ammo,
+                                             int32_t equip);
+    /* Worker fiber only: spawn an aircraft (helicopter or plane) with crew seated directly. `at.z` is the altitude
+     * above the ground, at least 30 m. No collision wait or ground snap; the engine starts at once, a plane gets
+     * forward velocity so it does not stall. Returns the crew made, or a KEROSENE_* code; a non-aircraft model is
+     * KEROSENE_BAD_ARG. Same caps and ownership as spawn_vehicle_crew. */
+    int32_t(KEROSENE_CALL* spawn_air_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                            int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                            int32_t peds_cap);
+    /* Your own aircraft: give its pilot (seat -1) an air task. mode is KEROSENE_AIR_*; `at` is the destination (goto
+     * / circle / land), `target` the entity to chase, `speed` m/s, `radius` m (circle; 0 uses 60), `altitude` m (chase
+     * height offset / minimum cruise height). Helicopter or plane is chosen by the model. LAND is a helicopter only. */
+    int32_t(KEROSENE_CALL* air_task)(void* ctx, KeroHandle vehicle, int32_t mode, KeroVec3 at, KeroHandle target,
+                                      float speed, float radius, float altitude);
+    /* Your own ped in one of your helicopters: TASK_RAPPEL_FROM_HELI(ped, 10.0). KEROSENE_ERROR when the ped is not
+     * in a helicopter. */
+    int32_t(KEROSENE_CALL* ped_rappel)(void* ctx, KeroHandle ped);
+    /* This build's GET_ENTITY_HEIGHT_ABOVE_GROUND for any entity, or -1 when the native is missing or faulted. */
+    float(KEROSENE_CALL* entity_height_above_ground)(void* ctx, KeroHandle entity);
+
+    /* ---- Transport (ABI 1.2, still minor 2): worker-only finds and spawns, UI commands. ---- */
+    /* Worker. Finds water (GET_WATER_HEIGHT > groundZ + 1.5) in a seeded ring [min_radius, max_radius] around
+     * query->centre, honouring seed, min_separation and OUT_OF_SIGHT. out_pos.z is the water surface. KEROSENE_OK or
+     * KEROSENE_ERROR when there is no water. */
+    int32_t(KEROSENE_CALL* find_water_spawn)(void* ctx, const KeroSpawnQuery* q, KeroVec3* out_pos, float* out_heading);
+    /* Worker. Finds a shore: land within 6 m of water, nearest to `toward`, within max_d of `from`. out_land is on
+     * land, out_water the approach point on the water. */
+    int32_t(KEROSENE_CALL* find_shore)(void* ctx, KeroVec3 from, KeroVec3 toward, float max_d, KeroVec3* out_land,
+                                        KeroVec3* out_water);
+    /* Worker. Like spawn_vehicle_crew for boats: at (z = surface + 0.3), no ground snap, mission entity, engine on.
+     * A non-boat model is KEROSENE_BAD_ARG. Returns crew made; KEROSENE_ERROR with *out_vehicle = 0 on failure. */
+    int32_t(KEROSENE_CALL* spawn_boat_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                             uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                             uint32_t peds_cap);
+    /* Your own boat: drive to `at`; beach ignores land probes and disables avoidance so it can run aground. */
+    int32_t(KEROSENE_CALL* boat_drive_to)(void* ctx, KeroHandle boat, KeroVec3 at, float speed, int32_t beach);
+    int32_t(KEROSENE_CALL* boat_anchor)(void* ctx, KeroHandle boat, int32_t on);
+    /* Your own ped: leave the vehicle if seated, then TASK_PARACHUTE + FORCE_PED_TO_OPEN_PARACHUTE. A parachute item
+     * is given first when the build has one. */
+    int32_t(KEROSENE_CALL* ped_parachute)(void* ctx, KeroHandle ped);
+    /* GET_PED_PARACHUTE_STATE: -1 none, 0 free fall, 1 deploying, 2 gliding, 3 landing. */
+    int32_t(KEROSENE_CALL* ped_parachute_state)(void* ctx, KeroHandle ped);
+    /* Known places from the data files (kind: 0 airport, 1 marina, 2 helipad, 3 train station), within max_d of
+     * `from`, nearest first. Returns the count. UI or worker; z is 0 on the UI fiber. */
+    int32_t(KEROSENE_CALL* places_near)(void* ctx, uint32_t kind, KeroVec3 from, float max_d, KeroPlace* out,
+                                         uint32_t cap);
+    /* EXPERIMENTAL, worker only. Creates a train at the nearest station or `at`, sets its coords, waits for the
+     * train to load, checks the track and seats crew. Runs only when flags & 1; otherwise KEROSENE_ERROR. */
+    int32_t(KEROSENE_CALL* spawn_train_crew)(void* ctx, uint64_t model, KeroVec3 at, uint32_t crew, uint32_t category,
+                                              uint32_t flags, KeroHandle* out_train, KeroHandle* out_peds,
+                                              uint32_t peds_cap);
+    int32_t(KEROSENE_CALL* train_speed)(void* ctx, KeroHandle train, float speed);  /* cruise + current; 0 stops */
+
+    /* ---- World API adoption (ABI 1.2, still minor 2): an ambient ped you did not spawn. ---- */
+    /* Adopts a ped that already exists: alive, not the player, in no player group, no bodyguard, owned by no addon.
+     * flags is KEROSENE_ADOPT_MISSION or 0. It records the ped's group and mission state and puts it in your owned
+     * list, so every owned-ped call works on it; it counts toward the 48-ped cap (KEROSENE_LIMIT when full). Returns
+     * KEROSENE_OK, KEROSENE_BAD_HANDLE for a ped that is gone, dead, the player's or another addon's, KEROSENE_BAD_ARG
+     * for the player's group or a bodyguard. despawn refuses an adopted ped; release it instead. */
+    int32_t(KEROSENE_CALL* ped_adopt)(void* ctx, KeroHandle ped, uint32_t flags);
+    /* Gives an adopted ped back: its group and tasks are restored, a mission entity you made is no longer needed, and
+     * it leaves your owned list. Kerosene never deletes an adopted ped, not even when your addon stops or reloads.
+     * KEROSENE_BAD_HANDLE when the ped is not one you adopted. */
+    int32_t(KEROSENE_CALL* ped_release)(void* ctx, KeroHandle ped);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
