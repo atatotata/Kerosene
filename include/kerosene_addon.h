@@ -183,6 +183,22 @@ enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16 };
 
+/* vehicle_info: what a vehicle is and where. size = sizeof(KeroVehicleInfoV1); it may be read on any vehicle. */
+typedef struct KeroVehicleInfoV1 {
+    uint32_t size;          /* caller sets sizeof(KeroVehicleInfoV1) */
+    int32_t  exists;        /* 0/1 */
+    KeroVec3 pos;
+    float    heading;       /* degrees */
+    float    speed;         /* m/s */
+    float    health;        /* engine/body health, -1 if unknown */
+    KeroHandle driver;      /* seat -1, 0 if empty */
+    int32_t  occupants;     /* count seats -1..10 */
+    int32_t  frozen;        /* 0/1, -1 unknown */
+    int32_t  drive_task;    /* GET_SCRIPT_TASK_STATUS of the drive-to task: raw value, -1 unknown */
+} KeroVehicleInfoV1;
+
+enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
+
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
        KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64 };
@@ -372,6 +388,27 @@ typedef struct KeroseneApiV1 {
      * 0 is KEROSENE_BAD_ARG. Uses the guarded _BLIP_OVERRIDE_COLOUR (0xB8122E322D15FD34). KEROSENE_BAD_HANDLE for
      * a blip the addon does not own. */
     int32_t(KEROSENE_CALL* blip_colour)(void* ctx, int32_t blip, uint32_t colour);
+
+    /* ---- World API vehicle extension (ABI 1.2, appended) ---- */
+    /* Worker fiber only: a road node near query->centre between min_radius and max_radius, obeying
+     * KEROSENE_SPAWN_OUT_OF_SIGHT. Fills the node position and its heading. */
+    int32_t(KEROSENE_CALL* find_road_spawn)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos, float* out_heading);
+    /* Worker fiber only: a road node between min_d and max_d from `from` in the direction of `toward`, falling back to
+     * the nearest node. out_heading may be NULL. */
+    int32_t(KEROSENE_CALL* road_node_toward)(void* ctx, KeroVec3 from, KeroVec3 toward, float min_d, float max_d,
+                                              KeroVec3* out_pos, float* out_heading);
+    /* Your own vehicle: unfreeze and switch the engine on. It does not wait; wait at least 600 ms before driving. */
+    int32_t(KEROSENE_CALL* vehicle_prepare)(void* ctx, KeroHandle vehicle);
+    /* Your own vehicle: TASK_VEHICLE_DRIVE_TO_COORD(driver, vehicle, at, speed, 0, model hash, style, stop_range, -1). */
+    int32_t(KEROSENE_CALL* vehicle_drive_to_ex)(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style,
+                                                 float stop_range);
+    /* Your own vehicle: TASK_VEHICLE_DRIVE_WANDER. */
+    int32_t(KEROSENE_CALL* vehicle_wander)(void* ctx, KeroHandle vehicle, float speed, int32_t style);
+    /* Read-only on any vehicle: fills out (set out->size first). */
+    int32_t(KEROSENE_CALL* vehicle_info)(void* ctx, KeroHandle vehicle, KeroVehicleInfoV1* out);
+    /* Your own vehicle: TASK_LEAVE_VEHICLE(occupant, vehicle, flags) for every occupant. Returns the number ordered
+     * out (0 or more), or the KEROSENE_* error code negated (a negative value) on failure. */
+    int32_t(KEROSENE_CALL* vehicle_unload)(void* ctx, KeroHandle vehicle, int32_t flags);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
