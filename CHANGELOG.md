@@ -10,6 +10,7 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 **A generic World API lets an addon read nearby peds, create its own sides, and spawn and command peds and vehicles, with every entity it makes cleaned up for it.**
 
 Added
+- **World API transport extension.** Appended calls for boats (`find_water_spawn`, `find_shore`, `spawn_boat_crew`, `boat_drive_to`, `boat_anchor`), parachutes (`ped_parachute`, `ped_parachute_state`), runway landing (`KEROSENE_AIR_LAND_RUNWAY`), nearby airports, marinas, helipads and stations (`places_near`, cached from the data files) and experimental trains (`spawn_train_crew` behind flags bit 0, `train_speed`). Boats spawn at the water surface without a ground snap; every native is SEH-guarded, appended to the end of the API table, minor stays 2.
 - **Spawn placement spreads out.** `find_spawn_point`, `find_road_spawn`, `road_node_toward` and `spawn_ped_placed`
   now rotate the golden-angle start per addon (or per `KeroSpawnQuery.seed`), remember the last 64 returned points
   (`min_separation`, default 2 m) and keep their distance from the player (`avoid_player`, default 5 m), so a burst

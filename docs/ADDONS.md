@@ -465,6 +465,41 @@ player's relationship group are written (both directions, so fights and help are
 side is not yours or the level is outside 0-5, `KEROSENE_BAD_HANDLE` when there is no player. When the side is removed
 (including when the addon stops or reloads) its relation to the player is set back to `KEROSENE_REL_NEUTRAL` (3).
 
+### Transport and places
+
+The transport calls append after `entity_height_above_ground`; the ABI stays 1.2 (minor 2). As before, an addon finds
+them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker-only calls return
+`KEROSENE_WRONG_FIBER` when called from the UI fiber.
+
+- `spawn_boat_crew` mirrors `spawn_vehicle_crew` for boats: it preloads the model, checks `IS_THIS_MODEL_A_BOAT`
+  (`KEROSENE_BAD_ARG` otherwise), creates the boat at `at` with `z = water surface + 0.3` (`at.z + 0.3` on dry land),
+  marks it a mission entity and switches the engine on, but never ground-snaps it. Crew go straight into the seats.
+  It returns the crew made, or `KEROSENE_ERROR` with `*out_vehicle = 0`.
+- `find_water_spawn` takes the same `KeroSpawnQuery` as the other finders (seed, `min_separation`, `avoid_player`,
+  `OUT_OF_SIGHT`) and walks a golden-angle ring around `centre`; a point qualifies when `GET_WATER_HEIGHT` is more
+  than 1.5 m above the ground there, and `out_pos.z` is the water surface. `KEROSENE_ERROR` when the ring has no water.
+- `find_shore` looks for land within 6 m of water, nearest to `toward` and within `max_d` of `from`, and returns the
+  landing point plus the approach point on the water.
+- `boat_drive_to` only accepts your own boat. `beach != 0` sets `SET_BOAT_IGNORE_LAND_PROBES` and
+  `SET_BOAT_DISABLE_AVOIDANCE` so the boat can run aground; otherwise it drives normally. `boat_anchor` sets
+  `SET_BOAT_ANCHOR`.
+- `KEROSENE_AIR_LAND_RUNWAY` (4) lets a plane land on a runway through `TASK_PLANE_MISSION` with mission 20;
+  `KEROSENE_AIR_LAND` (3) stays the helicopter case. A runway point can come from `places_near` (airport entries carry
+  the runway heading when the data has one, else 0).
+- `ped_parachute` makes one of your peds leave the vehicle it is seated in, then runs `TASK_PARACHUTE` with
+  `FORCE_PED_TO_OPEN_PARACHUTE`. If the build has a parachute inventory item, it is given first.
+  `ped_parachute_state` reports `GET_PED_PARACHUTE_STATE`: -1 none, 0 free fall, 1 deploying, 2 gliding, 3 landing.
+- `places_near(kind, from, max_d, out, cap)` returns known airports (0), marinas (1), helipads (2) and train stations
+  (3) within `max_d`, nearest first. Places come from `data\mapmarkers.txt` and `data\locations.txt`, loaded once and
+  cached. `KeroPlace` has `size`, `kind`, `pos`, `heading` and a 48-byte `name`. Ground Z is filled on the worker;
+  on the UI fiber it is 0.
+- **Trains are experimental.** `spawn_train_crew` runs only with `flags & 1`; otherwise it returns `KEROSENE_ERROR`
+  (there is no `UNSUPPORTED` code). On the worker it takes the nearest known station (or `at`), creates the train,
+  calls `SET_MISSION_TRAIN_COORDS`, waits for `_HAS_TRAIN_LOADED`, checks `_IS_ENTITY_ON_TRAIN_TRACK`, seats crew in
+  the first carriage and returns the crew made; every step is logged before it is attempted, and the train is deleted
+  with `DELETE_MISSION_TRAIN` (through an out cell) if a step fails. `train_speed` sets cruise and current speed;
+  0 stops the train.
+
 ### Settings in settings.ini
 
 Everything in *Addon Settings* is saved in `Kerosene\settings.ini`: `addons_enabled`, `addon_save_values`,
