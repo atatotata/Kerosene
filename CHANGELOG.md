@@ -5,6 +5,13 @@ Kerosene was called Vice VI up to 0.4.2-alpha; entries before 0.5.0 use the old 
 Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-beta`). The version lives in
 `src/version.h`; bump it and add an entry here for every build you hand out.
 
+## Unreleased
+
+**A generic World API lets an addon read nearby peds, create its own sides, and spawn and command peds and vehicles, with every entity it makes cleaned up for it.**
+
+Added
+- **World API for addons (ABI 1.2).** `peds_near` and `ped_info`, addon-owned relationship sides with relations restricted to them, fight/go-to/combat/weapon-set tasks, worker-only ped and vehicle-crew spawns, despawn, drive-to, leave-vehicle, player position, wanted level and clear, and blips. Per-addon caps are 48 peds, 12 vehicles, 16 sides and 64 blips; everything is tracked and removed on unload, fault and reload. New fields sit at the end of the API table and are found with `KEROSENE_API_HAS`; the loader now requires only a matching major version, so a newer-minor addon still loads on an older host. Example in `examples\world-addon`.
+
 ## 0.11.0-alpha (2026-12-11)
 
 **Become anyone and keep the story, outfits that come back 1:1, any menu row on a key, Auto Drive, Super Jump, Heat,

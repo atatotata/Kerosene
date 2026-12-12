@@ -146,6 +146,7 @@ bool post(const char* label, std::function<void()> fn);  // false: the queue is 
 bool busy();
 size_t queued();  // jobs waiting (not the one running)
 const char* current();
+bool onWorker();  // this call runs inside a posted job on the worker fiber
 void workerMain();  // script entry of the worker fiber
 }  // namespace jobs
 

@@ -1,4 +1,6 @@
-/* Kerosene addon API, version 1.1 (Kerosene 0.10.0 and later). See docs/ADDONS.md.
+/* Kerosene addon API, version 1.2 (Kerosene 0.10.2 and later). See docs/ADDONS.md.
+ * 1.2 appends the World API: everything from player_pos down. Check KEROSENE_API_HAS(api, field) before using it;
+ * an older Kerosene has a shorter table and the check is false.
  * By NaVAWU (github.com/NaVAWU), pull request #30.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
@@ -14,7 +16,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 1u
+#define KEROSENE_ADDON_ABI_MINOR 2u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -34,7 +36,8 @@ enum {
     KEROSENE_UNSUPPORTED_ABI = 5,  /* built for an ABI Kerosene doesn't support */
     KEROSENE_DUPLICATE_ID = 6,  /* another addon already uses this id */
     KEROSENE_LIMIT = 7,  /* a size or count limit was reached */
-    KEROSENE_NOT_ACTIVE = 8  /* the addon is off, faulted or going away */
+    KEROSENE_NOT_ACTIVE = 8,  /* the addon is off, faulted or going away */
+    KEROSENE_WRONG_FIBER = 9  /* a spawn/arm call made outside a post_job worker */
 };
 
 /* Why kerosene_addon_init is being called (api->init_reason). */
@@ -125,6 +128,47 @@ typedef void(KEROSENE_CALL* KeroStringFn)(void* user, const char* value); /* the
 /* Writes UTF-8, NUL-terminated, at most capacity bytes. */
 typedef void(KEROSENE_CALL* KeroTextFn)(void* user, char* out, uint32_t capacity);
 typedef void(KEROSENE_CALL* KeroJobFn)(void* user);
+
+/* ---- World API (ABI 1.2) ------------------------------------------------------------------------------------ */
+/* An opaque world entity (ped, vehicle or blip). All zero is invalid; a handle stops being valid when the entity is
+ * gone, when Kerosene reloads, or when your addon stops. The game's entity reference is two 64-bit cells, so a handle
+ * carries both without narrowing. Initialize one with KEROSENE_HANDLE_NONE. */
+typedef struct KeroHandle { uint64_t a, b; } KeroHandle;
+#define KEROSENE_HANDLE_NONE {0u, 0u}
+
+typedef struct KeroVec3 { float x, y, z; } KeroVec3;
+
+/* ped_info: what a ped is and where. size = sizeof(KeroPedInfoV1). */
+typedef struct KeroPedInfoV1 {
+    uint32_t size;
+    uint64_t model;      /* the game's 64-bit model key */
+    uint32_t kind;       /* KEROSENE_KIND_*: human or animal */
+    uint32_t alive;      /* 1 alive, 0 dead or dying */
+    uint32_t in_vehicle; /* 1 in or using one now */
+    KeroHandle vehicle;  /* the vehicle in use, else all zero */
+    uint32_t side;       /* relationship group hash (ped::side) */
+    uint32_t home_side;  /* the group the game puts it back in */
+    uint32_t category;   /* KEROSENE_CATEGORY_*: law, gang, service, ambient, animal, other */
+    uint32_t flags;      /* KEROSENE_PEDFLAG_* */
+    KeroVec3 pos;
+    float heading;
+    int32_t health, max_health;
+} KeroPedInfoV1;
+
+enum { KEROSENE_KIND_PED = 0, KEROSENE_KIND_ANIMAL = 1 };
+enum { KEROSENE_CATEGORY_OTHER = 0, KEROSENE_CATEGORY_LAW = 1, KEROSENE_CATEGORY_GANG = 2,
+       KEROSENE_CATEGORY_SERVICE = 3, KEROSENE_CATEGORY_AMBIENT = 4, KEROSENE_CATEGORY_ANIMAL = 5 };
+enum { KEROSENE_PEDFLAG_PLAYER = 1, KEROSENE_PEDFLAG_BODYGUARD = 2, KEROSENE_PEDFLAG_ARMED = 4,
+       KEROSENE_PEDFLAG_IN_COMBAT = 8 };
+/* Relationship levels, as SET_RELATIONSHIP_BETWEEN_GROUPS takes them. */
+enum { KEROSENE_REL_COMPANION = 0, KEROSENE_REL_RESPECT = 1, KEROSENE_REL_LIKE = 2,
+       KEROSENE_REL_NEUTRAL = 3, KEROSENE_REL_DISLIKE = 4, KEROSENE_REL_HATE = 5 };
+/* Combat presets: hold position and fight, or advance on the target. */
+enum { KEROSENE_COMBAT_STAND = 0, KEROSENE_COMBAT_CHASE = 1 };
+
+/* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
+enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
+       KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64 };
 
 /* Filled in by the addon in kerosene_addon_info. id must be unique: [A-Za-z0-9._-], e.g. "io.github.you.chaos". */
 typedef struct KeroseneAddonInfoV1 {
@@ -246,6 +290,46 @@ typedef struct KeroseneApiV1 {
      * unique on their page and don't rename them. If a value was saved, it replaces the one you created the item with,
      * and your callback is called with it on the next tick (not inside init). The user can turn this off in Addon Settings. */
     int32_t(KEROSENE_CALL* item_set_saved)(void* ctx, KeroItem item, int32_t saved);
+
+    /* ---- World API (ABI 1.2): all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
+    /* Reads (UI fiber). Return values are counts / levels, or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* player_pos)(void* ctx, KeroVec3* out);
+    int32_t(KEROSENE_CALL* wanted_get)(void* ctx);
+    int32_t(KEROSENE_CALL* wanted_clear)(void* ctx);
+    /* Peds within radius of pos (all-zero pos: the player), nearest first; the count written, at most cap. */
+    uint32_t(KEROSENE_CALL* peds_near)(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap);
+    int32_t(KEROSENE_CALL* ped_info)(void* ctx, KeroHandle ped, KeroPedInfoV1* out);
+
+    /* Relationship groups / sides (UI fiber). side_create gives a hash you own; it is removed when your addon stops.
+     * Only addon-owned sides may be changed: relations on a game-owned group are refused (KEROSENE_BAD_ARG). */
+    uint32_t(KEROSENE_CALL* side_create)(void* ctx, const char* name);
+    int32_t(KEROSENE_CALL* side_relation)(void* ctx, uint32_t a, uint32_t b, int32_t level);
+    int32_t(KEROSENE_CALL* ped_set_side)(void* ctx, KeroHandle ped, uint32_t side);
+    uint32_t(KEROSENE_CALL* ped_get_side)(void* ctx, KeroHandle ped);
+
+    /* Tasks and combat (UI fiber). */
+    int32_t(KEROSENE_CALL* ped_fight)(void* ctx, KeroHandle ped, KeroHandle target);
+    int32_t(KEROSENE_CALL* ped_go_to)(void* ctx, KeroHandle ped, KeroVec3 at, float speed);
+    int32_t(KEROSENE_CALL* ped_combat_style)(void* ctx, KeroHandle ped, int32_t preset);
+    int32_t(KEROSENE_CALL* ped_arm_set)(void* ctx, KeroHandle ped, int32_t set);   /* giveWeaponSet index */
+
+    /* Spawning: worker fiber only (call from post_job), else KEROSENE_WRONG_FIBER. A model of 0 is KEROSENE_BAD_ARG;
+     * 1..KEROSENE_CATEGORY_ANIMAL picks a default model for that category. Spawned entities are owned by the calling
+     * addon and cleaned up for it. */
+    int32_t(KEROSENE_CALL* spawn_ped)(void* ctx, uint64_t model, KeroVec3 at, float heading, KeroHandle* out);
+    /* Spawns a vehicle with up to crew peds in its seats (category picks their model). Fills out_vehicle and up to
+     * peds_cap handles in out_peds; returns the number of crew made, or a KEROSENE_* code. */
+    int32_t(KEROSENE_CALL* spawn_vehicle_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                               uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                               uint32_t peds_cap);
+    int32_t(KEROSENE_CALL* despawn)(void* ctx, KeroHandle entity);  /* your own entities only */
+    int32_t(KEROSENE_CALL* vehicle_drive_to)(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style);
+
+    /* Blips (UI fiber). sprite and colour are the game's hashes; colour is ignored when this build has no native. */
+    int32_t(KEROSENE_CALL* blip_attach)(void* ctx, KeroHandle entity, uint32_t sprite, uint32_t colour);
+    int32_t(KEROSENE_CALL* blip_remove)(void* ctx, int32_t blip);
+
+    int32_t(KEROSENE_CALL* ped_leave_vehicle)(void* ctx, KeroHandle ped);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
