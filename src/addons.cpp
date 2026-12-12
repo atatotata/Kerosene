@@ -195,7 +195,11 @@ template <class F> bool guarded(Addon* a, const char* what, F&& f) {
     g_jobAddon = job;
     if (a) {
         if (code) fault(*a, what, code);
-        else slow(*a, what, util::now() - t0);
+        // Worker jobs run on the same thread as the UI, but they legitimately WAIT: every yield hands control back
+        // to the game and the timer keeps running, so wall-clock time here counts frames spent parked, not work.
+        // The slow-callback warning is about UI responsiveness; a job's yields are not that. Keep it for actions,
+        // menus, ticks and events (all UI-fiber), and do not raise it for the worker fiber.
+        else if (!jobs::onWorker()) slow(*a, what, util::now() - t0);
     }
     return code == 0;
 }
