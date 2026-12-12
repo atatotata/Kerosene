@@ -57,6 +57,7 @@ std::vector<Handle> nearbyVehicles(float radius, int max);  // not the one you'r
 std::vector<Handle> pedsNear(Handle ped, int max);       // the game's nearby list of any ped (yours is short, ~16)
 std::vector<Handle> vehiclesNear(Handle ped, int max);   // the vehicles in that ped's nearby list
 bool groundZ(Vec3 at, float* z);
+bool waterHeight(Vec3 at, float* surface);          // GET_WATER_HEIGHT; false when there is no water there (fault-guarded)
 // Placement probes (used by the World API's find_spawn_point; all fault-guarded). collisionLoaded also requests the
 // collision; call it in a loop with a frame wait. The vehicle-node pair fills a point and its road heading.
 bool collisionLoaded(Vec3 at);
@@ -172,6 +173,8 @@ void setCombatRange(Handle p, int range);           // guarded SET_PED_COMBAT_RA
 bool giveWeaponItem(Handle p, uint32_t hash);       // worker fiber only: item-async give with ammo, may wait
 bool giveWeaponItemAmmo(Handle p, uint32_t hash, int ammo);  // worker fiber only: same, with a count
 bool rappelFromHeli(Handle p);                      // TASK_RAPPEL_FROM_HELI(ped, 10.0) (fault-guarded)
+bool parachute(Handle p);                           // TASK_PARACHUTE + FORCE_PED_TO_OPEN_PARACHUTE (fault-guarded)
+int parachuteState(Handle p);                       // GET_PED_PARACHUTE_STATE; -1 when off or faulted
 
 // Tasks
 void clearTasks(Handle p, bool immediately);
@@ -239,6 +242,21 @@ bool taskHeliMission(Handle pilot, Handle v, Handle target, Vec3 at, int mission
 bool taskPlaneMission(Handle pilot, Handle v, Handle target, Vec3 at, int mission, float speed, float radius,
                       int maxHeight);
 bool taskHeliChase(Handle pilot, Handle target, Vec3 offset);
+// Boats: fault-guarded wrappers for IS_THIS_MODEL_A_BOAT, TASK_BOAT_MISSION, SET_BOAT_ANCHOR,
+// SET_BOAT_IGNORE_LAND_PROBES and SET_BOAT_DISABLE_AVOIDANCE.
+bool isBoat(uint64_t modelKey);
+bool taskBoatMission(Handle driver, Handle boat, Vec3 at, float speed, int mission, int beach);
+bool setBoatAnchor(Handle v, bool on);
+bool setBoatIgnoreLandProbes(Handle v, bool on);
+bool setBoatDisableAvoidance(Handle v, bool on);
+// Experimental trains: SET_MISSION_TRAIN_COORDS, _HAS_TRAIN_LOADED, _IS_ENTITY_ON_TRAIN_TRACK, SET_TRAIN_SPEED,
+// SET_TRAIN_CRUISE_SPEED and DELETE_MISSION_TRAIN (with an out cell, as the native expects a pointer).
+bool setMissionTrainCoords(Handle t, Vec3 at, float heading);
+bool hasTrainLoaded(Handle t);
+bool isOnTrainTrack(Handle e);
+bool setTrainSpeed(Handle t, float speed);
+bool setTrainCruiseSpeed(Handle t, float speed);
+bool deleteMissionTrain(Handle t);
 }  // namespace vehicle
 
 // ---- the game's own map blips (minimap and pause map) ----------------------------------------
