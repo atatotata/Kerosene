@@ -88,6 +88,12 @@ struct Subscription {
     void* user;
 };
 
+struct World {
+    std::vector<engine::Handle> peds, vehicles;
+    std::vector<uint32_t> sides;
+    std::vector<int32_t> blips;
+};
+
 struct Addon {
     Addon(const Module& m, const KeroseneAddonInfoV1& i) : mod(m), info(i), on(!contains(g_cfg.off, i.id)) {}
     Module mod;
@@ -116,6 +122,7 @@ struct Addon {
     bool valuesLoaded = false, valuesDirty = false;
     double valuesAt = -1e9;               // last write
     std::vector<KeroItem> restore;        // items whose saved value is to be handed to the addon on the next tick
+    World world;                          // World API entities, sides and blips this addon owns
 };
 
 // An event waiting to be delivered on the UI fiber (spawns and model changes happen on the worker fiber).
@@ -304,8 +311,30 @@ bool hasDataFiles(const Addon& a) {
 #endif
 }
 
+// Everything the World API made for this addon goes: its blips, its peds, its vehicles (occupants first) and its sides.
+void worldCleanup(Addon& a) {
+    for (int32_t b : a.world.blips) {
+        int blip = b;
+        engine::blips::remove(blip);
+    }
+    a.world.blips.clear();
+    for (engine::Handle& p : a.world.peds) engine::entity::remove(p);
+    a.world.peds.clear();
+    for (engine::Handle& v : a.world.vehicles) {
+        for (int seat = -1; seat < 8; ++seat) {  // empty the seats before the vehicle goes
+            engine::Handle occ = engine::vehicle::pedInSeat(v, seat);
+            if (occ.valid()) engine::entity::remove(occ);
+        }
+        engine::entity::remove(v);
+    }
+    a.world.vehicles.clear();
+    for (uint32_t s : a.world.sides) engine::ped::removeSide(s);
+    a.world.sides.clear();
+}
+
 // The addon stops being called; its pages say so the next time they are drawn.
 void retire(Addon& a, State to) {
+    worldCleanup(a);
     flushValues(a);
     a.state = to;
     // Its vehicles, peds, scenarios, places and themes go: a full reload, so only when it had some.
@@ -850,6 +879,342 @@ int32_t KEROSENE_CALL api_unsubscribe(void* ctx, int32_t handle) {
     return KEROSENE_BAD_HANDLE;
 }
 
+// ---- World API (ABI 1.2) -------------------------------------------------------------------------------------
+static engine::Handle toEngineHandle(const KeroHandle& h) { return engine::Handle{h.a, h.b}; }
+static KeroHandle toKeroHandle(const engine::Handle& h) {
+    KeroHandle r = KEROSENE_HANDLE_NONE;
+    r.a = h.a;
+    r.b = h.b;
+    return r;
+}
+static bool haveShape(const KeroVec3& v) { return v.x != 0.f || v.y != 0.f || v.z != 0.f; }
+static engine::Vec3 toVec(const KeroVec3& v) { return engine::Vec3{v.x, v.y, v.z}; }
+
+static uint32_t categoryOf(const engine::Handle& p, uint64_t model) {
+    if (!engine::ped::isHuman(p)) return KEROSENE_CATEGORY_ANIMAL;
+    if (const models::Model* m = models::find(models::PEDS, model)) {
+        const std::string& c = m->category;
+        if (c == "Police & Law") return KEROSENE_CATEGORY_LAW;
+        if (c == "Gangs") return KEROSENE_CATEGORY_GANG;
+        if (c == "Service & Workers") return KEROSENE_CATEGORY_SERVICE;
+        if (c == "Ambient Female" || c == "Ambient Male") return KEROSENE_CATEGORY_AMBIENT;
+        if (c == "Animals") return KEROSENE_CATEGORY_ANIMAL;
+    }
+    return KEROSENE_CATEGORY_OTHER;
+}
+
+// A spawn may name a model key, or one of the KEROSENE_CATEGORY_* values to take a default model for that kind.
+static uint64_t resolveModel(uint64_t model) {
+    switch (model) {
+    case KEROSENE_CATEGORY_LAW: return util::modelKey("s_m_x_aa_privatesecurityhighend_00");
+    case KEROSENE_CATEGORY_GANG: return util::modelKey("g_m_m_guardia_grd_00");
+    case KEROSENE_CATEGORY_SERVICE: return util::modelKey("s_m_m_aa_bouncerhigh_00");
+    case KEROSENE_CATEGORY_ANIMAL: return util::modelKey("a_c_deer_01");
+    case KEROSENE_CATEGORY_AMBIENT:
+    case KEROSENE_CATEGORY_OTHER: return util::modelKey("s_m_m_aa_bouncerhigh_00");
+    default: return model;
+    }
+}
+
+static bool ownsSide(const Addon& a, uint32_t side) {
+    return std::find(a.world.sides.begin(), a.world.sides.end(), side) != a.world.sides.end();
+}
+static bool ownsBlip(const Addon& a, int32_t blip) {
+    return std::find(a.world.blips.begin(), a.world.blips.end(), blip) != a.world.blips.end();
+}
+
+static void evictThenRemove(engine::Handle v) {
+    for (int seat = -1; seat < 8; ++seat) {
+        engine::Handle occ = engine::vehicle::pedInSeat(v, seat);
+        if (occ.valid()) engine::entity::remove(occ);
+    }
+    engine::entity::remove(v);
+}
+
+int32_t KEROSENE_CALL api_player_pos(void* ctx, KeroVec3* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out) return KEROSENE_BAD_ARG;
+    const engine::Handle p = engine::world::player();
+    if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;
+    const engine::Vec3 v = engine::entity::position(p);
+    out->x = v.x; out->y = v.y; out->z = v.z;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_wanted_get(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    return engine::world::wantedLevel();
+}
+
+int32_t KEROSENE_CALL api_wanted_clear(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    return engine::world::clearWanted() ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+uint32_t KEROSENE_CALL api_peds_near(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return 0;
+    if (!out || !cap || !(radius > 0.f)) return 0;
+    const engine::Handle player = engine::world::player();
+    engine::Vec3 ref = toVec(pos);
+    if (!haveShape(pos) && engine::entity::exists(player)) ref = engine::entity::position(player);
+    const std::vector<engine::Handle> found = engine::world::nearbyPeds(radius, int(cap) + 8);
+    uint32_t n = 0;
+    for (const engine::Handle& h : found) {
+        if (n >= cap) break;
+        if (haveShape(pos) && engine::dist(engine::entity::position(h), ref) > radius) continue;
+        out[n++] = toKeroHandle(h);
+    }
+    return n;
+}
+
+int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out) return KEROSENE_BAD_ARG;
+    if (out->size && out->size < sizeof(KeroPedInfoV1)) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    const uint64_t model = engine::entity::model(p);
+    KeroPedInfoV1 info{};
+    info.size = sizeof(KeroPedInfoV1);
+    info.model = model;
+    info.kind = engine::ped::isHuman(p) ? KEROSENE_KIND_PED : KEROSENE_KIND_ANIMAL;
+    info.alive = (!engine::entity::isDead(p) && !engine::ped::isKilled(p)) ? 1u : 0u;
+    const engine::Handle veh = engine::ped::vehicleUsing(p);
+    info.in_vehicle = engine::ped::inAnyVehicle(p) ? 1u : 0u;
+    info.vehicle = toKeroHandle(veh);
+    info.side = engine::ped::side(p);
+    info.home_side = engine::ped::homeSide(p);
+    info.category = categoryOf(p, model);
+    if (engine::ped::isPlayer(p)) info.flags |= KEROSENE_PEDFLAG_PLAYER;
+    if (bodyguards::isBodyguard(p)) info.flags |= KEROSENE_PEDFLAG_BODYGUARD;
+    if (engine::tags::pedArmed(p, 2)) info.flags |= KEROSENE_PEDFLAG_ARMED;
+    if (engine::ped::currentTarget(p).valid()) info.flags |= KEROSENE_PEDFLAG_IN_COMBAT;
+    const engine::Vec3 at = engine::entity::position(p);
+    info.pos = KeroVec3{at.x, at.y, at.z};
+    info.heading = engine::entity::heading(p);
+    info.health = engine::entity::health(p);
+    info.max_health = engine::entity::maxHealth(p);
+    *out = info;
+    return KEROSENE_OK;
+}
+
+uint32_t KEROSENE_CALL api_side_create(void* ctx, const char* name) {
+    Addon* a = byContext(ctx);
+    if (!a || !name || !*name) return 0;
+    if (a->world.sides.size() >= size_t(KEROSENE_MAX_WORLD_SIDES)) {
+        limitReached(*a, "world sides");
+        return 0;
+    }
+    const uint32_t side = engine::ped::createSide(name);
+    if (!side) return 0;
+    if (!ownsSide(*a, side)) a->world.sides.push_back(side);
+    return side;
+}
+
+int32_t KEROSENE_CALL api_side_relation(void* ctx, uint32_t a, uint32_t b, int32_t level) {
+    Addon* ad = byContext(ctx);
+    if (!ad) return KEROSENE_NOT_ACTIVE;
+    if (level < KEROSENE_REL_COMPANION || level > KEROSENE_REL_HATE) return KEROSENE_BAD_ARG;
+    // Only addon-owned sides: game-owned groups (CIVMALE, COP ...) are shared and changing them was suspected of a crash.
+    if (!ownsSide(*ad, a) || !ownsSide(*ad, b)) return KEROSENE_BAD_ARG;
+    return engine::ped::setSideRelation(a, b, level) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_set_side(void* ctx, KeroHandle ped, uint32_t side) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!ownsSide(*a, side)) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    engine::ped::setSide(p, side);
+    return KEROSENE_OK;
+}
+
+uint32_t KEROSENE_CALL api_ped_get_side(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return 0;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p)) return 0;
+    return engine::ped::side(p);
+}
+
+int32_t KEROSENE_CALL api_ped_fight(void* ctx, KeroHandle ped, KeroHandle target) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped), t = toEngineHandle(target);
+    if (!engine::entity::exists(p) || !engine::entity::exists(t)) return KEROSENE_BAD_HANDLE;
+    if (!engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    engine::ped::fight(p, t);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_ped_go_to(void* ctx, KeroHandle ped, KeroVec3 at, float speed) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
+    return engine::ped::goToCoord(p, toVec(at), speed) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t preset) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (preset != KEROSENE_COMBAT_STAND && preset != KEROSENE_COMBAT_CHASE) return KEROSENE_BAD_ARG;
+    using F = engine::combat::Flag;
+    engine::combat::Style s;
+    s.ability = engine::combat::Ability::Professional;
+    s.movement = preset == KEROSENE_COMBAT_CHASE ? engine::combat::Movement::WillAdvance : engine::combat::Movement::Stationary;
+    s.range = engine::combat::Range::Far;
+    s.targetLoss = engine::combat::TargetLoss::NeverLoseTarget;
+    s.on = {F::AlwaysFight, F::DisableFleeFromCombat, F::DisableBulletReactions, F::DisableEntryReactions,
+            F::CanFightArmedPedsWhenNotArmed};
+    s.off = {F::AlwaysFlee, F::CanBeOverwhelmed, F::CanCharge, F::UseCover};
+    if (preset == KEROSENE_COMBAT_CHASE) s.on.push_back(F::CanChaseTargetOnFoot);
+    engine::combat::apply(p, s);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_ped_arm_set(void* ctx, KeroHandle ped, int32_t set) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (set < 0 || set >= engine::ped::weaponSetCount()) return KEROSENE_BAD_ARG;
+    engine::ped::giveWeaponSet(p, set);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_spawn_ped(void* ctx, uint64_t model, KeroVec3 at, float heading, KeroHandle* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out) *out = KEROSENE_HANDLE_NONE;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    const uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    if (a->world.peds.size() >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    engine::Handle h;
+    if (!engine::assets::createPed(key, toVec(at), heading, &h) || !h.valid()) return KEROSENE_ERROR;
+    a->world.peds.push_back(h);
+    if (out) *out = toKeroHandle(h);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                             uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                             uint32_t peds_cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
+    if (!out_peds) peds_cap = 0;
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (crew < 0) return KEROSENE_BAD_ARG;
+    if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
+    const uint64_t key = resolveModel(model);
+    if (!key) return KEROSENE_BAD_ARG;
+    if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
+        limitReached(*a, "world vehicles");
+        return KEROSENE_LIMIT;
+    }
+    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    Vehicle v;
+    if (!game::createVehicle(key, toVector3(toVec(at)), heading, &v) || !v.valid()) return KEROSENE_ERROR;
+    const engine::Handle vh = toHandle(v);
+    a->world.vehicles.push_back(vh);
+    if (out_vehicle) *out_vehicle = toKeroHandle(vh);
+    const uint64_t crewModel = resolveModel(category);
+    int32_t made = 0;
+    for (int32_t i = 0; i < crew && uint32_t(i) < peds_cap; ++i) {
+        engine::Handle ph;
+        engine::Vec3 spot = toVec(at);
+        spot.x += 0.5f * float(i + 1);
+        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
+        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : i - 1);
+        a->world.peds.push_back(ph);
+        out_peds[i] = toKeroHandle(ph);
+        ++made;
+    }
+    return made;
+}
+
+int32_t KEROSENE_CALL api_despawn(void* ctx, KeroHandle entity) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle h = toEngineHandle(entity);
+    for (size_t i = 0; i < a->world.peds.size(); ++i)
+        if (a->world.peds[i] == h) {
+            engine::entity::remove(a->world.peds[i]);
+            a->world.peds.erase(a->world.peds.begin() + long(i));
+            return KEROSENE_OK;
+        }
+    for (size_t i = 0; i < a->world.vehicles.size(); ++i)
+        if (a->world.vehicles[i] == h) {
+            engine::Handle v = a->world.vehicles[i];
+            evictThenRemove(v);
+            a->world.vehicles.erase(a->world.vehicles.begin() + long(i));
+            return KEROSENE_OK;
+        }
+    return KEROSENE_BAD_HANDLE;
+}
+
+int32_t KEROSENE_CALL api_vehicle_drive_to(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle v = toEngineHandle(vehicle);
+    if (!engine::entity::exists(v)) return KEROSENE_BAD_HANDLE;
+    if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
+    return engine::vehicle::driveTo(v, toVec(at), speed, style) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_leave_vehicle(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    engine::ped::leaveVehicle(p);
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_blip_attach(void* ctx, KeroHandle entity, uint32_t sprite, uint32_t colour) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    (void)colour;  // this build has no blip-colour native; the style's default colour is used
+    const engine::Handle e = toEngineHandle(entity);
+    if (!engine::entity::exists(e)) return KEROSENE_BAD_HANDLE;
+    if (a->world.blips.size() >= size_t(KEROSENE_MAX_WORLD_BLIPS)) {
+        limitReached(*a, "world blips");
+        return KEROSENE_LIMIT;
+    }
+    int blip = engine::blips::addAt(engine::entity::position(e), sprite);
+    if (!blip) return KEROSENE_ERROR;
+    engine::blips::attach(blip, e);
+    a->world.blips.push_back(blip);
+    return blip;
+}
+
+int32_t KEROSENE_CALL api_blip_remove(void* ctx, int32_t blip) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!ownsBlip(*a, blip)) return KEROSENE_BAD_HANDLE;
+    int b = blip;
+    engine::blips::remove(b);
+    a->world.blips.erase(std::remove(a->world.blips.begin(), a->world.blips.end(), blip), a->world.blips.end());
+    return KEROSENE_OK;
+}
+
 void fillApi(Addon& a) {
     KeroseneApiV1& t = a.api;
     t = KeroseneApiV1{};
@@ -897,6 +1262,27 @@ void fillApi(Addon& a) {
     t.add_text_input = api_add_text_input;
     t.item_set_text = api_item_set_text;
     t.item_set_saved = api_item_set_saved;
+    // World API (ABI 1.2)
+    t.player_pos = api_player_pos;
+    t.wanted_get = api_wanted_get;
+    t.wanted_clear = api_wanted_clear;
+    t.peds_near = api_peds_near;
+    t.ped_info = api_ped_info;
+    t.side_create = api_side_create;
+    t.side_relation = api_side_relation;
+    t.ped_set_side = api_ped_set_side;
+    t.ped_get_side = api_ped_get_side;
+    t.ped_fight = api_ped_fight;
+    t.ped_go_to = api_ped_go_to;
+    t.ped_combat_style = api_ped_combat_style;
+    t.ped_arm_set = api_ped_arm_set;
+    t.spawn_ped = api_spawn_ped;
+    t.spawn_vehicle_crew = api_spawn_vehicle_crew;
+    t.despawn = api_despawn;
+    t.vehicle_drive_to = api_vehicle_drive_to;
+    t.blip_attach = api_blip_attach;
+    t.blip_remove = api_blip_remove;
+    t.ped_leave_vehicle = api_ped_leave_vehicle;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
@@ -1114,7 +1500,10 @@ bool load(const Module& mod) {
         util::log("addon %s: rejected (kerosene_addon_info failed or gave no valid id)", mod.file.c_str());
         return false;
     }
-    if (info.abi_major != KEROSENE_ADDON_ABI_MAJOR || info.abi_minor > KEROSENE_ADDON_ABI_MINOR) {
+    // Only the major version must match: a newer minor is the same layout with fields added at the end, and an addon
+    // that uses them is expected to check KEROSENE_API_HAS (size and offset) first. So a minor-2 addon still loads on
+    // a minor-1 host; the fields it does not find read as null and its HAS checks are false.
+    if (info.abi_major != KEROSENE_ADDON_ABI_MAJOR) {
         util::log("addon %s: rejected (built for addon API %u.%u, this Kerosene has %u.%u)", info.id, info.abi_major, info.abi_minor,
                   KEROSENE_ADDON_ABI_MAJOR, KEROSENE_ADDON_ABI_MINOR);
         return false;
