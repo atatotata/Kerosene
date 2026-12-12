@@ -181,12 +181,15 @@ typedef struct KeroSpawnQuery {
     uint32_t seed;           /* 0 = Kerosene picks a rotating per-addon value; otherwise the search start */
     float min_separation;    /* 0 = default 2.0 m: reject a point this close to a recent result of this addon */
     float avoid_player;      /* 0 = default 5.0 m: reject a point this close to the player */
+    KeroVec3 cover_from;     /* PREFER_COVER / NEAR_COVER look toward this point (e.g. the enemy area); zero = the enemy
+                              * handle when set, otherwise the player. Only read when the struct size covers it. */
 } KeroSpawnQuery;
 
 enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
 enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
-       KEROSENE_SPAWN_USE_PLACEMENT = 16 };
+       KEROSENE_SPAWN_USE_PLACEMENT = 16,
+       KEROSENE_SPAWN_PREFER_COVER = 32 };  /* soft: score cover, but never fail the query when there is none */
 
 /* vehicle_info: what a vehicle is and where. size = sizeof(KeroVehicleInfoV1); it may be read on any vehicle. */
 typedef struct KeroVehicleInfoV1 {

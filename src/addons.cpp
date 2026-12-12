@@ -131,6 +131,7 @@ struct Addon {
     // addon (a ring), so a burst of spawns spreads out instead of stacking on one pavement node. Cleared with the world.
     engine::Vec3 spawnPoints[64]{};
     int spawnPointCount = 0, spawnPointNext = 0;
+    int spawnCovered = 0, spawnOpen = 0;  // results of PREFER_COVER / NEAR_COVER placement so far
     std::atomic<uint32_t> spawnSeq{0};    // rotating start for a query whose seed is 0
 };
 
@@ -339,6 +340,8 @@ void worldCleanup(Addon& a) {
     a.world.vehicles.clear();
     a.spawnPointCount = 0;
     a.spawnPointNext = 0;
+    a.spawnCovered = 0;
+    a.spawnOpen = 0;
     // A player relation set through player_side_relation goes back to neutral before the group is freed.
     const engine::Handle player = engine::world::player();
     const uint32_t playerGroup = engine::entity::exists(player) ? engine::ped::sideGuarded(player) : 0;
@@ -1134,9 +1137,9 @@ int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t pr
     }
     engine::combat::apply(p, s);
     if (cover) {
-        // GTA's CanUseCover combat attribute is 0; the attribute ids are not in this game's build table, so the id is
-        // the guide's, like the rest of the attribute table.
-        engine::combat::attribute(p, 0, true);
+        // Cover use goes through the build's own behaviour-flag table (Flag::UseCover -> 102 on 1794606036, read from
+        // the executable and verified in game; tools/re/combat). The old extra SET_PED_COMBAT_ATTRIBUTES(ped, 0) was
+        // GTA V's CanUseCover id from a guide, not this game's, so it is gone.
         if (preset == KEROSENE_COMBAT_COVER_HOLD)
             engine::combat::sphereDefensiveArea(p, engine::entity::position(p), 10.f, true, false, true);
     }
@@ -1306,6 +1309,45 @@ static bool coverWithin3m(const engine::Vec3& at, const engine::Vec3& enemy) {
     if (!engine::world::losProbe(a, b, &los) || !los.hit) return false;
     return los.distance >= 0.f && los.distance <= 3.f;
 }
+// PREFER_COVER scoring: a chest-height (1.0 m) probe from the candidate toward coverFrom that hits within 0.5-4 m is
+// full cover (2); a crouch-height (0.5 m) probe that hits within 4 m is partial cover (1). -1: no probe was available
+// (budget spent or faulted), so the caller keeps its normal candidate rather than reading it as open.
+static int coverScore(const engine::Vec3& cand, const engine::Vec3& coverFrom, float* hitDist, int* probesUsed) {
+    if (hitDist) *hitDist = -1.f;
+    if (probesUsed) *probesUsed = 0;
+    engine::Vec3 dir{coverFrom.x - cand.x, coverFrom.y - cand.y, 0.f};
+    const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+    if (len > 0.001f) {
+        dir.x /= len;
+        dir.y /= len;
+    } else {
+        dir = {1.f, 0.f, 0.f};  // coverFrom right on the point: probe in a fixed direction rather than skip
+    }
+    auto probe = [&](float eye) {
+        engine::world::ShapeResult los;
+        const engine::Vec3 from{cand.x, cand.y, cand.z + eye};
+        const engine::Vec3 to{from.x + dir.x * 4.f, from.y + dir.y * 4.f, from.z};
+        return engine::world::losProbeBudgeted(from, to, &los, engine::Handle{}) ? los : engine::world::ShapeResult{};
+    };
+    engine::world::ShapeResult chest = probe(1.0f);
+    if (chest.answered) {
+        if (probesUsed) *probesUsed = 1;
+        if (chest.hit && chest.distance >= 0.5f && chest.distance <= 4.f) {
+            if (hitDist) *hitDist = chest.distance;
+            return 2;
+        }
+    } else {
+        return -1;
+    }
+    engine::world::ShapeResult crouch = probe(0.5f);
+    if (!crouch.answered) { if (probesUsed && chest.answered) *probesUsed = 1; return 0; }
+    if (probesUsed) *probesUsed = 2;
+    if (crouch.hit && crouch.distance >= 0.f && crouch.distance <= 4.f) {
+        if (hitDist) *hitDist = crouch.distance;
+        return 1;
+    }
+    return 0;
+}
 static float flatDistance(const engine::Vec3& a, const engine::Vec3& b) {
     const float dx = a.x - b.x, dy = a.y - b.y;
     return std::sqrt(dx * dx + dy * dy);
@@ -1321,6 +1363,8 @@ struct SpawnTally {
     int noCollision = 0, noNode = 0, tooNear = 0, roof = 0, road = 0, seen = 0, noCover = 0;
     bool budgetHit = false;  // the per-call time budget stopped the collision waits
     double ms = 0;           // time spent in the call
+    float coverDist = -1.f;  // nearest cover hit for the chosen point, -1 when none
+    int probes = 0;          // placement probes spent on cover scoring
 };
 
 // The appended fields, with their defaults. A shorter (older) query keeps working and gets them.
@@ -1328,6 +1372,8 @@ struct SpawnExtras {
     uint32_t seed = 0;
     float minSep = 2.0f;
     float avoidPlayer = 5.0f;
+    bool hasCoverFrom = false;
+    engine::Vec3 coverFrom{};
 };
 static SpawnExtras spawnExtras(const KeroSpawnQuery& q) {
     SpawnExtras e;
@@ -1335,6 +1381,14 @@ static SpawnExtras spawnExtras(const KeroSpawnQuery& q) {
     if (q.size >= base + sizeof(uint32_t)) e.seed = q.seed;
     if (q.size >= base + sizeof(uint32_t) + sizeof(float) && q.min_separation > 0.f) e.minSep = q.min_separation;
     if (q.size >= base + 2 * sizeof(uint32_t) + sizeof(float) && q.avoid_player > 0.f) e.avoidPlayer = q.avoid_player;
+    // cover_from is only read when the caller's struct covers it; all zero means "use the enemy/player fallback".
+    if (q.size >= base + 2 * sizeof(uint32_t) + 2 * sizeof(float) + sizeof(KeroVec3)) {
+        const engine::Vec3 c = toVec(q.cover_from);
+        if (c.x != 0.f || c.y != 0.f || c.z != 0.f) {
+            e.hasCoverFrom = true;
+            e.coverFrom = c;
+        }
+    }
     return e;
 }
 static uint32_t spawnSeed(Addon& a, const SpawnExtras& e) {
@@ -1374,6 +1428,13 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     engine::world::Inside insidePlayer;
     if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
     const bool road = q.mode == KEROSENE_SPAWN_ROAD;
+    const bool preferCover = (q.flags & KEROSENE_SPAWN_PREFER_COVER) != 0;
+    const bool nearCover = (q.flags & KEROSENE_SPAWN_NEAR_COVER) != 0;
+    const bool coverMode = !road && (preferCover || nearCover);  // PREFER_COVER is foot-only, as NEAR_COVER already is
+    const engine::Vec3 coverToward = ex.hasCoverFrom ? ex.coverFrom : enemy;
+    constexpr int kMaxCoverCandidates = 6;
+    engine::Vec3 coverCandidates[kMaxCoverCandidates]{};
+    int coverCandidateCount = 0;
     SpawnTally counts;
     // The start of the golden-angle sequence is rotated per search, so identical queries do not all try the same first
     // point (the old fixed i=0 start always sampled centre+(minR,0,0) and snapped to the same pavement node).
@@ -1442,18 +1503,61 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
             ++counts.seen;
             continue;
         }
-        if ((q.flags & KEROSENE_SPAWN_NEAR_COVER) && !coverWithin3m(cand, enemy)) {
+        if (!coverMode && nearCover && !coverWithin3m(cand, enemy)) {
             ++counts.noCover;
             continue;
         }
         if (nearRemembered(a, cand, ex.minSep)) { ++counts.tooNear; continue; }
         if (playerKnown && flatDistance(cand, playerAt) < ex.avoidPlayer) { ++counts.tooNear; continue; }
+        if (coverMode) {
+            // Score candidates instead of first-pass-wins: keep up to six valid points, then pick the best covered.
+            coverCandidates[coverCandidateCount++] = cand;
+            if (coverCandidateCount >= kMaxCoverCandidates) break;
+            continue;
+        }
         *out = cand;
         *method = road ? "road node" : "pavement";
         rememberSpawn(a, cand);
         counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
         return true;
+    }
+
+    if (coverMode && coverCandidateCount > 0) {
+        // Six placement probes per query, from their own budget (engine::losProbeBudgeted); the climb throttle is
+        // untouched. A probe that cannot run leaves the normal candidate in place rather than counting as open.
+        engine::world::beginPlacementProbes(12);
+        int best = -1, bestScore = -1;
+        float bestDist = -1.f;
+        for (int i = 0; i < coverCandidateCount; ++i) {
+            if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
+            float d = -1.f;
+            int used = 0;
+            const int score = coverScore(coverCandidates[i], coverToward, &d, &used);
+            counts.probes += used;
+            if (score < 0) break;
+            if (score > bestScore) { bestScore = score; best = i; bestDist = d; }
+        }
+        if (best < 0 && preferCover) { best = 0; bestScore = 0; }  // probes unavailable: PREFER still never fails
+        if (best >= 0 && (bestScore > 0 || preferCover)) {
+            const engine::Vec3 chosen = coverCandidates[best];
+            if (bestScore > 0) {
+                ++a.spawnCovered;
+                *method = "pavement+cover";
+                counts.coverDist = bestDist;
+            } else {
+                ++a.spawnOpen;
+                *method = "pavement (open)";
+                counts.coverDist = -1.f;
+            }
+            *out = chosen;
+            rememberSpawn(a, chosen);
+            counts.ms = (util::now() - started) * 1000.0;
+            if (tally) *tally = counts;
+            return true;
+        }
+        // NEAR_COVER alone is hard: uncovered candidates are rejects, and the ring fallback follows below.
+        counts.noCover += coverCandidateCount;
     }
 
     // Nothing passed: never the exact centre. Try up to eight ring angles (rotated by the seed), ground-snapped and
@@ -1509,11 +1613,11 @@ static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const Spa
     const float dCentre = flatDistance(centre, at);
     const float dPlayer = playerKnown ? flatDistance(playerAt, at) : -1.f;
     util::log("world: spawn point %s at %.1f %.1f %.1f (%.1f m from centre, %.1f m from player) for %s query "
-              "(%.1f..%.1f m, flags %u) in %.0f ms%s; rejects: collision %d, node %d, near %d, roof %d, road %d, "
-              "seen %d, cover %d",
+              "(%.1f..%.1f m, flags %u) in %.0f ms%s; cover %.1f m, probes %d; rejects: collision %d, node %d, near %d, "
+              "roof %d, road %d, seen %d, cover %d",
               method, at.x, at.y, at.z, dCentre, dPlayer, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot",
               double(q.min_radius), double(q.max_radius), q.flags, r.ms, r.budgetHit ? " (hit its budget)" : "",
-              r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen, r.noCover);
+              double(r.coverDist), r.probes, r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen, r.noCover);
 }
 
 // ---- road nodes (World API vehicle extension) ---------------------------------------------------
