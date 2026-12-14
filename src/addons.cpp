@@ -408,7 +408,7 @@ void releaseAdopted(Addon& a, size_t i) {
     a.world.adopted.erase(a.world.adopted.begin() + long(i));
     const engine::Handle p = ad.ped;
     if (!engine::entity::exists(p) || engine::entity::isDead(p)) return;
-    if (ad.side) engine::ped::setSide(p, ad.side);
+    if (ad.side) engine::ped::setSideGuarded(p, ad.side);
     engine::ped::clearTasksGuarded(p);
     if (ad.madeMission && !ad.wasMission) engine::entity::noLongerNeeded(p);
     static double lastLog = -1e9;
@@ -1193,6 +1193,14 @@ static KeroHandle toKeroHandle(const engine::Handle& h) {
 static bool haveShape(const KeroVec3& v) { return v.x != 0.f || v.y != 0.f || v.z != 0.f; }
 static engine::Vec3 toVec(const KeroVec3& v) { return engine::Vec3{v.x, v.y, v.z}; }
 
+// A ped the World API may task or mutate: it exists, it is a ped, and it is neither dead nor killed. The game keeps
+// a dying ped's handle valid for a moment after it has dropped the task and target state those natives read, so
+// tasking or querying one is how a World API call faults. Dead adopted peds are released without this check.
+static bool pedTaskable(const engine::Handle& p) {
+    return engine::entity::exists(p) && engine::entity::isPed(p) && !engine::entity::isDead(p) &&
+           !engine::ped::isKilled(p);
+}
+
 static uint32_t categoryOf(const engine::Handle& p, uint64_t model) {
     if (!engine::ped::isHuman(p)) return KEROSENE_CATEGORY_ANIMAL;
     if (const models::Model* m = models::find(models::PEDS, model)) {
@@ -1306,17 +1314,22 @@ int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out
     info.size = sizeof(KeroPedInfoV1);
     info.model = model;
     info.kind = engine::ped::isHuman(p) ? KEROSENE_KIND_PED : KEROSENE_KIND_ANIMAL;
-    info.alive = (!engine::entity::isDead(p) && !engine::ped::isKilled(p)) ? 1u : 0u;
-    const engine::Handle veh = engine::ped::vehicleUsing(p);
-    info.in_vehicle = engine::ped::inAnyVehicle(p) ? 1u : 0u;
-    info.vehicle = toKeroHandle(veh);
-    info.side = engine::ped::side(p);
+    // Alive first: the behaviour reads below touch task and vehicle state the game has already dropped when a ped
+    // dies. A dead ped keeps its identity (model, side, position, health), but is not asked what it fights or rides.
+    const bool alive = !engine::entity::isDead(p) && !engine::ped::isKilled(p);
+    info.alive = alive ? 1u : 0u;
+    info.side = engine::ped::sideGuarded(p);
     info.home_side = engine::ped::homeSide(p);
     info.category = categoryOf(p, model);
     if (engine::ped::isPlayer(p)) info.flags |= KEROSENE_PEDFLAG_PLAYER;
     if (bodyguards::isBodyguard(p)) info.flags |= KEROSENE_PEDFLAG_BODYGUARD;
-    if (engine::tags::pedArmed(p, 2)) info.flags |= KEROSENE_PEDFLAG_ARMED;
-    if (engine::ped::currentTarget(p).valid()) info.flags |= KEROSENE_PEDFLAG_IN_COMBAT;
+    if (alive) {
+        const engine::Handle veh = engine::ped::vehicleUsing(p);
+        info.in_vehicle = engine::ped::inAnyVehicle(p) ? 1u : 0u;
+        info.vehicle = toKeroHandle(veh);
+        if (engine::tags::pedArmed(p, 2)) info.flags |= KEROSENE_PEDFLAG_ARMED;
+        if (engine::ped::currentTargetGuarded(p).valid()) info.flags |= KEROSENE_PEDFLAG_IN_COMBAT;
+    }
     const engine::Vec3 at = engine::entity::position(p);
     info.pos = KeroVec3{at.x, at.y, at.z};
     info.heading = engine::entity::heading(p);
@@ -1370,8 +1383,8 @@ int32_t KEROSENE_CALL api_ped_set_side(void* ctx, KeroHandle ped, uint32_t side)
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (!ownsSide(*a, side)) return KEROSENE_BAD_ARG;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
-    engine::ped::setSide(p, side);
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
+    engine::ped::setSideGuarded(p, side);
     return KEROSENE_OK;
 }
 
@@ -1387,17 +1400,15 @@ int32_t KEROSENE_CALL api_ped_fight(void* ctx, KeroHandle ped, KeroHandle target
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped), t = toEngineHandle(target);
-    if (!engine::entity::exists(p) || !engine::entity::exists(t)) return KEROSENE_BAD_HANDLE;
-    if (!engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
-    engine::ped::fight(p, t);
-    return KEROSENE_OK;
+    if (!pedTaskable(p) || !pedTaskable(t)) return KEROSENE_BAD_HANDLE;
+    return engine::ped::fightGuarded(p, t) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_ped_go_to(void* ctx, KeroHandle ped, KeroVec3 at, float speed) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
     return engine::ped::goToCoord(p, toVec(at), speed) ? KEROSENE_OK : KEROSENE_ERROR;
 }
@@ -1406,7 +1417,7 @@ int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t pr
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     if (preset < KEROSENE_COMBAT_STAND || preset > KEROSENE_COMBAT_COVER_ADVANCE) return KEROSENE_BAD_ARG;
     using F = engine::combat::Flag;
     const bool cover = preset == KEROSENE_COMBAT_COVER_HOLD || preset == KEROSENE_COMBAT_COVER_ADVANCE;
@@ -1447,7 +1458,7 @@ int32_t KEROSENE_CALL api_ped_arm_set(void* ctx, KeroHandle ped, int32_t set) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     if (set < 0 || set >= engine::ped::weaponSetCount()) return KEROSENE_BAD_ARG;
     engine::ped::giveWeaponSet(p, set);
     return KEROSENE_OK;
@@ -1458,7 +1469,7 @@ int32_t KEROSENE_CALL api_ped_accuracy(void* ctx, KeroHandle ped, int32_t accura
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (accuracy < 0 || accuracy > 100) return KEROSENE_BAD_ARG;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     // Only the addon's own peds: another addon's or a game ped is not ours to tune.
     if (!ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
     return engine::ped::setAccuracyGuarded(p, int(accuracy)) ? KEROSENE_OK : KEROSENE_ERROR;
@@ -1543,7 +1554,7 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
         engine::Vec3 spot = toVec(at);
         spot.x += 0.5f * float(i + 1);
         if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : i - 1);
+        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : i - 1);
         a->world.peds.push_back(ph);
         out_peds[i] = toKeroHandle(ph);
         ++made;
@@ -1635,9 +1646,8 @@ int32_t KEROSENE_CALL api_ped_leave_vehicle(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
-    engine::ped::leaveVehicle(p);
-    return KEROSENE_OK;
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
+    return engine::ped::leaveVehicleGuarded(p) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 // ---- placement ---------------------------------------------------------------------------------
@@ -2273,7 +2283,7 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
     if (!weapon_hash || ammo < 0) return KEROSENE_BAD_ARG;
     // VI_GIVE_ITEM_TO_PED_ASYNC reports through a task and the wrapper waits on it: worker fiber only.
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
@@ -2345,7 +2355,7 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
         engine::Vec3 spot = spawnAt;
         spot.x += 0.5f * float(i + 1);
         if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : i - 1);
+        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : i - 1);
         a->world.peds.push_back(ph);
         out_peds[i] = toKeroHandle(ph);
         ++made;
@@ -2366,7 +2376,7 @@ int32_t KEROSENE_CALL api_air_task(void* ctx, KeroHandle vehicle, int32_t mode, 
     const engine::vehicle::AirKind air = engine::vehicle::airKind(engine::entity::model(v));
     if (air == engine::vehicle::AirKind::None) return KEROSENE_BAD_ARG;
     const engine::Handle pilot = engine::vehicle::pedInSeat(v, -1);
-    if (!pilot.valid()) return KEROSENE_ERROR;
+    if (!pedTaskable(pilot)) return KEROSENE_ERROR;  // a dead pilot is not worth tasking; the vehicle will be cleaned up
     // Mission ids are GTA V's eVehicleMission, as in src\autodrive.cpp: 4 goto, 9 circle, 6 attack, 20 land.
     constexpr int kGoto = 4, kCircle = 9, kAttack = 6, kLand = 20;
     if (air == engine::vehicle::AirKind::Heli) {
@@ -2403,7 +2413,7 @@ int32_t KEROSENE_CALL api_ped_rappel(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
     const engine::Handle v = engine::ped::vehicleUsing(p);
     if (!v.valid() || !ownsVehicle(*a, v)) return KEROSENE_ERROR;
     if (engine::vehicle::airKind(engine::entity::model(v)) != engine::vehicle::AirKind::Heli) return KEROSENE_ERROR;
@@ -2704,7 +2714,7 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
         engine::Vec3 spot = spawnAt;
         spot.x += 0.5f * float(i + 1);
         if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicle(ph, vh, i == 0 ? -1 : int(i) - 1);
+        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : int(i) - 1);
         a->world.peds.push_back(ph);
         out_peds[i] = toKeroHandle(ph);
         ++made;
@@ -2739,11 +2749,11 @@ int32_t KEROSENE_CALL api_ped_parachute(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
     if (engine::ped::inAnyVehicle(p)) {
         const engine::Handle v = engine::ped::vehicleUsing(p);
         if (!v.valid() || !ownsVehicle(*a, v)) return KEROSENE_BAD_HANDLE;
-        engine::ped::leaveVehicle(p);
+        engine::ped::leaveVehicleGuarded(p);
     }
     const uint32_t chute = parachuteHash();
     if (chute && jobs::onWorker()) engine::ped::giveWeaponItemAmmo(p, chute, 1);
@@ -2754,7 +2764,7 @@ int32_t KEROSENE_CALL api_ped_parachute_state(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return -1;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p)) return -1;
+    if (!pedTaskable(p)) return -1;
     return engine::ped::parachuteState(p);
 }
 
@@ -2843,7 +2853,7 @@ int32_t KEROSENE_CALL api_spawn_train_crew(void* ctx, uint64_t model, KeroVec3 a
         engine::Vec3 seat = spot;
         seat.x += 0.5f * float(i + 1);
         if (!engine::assets::createPed(crewModel, seat, 0.f, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicle(ph, th, i == 0 ? -1 : int(i) - 1);
+        engine::ped::putInVehicleGuarded(ph, th, i == 0 ? -1 : int(i) - 1);
         a->world.peds.push_back(ph);
         out_peds[i] = toKeroHandle(ph);
         ++made;
