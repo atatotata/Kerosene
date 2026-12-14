@@ -703,6 +703,17 @@ bool clearTasksGuarded(H p) {
     }
 }
 void fight(H p, H target) { TASK::TASK_COMBAT_PED(E(p), E(target), 0, 0, 0, 0); }
+bool fightGuarded(H p, H target) {
+    constexpr uint64_t kCombat = 0xF8453B7B0E991B7Bull;  // TASK_COMBAT_PED
+    if (!p.valid() || !target.valid() || !nativeUsable(kCombat)) return false;
+    __try {
+        vh::invoke<void>(kCombat, E(p), E(target), 0, 0, 0, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kCombat, "TASK_COMBAT_PED");
+        return false;
+    }
+}
 void follow(H p, H leader, Vec3 off, float pace) {
     TASK::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(E(p), E(leader), toVector3(off), pace, -1, 0.75f, TRUE, FALSE, FALSE, FALSE, FALSE);
 }
@@ -739,12 +750,51 @@ bool taskClimb(H p, bool force) {
     }
 }
 void leaveVehicle(H p) { TASK::TASK_LEAVE_ANY_VEHICLE(E(p), 0, 0); }
+bool leaveVehicleGuarded(H p) {
+    constexpr uint64_t kLeave = 0xC090DDB8AFB2AB20ull;  // TASK_LEAVE_ANY_VEHICLE
+    if (!p.valid() || !nativeUsable(kLeave)) return false;
+    __try {
+        vh::invoke<void>(kLeave, E(p), 0, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kLeave, "TASK_LEAVE_ANY_VEHICLE");
+        return false;
+    }
+}
 bool putInVehicle(H p, H v, int seat) {
     PED::SET_PED_INTO_VEHICLE(E(p), E(v), seat);
     return VEHICLE::GET_PED_IN_VEHICLE_SEAT(E(v), seat) == E(p);
 }
+bool putInVehicleGuarded(H p, H v, int seat) {
+    constexpr uint64_t kIntoVehicle = 0x61E3F9C208A4F29Dull;  // SET_PED_INTO_VEHICLE
+    constexpr uint64_t kSeat = 0x8F49AC9944BF22DDull;         // GET_PED_IN_VEHICLE_SEAT
+    if (!p.valid() || !v.valid() || !nativeUsable(kIntoVehicle)) return false;
+    __try {
+        vh::invoke<void>(kIntoVehicle, E(p), E(v), seat);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kIntoVehicle, "SET_PED_INTO_VEHICLE");
+        return false;
+    }
+    if (!nativeUsable(kSeat)) return true;  // seated; the read-back is a check, not the action
+    __try {
+        return vh::invoke<Entity>(kSeat, E(v), seat) == E(p);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSeat, "GET_PED_IN_VEHICLE_SEAT");
+        return false;
+    }
+}
 void registerTarget(H p, H t) { PED::REGISTER_TARGET(E(p), E(t), TRUE); }
 H currentTarget(H p) { return Hd(PED::GET_CURRENT_TARGET_FOR_PED(E(p))); }
+H currentTargetGuarded(H p) {
+    constexpr uint64_t kTarget = 0x6BFF5F4A3299015Dull;  // GET_CURRENT_TARGET_FOR_PED
+    if (!p.valid() || !nativeUsable(kTarget)) return H{};
+    __try {
+        return Hd(vh::invoke<Entity>(kTarget, E(p)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kTarget, "GET_CURRENT_TARGET_FOR_PED");
+        return H{};
+    }
+}
 void forgetTarget(H p, H t) { PED::_REMOVE_TARGET(E(p), E(t)); }  // guide name; RDR2's _REMOVE_TARGET(ped, targetPed)
 bool facing(H p, H o, float deg) { return PED::IS_PED_FACING_PED(E(p), E(o), deg) != FALSE; }
 void clearDefensiveArea(H p) { PED::REMOVE_PED_DEFENSIVE_AREA(E(p), FALSE); }
@@ -761,6 +811,17 @@ uint32_t sideGuarded(H p) {
     }
 }
 void setSide(H p, uint32_t s) { PED::SET_PED_RELATIONSHIP_GROUP_HASH(E(p), s); }
+bool setSideGuarded(H p, uint32_t s) {
+    constexpr uint64_t kSetGroup = 0x7D62226D37F58B53ull;  // SET_PED_RELATIONSHIP_GROUP_HASH
+    if (!p.valid() || !nativeUsable(kSetGroup)) return false;
+    __try {
+        vh::invoke<void>(kSetGroup, E(p), static_cast<Hash>(s));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kSetGroup, "SET_PED_RELATIONSHIP_GROUP_HASH");
+        return false;
+    }
+}
 void setHomeSide(H p, uint32_t s) { PED::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(E(p), s); }
 // The ped's law flags (RDR2's CLawBehavior: IsLaw, IsCop, CanReportSpottedPlayers, IsGuard, IsPolice, ... as bits),
 // all cleared. Police and security models carry them from their model: with them the game's law system runs the
