@@ -421,6 +421,30 @@ void setInvincible(H e, bool on) {
     ENTITY::SET_ENTITY_CAN_BE_DAMAGED(E(e), on ? FALSE : TRUE);
 }
 void keep(H e) { ENTITY::SET_ENTITY_AS_MISSION_ENTITY(E(e), TRUE, TRUE); }
+bool isMissionEntity(H e) {
+    constexpr uint64_t kId = 0xB24B442EEC7E6F09ull;  // IS_ENTITY_A_MISSION_ENTITY
+    if (!e.valid() || !nativeUsable(kId)) return false;
+    __try {
+        return vh::invoke<BOOL>(kId, E(e)) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kId, "IS_ENTITY_A_MISSION_ENTITY");
+        return false;
+    }
+}
+// Hands an entity back to the game: it may stream out or be cleaned up as the game sees fit. Takes a reference cell,
+// as the native does.
+bool noLongerNeeded(H e) {
+    constexpr uint64_t kId = 0xE9D4698BB68E2D07ull;  // SET_ENTITY_AS_NO_LONGER_NEEDED
+    if (!e.valid() || !nativeUsable(kId)) return false;
+    __try {
+        Entity ref = E(e);
+        vh::invoke<void>(kId, reinterpret_cast<Any>(&ref));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kId, "SET_ENTITY_AS_NO_LONGER_NEEDED");
+        return false;
+    }
+}
 void teleport(H e, Vec3 at) { game::teleport(E(e), toVector3(at)); }
 bool remove(H& e) {
     Entity x = E(e);
@@ -583,6 +607,17 @@ int parachuteState(H p) {
 void clearTasks(H p, bool immediately) {
     if (immediately) TASK::CLEAR_PED_TASKS_IMMEDIATELY(E(p), FALSE, FALSE);
     else TASK::CLEAR_PED_TASKS(E(p), FALSE, FALSE);
+}
+bool clearTasksGuarded(H p) {
+    constexpr uint64_t kId = 0xE9500D321E10C3EDull;  // CLEAR_PED_TASKS
+    if (!p.valid() || !nativeUsable(kId)) return false;
+    __try {
+        vh::invoke<void>(kId, E(p), FALSE, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kId, "CLEAR_PED_TASKS");
+        return false;
+    }
 }
 void fight(H p, H target) { TASK::TASK_COMBAT_PED(E(p), E(target), 0, 0, 0, 0); }
 void follow(H p, H leader, Vec3 off, float pace) {

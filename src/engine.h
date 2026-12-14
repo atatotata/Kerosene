@@ -133,6 +133,8 @@ int maxHealth(Handle e);
 void setHealth(Handle e, int value);                // sets the maximum too
 void setInvincible(Handle e, bool on);              // no damage at all
 void keep(Handle e);                                // never streamed out or cleaned up by the game
+bool isMissionEntity(Handle e);                     // IS_ENTITY_A_MISSION_ENTITY, fault-guarded; false when off
+bool noLongerNeeded(Handle e);                      // SET_ENTITY_AS_NO_LONGER_NEEDED, fault-guarded; the game's again
 void teleport(Handle e, Vec3 at);
 bool remove(Handle& e);                             // true when it is gone
 uint64_t model(Handle e);                           // the game's 64-bit model key
@@ -178,6 +180,7 @@ int parachuteState(Handle p);                       // GET_PED_PARACHUTE_STATE; 
 
 // Tasks
 void clearTasks(Handle p, bool immediately);
+bool clearTasksGuarded(Handle p);                   // CLEAR_PED_TASKS, fault-guarded; false when it faults or is off
 void fight(Handle p, Handle target);
 void follow(Handle p, Handle leader, Vec3 offset, float pace);  // pace: 1 walk, 2 run, 3 sprint
 void standStill(Handle p);
