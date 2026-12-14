@@ -1504,6 +1504,8 @@ Kerosene.
 | `air_task(vehicle, mode, at, target, speed, radius, altitude)` | UI | your aircraft's pilot: `KEROSENE_AIR_GOTO`, `_CIRCLE`, `_CHASE`, `_LAND` |
 | `ped_rappel(ped)` | UI | your ped in one of your helicopters: `TASK_RAPPEL_FROM_HELI` |
 | `entity_height_above_ground(entity)` | UI | `GET_ENTITY_HEIGHT_ABOVE_GROUND` for any ped or vehicle; -1 when unavailable |
+| `ped_adopt(ped, flags)` | UI | adopt an existing ambient ped; `KEROSENE_ADOPT_MISSION` makes it a mission entity while you hold it |
+| `ped_release(ped)` | UI | give an adopted ped back: its group and tasks restored, never deleted |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1583,6 +1585,21 @@ changing them was suspected of a field crash. Give your peds a side of your own 
 player's relationship group are written (both directions, so fights and help are mutual). `KEROSENE_BAD_ARG` when the
 side is not yours or the level is outside 0-5, `KEROSENE_BAD_HANDLE` when there is no player. When the side is removed
 (including when the addon stops or reloads) its relation to the player is set back to `KEROSENE_REL_NEUTRAL` (3).
+
+### Adopting ambient peds
+
+`ped_adopt` takes a ped that already exists in the world — traffic, a pedestrian, a gang member — and makes it one
+of yours for the World API. It accepts only a ped that exists, is alive, is not the player, is not in the player's
+group or a bodyguard, and is not owned by any addon: otherwise it returns `KEROSENE_BAD_HANDLE` (gone, dead, the
+player, another addon's) or `KEROSENE_BAD_ARG` (the player's group, a bodyguard). It records the ped's relationship
+group and mission state, and `KEROSENE_ADOPT_MISSION` (1) makes it a mission entity so the game does not stream it
+out. An adopted ped joins your owned list, so `ped_accuracy`, `ped_set_side`, `ped_fight` and the other owned-ped
+calls work on it, and it counts toward the 48-ped cap (`KEROSENE_LIMIT` when full). `despawn` refuses it
+(`KEROSENE_BAD_ARG`): use `ped_release`, which restores the original group, clears its tasks, lets go of the mission
+flag if you set it, and drops it from your list. A ped that died meanwhile is simply dropped.
+
+Kerosene never deletes an adopted ped. When your addon stops, faults off or reloads, `ped_adopt`ed peds are
+released — before your sides are removed — and go back to the world as they were.
 
 ### Transport and places
 
