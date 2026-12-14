@@ -216,11 +216,14 @@ typedef struct KeroPlace {
     char name[48];
 } KeroPlace;
 
-/* The kind values places_near takes (order and values match the shipped Ped War 0.4.0 header). */
+/* The kind values places_near takes (fixed for addons: check KEROSENE_API_HAS before using the call). */
 enum { KEROSENE_PLACE_AIRPORT = 0, KEROSENE_PLACE_MARINA = 1, KEROSENE_PLACE_HELIPAD = 2,
        KEROSENE_PLACE_STATION = 3 };
 
 enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
+
+/* Flags for ped_adopt. KEROSENE_ADOPT_MISSION marks the ped as a mission entity while you hold it. */
+enum { KEROSENE_ADOPT_MISSION = 1 };
 
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,

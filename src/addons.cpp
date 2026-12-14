@@ -94,8 +94,16 @@ struct Subscription {
     void* user;
 };
 
+struct AdoptedPed {              // an ambient ped this addon adopted: not spawned, so never deleted
+    engine::Handle ped;
+    uint32_t side = 0;           // the relationship group it had before
+    bool wasMission = false;     // it was already a mission entity, so release leaves that alone
+    bool madeMission = false;    // we made it one with KEROSENE_ADOPT_MISSION
+};
+
 struct World {
     std::vector<engine::Handle> peds, vehicles;
+    std::vector<AdoptedPed> adopted;  // owned too, but released rather than removed
     std::vector<uint32_t> sides;
     std::vector<int32_t> blips;
 };
@@ -341,6 +349,24 @@ bool hasDataFiles(const Addon& a) {
 #endif
 }
 
+// An adopted ped goes back to the world as it was: its group, its tasks, and its mission flag if we set it. Kerosene
+// never deletes an adopted ped, so this is also what an unload, a fault or a reload does. Dead peds are just dropped.
+void releaseAdopted(Addon& a, size_t i) {
+    const AdoptedPed ad = a.world.adopted[i];
+    a.world.adopted.erase(a.world.adopted.begin() + long(i));
+    const engine::Handle p = ad.ped;
+    if (!engine::entity::exists(p) || engine::entity::isDead(p)) return;
+    if (ad.side) engine::ped::setSide(p, ad.side);
+    engine::ped::clearTasksGuarded(p);
+    if (ad.madeMission && !ad.wasMission) engine::entity::noLongerNeeded(p);
+    static double lastLog = -1e9;
+    const double now = util::now();
+    if (now - lastLog >= 2.0) {
+        lastLog = now;
+        util::log("world: released 0x%016llX%016llX", (unsigned long long)p.a, (unsigned long long)p.b);
+    }
+}
+
 // Everything the World API made for this addon goes: its blips, its peds, its vehicles (occupants first) and its sides.
 void worldCleanup(Addon& a) {
     for (int32_t b : a.world.blips) {
@@ -348,6 +374,8 @@ void worldCleanup(Addon& a) {
         engine::blips::remove(blip);
     }
     a.world.blips.clear();
+    // Adopted peds are released, never deleted, and before the sides they are on go away.
+    for (size_t i = a.world.adopted.size(); i-- > 0;) releaseAdopted(a, i);
     for (engine::Handle& p : a.world.peds) engine::entity::remove(p);
     a.world.peds.clear();
     for (engine::Handle& v : a.world.vehicles) {
@@ -1121,8 +1149,22 @@ static uint64_t resolveModel(uint64_t model) {
 static bool ownsSide(const Addon& a, uint32_t side) {
     return std::find(a.world.sides.begin(), a.world.sides.end(), side) != a.world.sides.end();
 }
+// Every owned ped counts against the 48-ped cap, spawned and adopted alike.
+static size_t pedCount(const Addon& a) { return a.world.peds.size() + a.world.adopted.size(); }
+static const AdoptedPed* adoptedPed(const Addon& a, engine::Handle ped) {
+    for (const AdoptedPed& ad : a.world.adopted)
+        if (ad.ped == ped) return &ad;
+    return nullptr;
+}
 static bool ownsPed(const Addon& a, engine::Handle ped) {
-    return std::find(a.world.peds.begin(), a.world.peds.end(), ped) != a.world.peds.end();
+    if (std::find(a.world.peds.begin(), a.world.peds.end(), ped) != a.world.peds.end()) return true;
+    return adoptedPed(a, ped) != nullptr;
+}
+// Another addon already has it: adopting it would give two owners and two releases.
+static bool ownedByAnyAddon(const engine::Handle& ped) {
+    for (const auto& other : g_addons)
+        if (ownsPed(*other, ped)) return true;
+    return false;
 }
 static bool ownsVehicle(const Addon& a, engine::Handle vehicle) {
     return std::find(a.world.vehicles.begin(), a.world.vehicles.end(), vehicle) != a.world.vehicles.end();
@@ -1356,7 +1398,7 @@ static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float
     if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (a->world.peds.size() >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -1383,7 +1425,7 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
         limitReached(*a, "world vehicles");
         return KEROSENE_LIMIT;
     }
-    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -1440,6 +1482,8 @@ int32_t KEROSENE_CALL api_despawn(void* ctx, KeroHandle entity) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle h = toEngineHandle(entity);
+    // An adopted ped is not ours to delete: it goes back to the world with ped_release.
+    if (adoptedPed(*a, h)) return KEROSENE_BAD_ARG;
     for (size_t i = 0; i < a->world.peds.size(); ++i)
         if (a->world.peds[i] == h) {
             engine::entity::remove(a->world.peds[i]);
@@ -1454,6 +1498,55 @@ int32_t KEROSENE_CALL api_despawn(void* ctx, KeroHandle entity) {
             return KEROSENE_OK;
         }
     return KEROSENE_BAD_HANDLE;
+}
+
+int32_t KEROSENE_CALL api_ped_release(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    for (size_t i = 0; i < a->world.adopted.size(); ++i)
+        if (a->world.adopted[i].ped == p) {
+            releaseAdopted(*a, i);
+            return KEROSENE_OK;
+        }
+    return KEROSENE_BAD_HANDLE;
+}
+
+int32_t KEROSENE_CALL api_ped_adopt(void* ctx, KeroHandle ped, uint32_t flags) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (flags & ~uint32_t(KEROSENE_ADOPT_MISSION)) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::entity::isDead(p) || engine::ped::isKilled(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::ped::isPlayer(p)) return KEROSENE_BAD_HANDLE;
+    // Not ours to take: another addon's ped (spawned or adopted) stays its own.
+    if (ownedByAnyAddon(p)) return KEROSENE_BAD_HANDLE;
+    // The player's companions belong to the player: a bodyguard is an argument error, the group the same.
+    if (bodyguards::isBodyguard(p)) return KEROSENE_BAD_ARG;
+    const engine::Handle player = engine::world::player();
+    if (engine::entity::exists(player)) {
+        const engine::Handle group = engine::ped::groupOf(player);
+        if (group.valid() && engine::ped::inGroup(p, group)) return KEROSENE_BAD_ARG;
+    }
+    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        limitReached(*a, "world peds");
+        return KEROSENE_LIMIT;
+    }
+    AdoptedPed ad;
+    ad.ped = p;
+    ad.side = engine::ped::sideGuarded(p);
+    ad.wasMission = engine::entity::isMissionEntity(p);
+    ad.madeMission = (flags & KEROSENE_ADOPT_MISSION) != 0;
+    if (ad.madeMission) engine::vehicle::missionEntity(p);
+    a->world.adopted.push_back(ad);
+    static double lastLog = -1e9;
+    const double now = util::now();
+    if (now - lastLog >= 2.0) {
+        lastLog = now;
+        util::log("world: adopted 0x%016llX%016llX (group %08X)", (unsigned long long)p.a, (unsigned long long)p.b, ad.side);
+    }
+    return KEROSENE_OK;
 }
 
 int32_t KEROSENE_CALL api_vehicle_drive_to(void* ctx, KeroHandle vehicle, KeroVec3 at, float speed, int32_t style) {
@@ -2138,7 +2231,7 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
         limitReached(*a, "world vehicles");
         return KEROSENE_LIMIT;
     }
-    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -2504,7 +2597,7 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
         limitReached(*a, "world vehicles");
         return KEROSENE_LIMIT;
     }
-    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -2611,7 +2704,7 @@ int32_t KEROSENE_CALL api_spawn_train_crew(void* ctx, uint64_t model, KeroVec3 a
         limitReached(*a, "world vehicles");
         return KEROSENE_LIMIT;
     }
-    if (a->world.peds.size() + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -2717,7 +2810,7 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (a->world.peds.size() >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
         limitReached(*a, "world peds");
         return KEROSENE_LIMIT;
     }
@@ -2905,6 +2998,8 @@ void fillApi(Addon& a) {
     t.places_near = api_places_near;
     t.spawn_train_crew = api_spawn_train_crew;
     t.train_speed = api_train_speed;
+    t.ped_adopt = api_ped_adopt;
+    t.ped_release = api_ped_release;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
