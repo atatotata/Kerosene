@@ -182,13 +182,17 @@ int parachuteState(Handle p);                       // GET_PED_PARACHUTE_STATE; 
 void clearTasks(Handle p, bool immediately);
 bool clearTasksGuarded(Handle p);                   // CLEAR_PED_TASKS, fault-guarded; false when it faults or is off
 void fight(Handle p, Handle target);
+bool fightGuarded(Handle p, Handle target);         // TASK_COMBAT_PED, fault-guarded; false when refused or off
 void follow(Handle p, Handle leader, Vec3 offset, float pace);  // pace: 1 walk, 2 run, 3 sprint
 void standStill(Handle p);
 bool goToCoord(Handle p, Vec3 at, float speed, Handle veh = Handle{}, bool stopRange = false, uint32_t hash = 0, float stopDistance = 0.f);
 void leaveVehicle(Handle p);
+bool leaveVehicleGuarded(Handle p);                 // TASK_LEAVE_ANY_VEHICLE, fault-guarded
 bool putInVehicle(Handle p, Handle vehicle, int seat);
+bool putInVehicleGuarded(Handle p, Handle vehicle, int seat);  // SET_PED_INTO_VEHICLE, fault-guarded
 void registerTarget(Handle p, Handle target);       // tells a fighting ped about another enemy
 Handle currentTarget(Handle p);                     // who it is after right now (combat or the law's chase), or none
+Handle currentTargetGuarded(Handle p);              // the same read, fault-guarded; none when refused or off
 void forgetTarget(Handle p, Handle target);         // takes target off its list of enemies
 bool facing(Handle p, Handle other, float degrees); // other is within that cone in front of it
 void clearDefensiveArea(Handle p);
@@ -197,6 +201,7 @@ void clearDefensiveArea(Handle p);
 uint32_t side(Handle p);                            // relationship group hash
 uint32_t sideGuarded(Handle p);                     // the same read, fault-guarded (0 when refused or off)
 void setSide(Handle p, uint32_t side);
+bool setSideGuarded(Handle p, uint32_t side);       // the same write, fault-guarded; false when refused or off
 void setHomeSide(Handle p, uint32_t side);          // the group the game puts it back in (default: the model's own)
 void stripLaw(Handle p);                            // no police, guard or bounty role: it reports, arrests and chases no one
 uint32_t homeSide(Handle p);
