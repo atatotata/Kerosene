@@ -1314,8 +1314,11 @@ int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out
     info.size = sizeof(KeroPedInfoV1);
     info.model = model;
     info.kind = engine::ped::isHuman(p) ? KEROSENE_KIND_PED : KEROSENE_KIND_ANIMAL;
-    // Alive first: the behaviour reads below touch task and vehicle state the game has already dropped when a ped
-    // dies. A dead ped keeps its identity (model, side, position, health), but is not asked what it fights or rides.
+    // Alive first: the vehicle and armed reads below touch state the game has already dropped when a ped dies. A
+    // dead ped keeps its identity (model, side, position, health), but is not asked what it rides or carries.
+    // IN_COMBAT comes from IS_PED_IN_COMBAT(ped, 0), which core already calls safely (Bodyguards, ESP). Reading the
+    // target with GET_CURRENT_TARGET_FOR_PED is NOT safe on a living ped: it faulted on freshly spawned alive peds
+    // with no combat state yet, and a fault inside a script native kills the game's script thread even when caught.
     const bool alive = !engine::entity::isDead(p) && !engine::ped::isKilled(p);
     info.alive = alive ? 1u : 0u;
     info.side = engine::ped::sideGuarded(p);
@@ -1328,7 +1331,7 @@ int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out
         info.in_vehicle = engine::ped::inAnyVehicle(p) ? 1u : 0u;
         info.vehicle = toKeroHandle(veh);
         if (engine::tags::pedArmed(p, 2)) info.flags |= KEROSENE_PEDFLAG_ARMED;
-        if (engine::ped::currentTargetGuarded(p).valid()) info.flags |= KEROSENE_PEDFLAG_IN_COMBAT;
+        if (engine::ped::inCombatWith(p, engine::Handle{})) info.flags |= KEROSENE_PEDFLAG_IN_COMBAT;
     }
     const engine::Vec3 at = engine::entity::position(p);
     info.pos = KeroVec3{at.x, at.y, at.z};
