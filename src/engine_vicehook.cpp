@@ -683,16 +683,6 @@ bool putInVehicleGuarded(H p, H v, int seat) {
 }
 void registerTarget(H p, H t) { PED::REGISTER_TARGET(E(p), E(t), TRUE); }
 H currentTarget(H p) { return Hd(PED::GET_CURRENT_TARGET_FOR_PED(E(p))); }
-H currentTargetGuarded(H p) {
-    constexpr uint64_t kTarget = 0x6BFF5F4A3299015Dull;  // GET_CURRENT_TARGET_FOR_PED
-    if (!p.valid() || !nativeUsable(kTarget)) return H{};
-    __try {
-        return Hd(vh::invoke<Entity>(kTarget, E(p)));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        nativeFaulted(kTarget, "GET_CURRENT_TARGET_FOR_PED");
-        return H{};
-    }
-}
 void forgetTarget(H p, H t) { PED::_REMOVE_TARGET(E(p), E(t)); }  // guide name; RDR2's _REMOVE_TARGET(ped, targetPed)
 bool facing(H p, H o, float deg) { return PED::IS_PED_FACING_PED(E(p), E(o), deg) != FALSE; }
 void clearDefensiveArea(H p) { PED::REMOVE_PED_DEFENSIVE_AREA(E(p), FALSE); }
