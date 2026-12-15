@@ -199,7 +199,6 @@ bool putInVehicle(Handle p, Handle vehicle, int seat);
 bool putInVehicleGuarded(Handle p, Handle vehicle, int seat);  // SET_PED_INTO_VEHICLE, fault-guarded
 void registerTarget(Handle p, Handle target);       // tells a fighting ped about another enemy
 Handle currentTarget(Handle p);                     // who it is after right now (combat or the law's chase), or none
-Handle currentTargetGuarded(Handle p);              // the same read, fault-guarded; none when refused or off
 void forgetTarget(Handle p, Handle target);         // takes target off its list of enemies
 bool facing(Handle p, Handle other, float degrees); // other is within that cone in front of it
 void clearDefensiveArea(Handle p);
