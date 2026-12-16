@@ -127,6 +127,8 @@ struct Addon {
     int32_t nextSub = 0;
     double notifyAt = -1e9;               // last notification, for the rate limit
     double logWindow = -1e9;              // start of the current 10 s window of log lines
+    double worldPedLimitLogAt = -1e9;     // last generic world-ped limit diagnostic (10 s apart)
+    double worldVehicleLimitLogAt = -1e9;  // last generic world-vehicle limit diagnostic
     int logCount = 0, logDropped = 0;
     std::vector<std::string> limitsSaid;  // limits already logged for this addon (once each)
     std::vector<std::string> data[4];     // lines added by add_data / add_location: vehicles, peds, scenarios, locations
@@ -1157,8 +1159,69 @@ static uint64_t resolveModel(uint64_t model) {
 static bool ownsSide(const Addon& a, uint32_t side) {
     return std::find(a.world.sides.begin(), a.world.sides.end(), side) != a.world.sides.end();
 }
+struct PedSlots {
+    size_t tracked = 0, alive = 0, dead = 0, gone = 0, adopted = 0;
+};
+// What the cap really sees: a dead ped still holds its slot until the addon despawns it, and a handle the game has
+// already dropped still holds one until it is pruned. Adopted peds are counted the same way.
+static PedSlots pedSlots(const Addon& a) {
+    PedSlots s;
+    for (const engine::Handle& p : a.world.peds) {
+        if (!engine::entity::exists(p)) { ++s.gone; continue; }
+        if (engine::entity::isDead(p)) ++s.dead; else ++s.alive;
+    }
+    for (const AdoptedPed& ad : a.world.adopted) {
+        if (!engine::entity::exists(ad.ped)) { ++s.gone; continue; }
+        if (engine::entity::isDead(ad.ped)) ++s.dead; else ++s.alive;
+    }
+    s.adopted = a.world.adopted.size();
+    s.tracked = a.world.peds.size() + a.world.adopted.size();
+    return s;
+}
 // Every owned ped counts against the 48-ped cap, spawned and adopted alike.
 static size_t pedCount(const Addon& a) { return a.world.peds.size() + a.world.adopted.size(); }
+// A handle the game has dropped is not a live ped: drop it before a cap check so it cannot hold a slot forever.
+// Dead peds stay: only the owning addon frees those (despawn, or ped_release for an adopted ped).
+static size_t pruneWorldPeds(Addon& a) {
+    const size_t before = pedCount(a);
+    a.world.peds.erase(std::remove_if(a.world.peds.begin(), a.world.peds.end(),
+                                      [](const engine::Handle& p) { return !engine::entity::exists(p); }),
+                       a.world.peds.end());
+    a.world.adopted.erase(std::remove_if(a.world.adopted.begin(), a.world.adopted.end(),
+                                         [](const AdoptedPed& ad) { return !engine::entity::exists(ad.ped); }),
+                          a.world.adopted.end());
+    return before - pedCount(a);
+}
+static size_t capPedCount(Addon& a) {
+    pruneWorldPeds(a);
+    return pedCount(a);
+}
+// Generic limit diagnostics, at most once per 10 s per addon. The ped line is logged before pruning so "gone" says
+// how many handles were stale; the wording names the addon, never a caller, so every addon gets the same shape.
+static void worldPedLimit(Addon& a) {
+    const PedSlots s = pedSlots(a);
+    pruneWorldPeds(a);
+    const double now = util::now();
+    if (now - a.worldPedLimitLogAt >= 10.0) {
+        a.worldPedLimitLogAt = now;
+        util::log("world: %s ped limit: tracked %zu (alive %zu, dead %zu, gone %zu, adopted %zu)", a.info.id,
+                  s.tracked, s.alive, s.dead, s.gone, s.adopted);
+    }
+    limitReached(a, "world peds");
+}
+static void worldVehicleLimit(Addon& a) {
+    const double now = util::now();
+    if (now - a.worldVehicleLimitLogAt >= 10.0) {
+        a.worldVehicleLimitLogAt = now;
+        size_t alive = 0, gone = 0;
+        for (const engine::Handle& v : a.world.vehicles) {
+            if (engine::entity::exists(v)) ++alive; else ++gone;
+        }
+        util::log("world: %s vehicle limit: tracked %zu (alive %zu, gone %zu)", a.info.id, a.world.vehicles.size(),
+                  alive, gone);
+    }
+    limitReached(a, "world vehicles");
+}
 static const AdoptedPed* adoptedPed(const Addon& a, engine::Handle ped) {
     for (const AdoptedPed& ad : a.world.adopted)
         if (ad.ped == ped) return &ad;
@@ -1412,8 +1475,8 @@ static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float
     if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     engine::Handle h;
@@ -1436,11 +1499,11 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
-        limitReached(*a, "world vehicles");
+        worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     // Hardened spawn (World API contract): model first, collision at the spot (<= 1 s), ground snap, then settle the
@@ -1543,8 +1606,8 @@ int32_t KEROSENE_CALL api_ped_adopt(void* ctx, KeroHandle ped, uint32_t flags) {
         const engine::Handle group = engine::ped::groupOf(player);
         if (group.valid() && engine::ped::inGroup(p, group)) return KEROSENE_BAD_ARG;
     }
-    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     AdoptedPed ad;
@@ -2241,11 +2304,11 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
         return KEROSENE_BAD_ARG;
     }
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
-        limitReached(*a, "world vehicles");
+        worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     if (!game::loadModel(key, 5000)) {
@@ -2607,11 +2670,11 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
         return KEROSENE_BAD_ARG;
     }
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
-        limitReached(*a, "world vehicles");
+        worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     if (!game::loadModel(key, 5000)) {
@@ -2741,8 +2804,8 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (pedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
+    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+        worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
     engine::Vec3 at{};
@@ -3309,6 +3372,13 @@ void tick(double now, float dt) {
 #else
     (void)now;
 #endif
+    // A ped the game deletes on its own must not hold an addon's world slot until the next spawn. The same
+    // prune runs before every cap check; this sweep also covers addons that are idle.
+    static double nextWorldPrune = 0;
+    if (now >= nextWorldPrune) {
+        nextWorldPrune = now + 1.0;
+        for (auto& a : g_addons) pruneWorldPeds(*a);
+    }
     const bool open = ui::isOpen();
     if (open != g_menuWasOpen) {
         g_menuWasOpen = open;
