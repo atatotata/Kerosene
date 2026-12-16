@@ -1629,12 +1629,11 @@ them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker
   (3) within `max_d`, nearest first. Places come from `data\mapmarkers.txt` and `data\locations.txt`, loaded once and
   cached. `KeroPlace` has `size`, `kind`, `pos`, `heading` and a 48-byte `name`. Ground Z is filled on the worker;
   on the UI fiber it is 0.
-- **Trains are experimental.** `spawn_train_crew` runs only with `flags & 1`; otherwise it returns `KEROSENE_ERROR`
-  (there is no `UNSUPPORTED` code). On the worker it takes the nearest known station (or `at`), creates the train,
-  calls `SET_MISSION_TRAIN_COORDS`, waits for `_HAS_TRAIN_LOADED`, checks `_IS_ENTITY_ON_TRAIN_TRACK`, seats crew in
-  the first carriage and returns the crew made; every step is logged before it is attempted, and the train is deleted
-  with `DELETE_MISSION_TRAIN` (through an out cell) if a step fails. `train_speed` sets cruise and current speed;
-  0 stops the train.
+- **Trains are disabled in this build.** `spawn_train_crew` and `train_speed` stay in the API table for ABI
+  compatibility but now return `KEROSENE_ERROR` (there is no `UNSUPPORTED` code). This build has no
+  `CREATE_MISSION_TRAIN` wrapper or hash, and calling `SET_MISSION_TRAIN_COORDS` on a vehicle made by
+  `game::createVehicle` faults a game native that can break the script thread even when the exception is caught.
+  Neither call invokes a train native; `spawn_train_crew` sets `*out_train` to none and logs the reason.
 
 ### Settings in settings.ini
 
