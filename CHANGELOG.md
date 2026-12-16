@@ -1158,6 +1158,10 @@ Added
 - **Adopted ambient peds.** `ped_adopt` takes an existing ped that is not the player's, a bodyguard's or another addon's and makes it one of yours for the World API, with `KEROSENE_ADOPT_MISSION` keeping it from streaming out; it counts toward the 48-ped cap. `ped_release` gives it back with its group and tasks as they were. Kerosene never deletes an adopted ped: on stop, fault or reload it is released.
 
 Fixed
+- **World API trains are disabled.** This build has no `CREATE_MISSION_TRAIN` wrapper or hash, so `spawn_train_crew`
+  used to call `SET_MISSION_TRAIN_COORDS` on an ordinary vehicle, faulting a game native and leaving the script thread
+  broken even when the exception was caught. `spawn_train_crew` and `train_speed` now return `KEROSENE_ERROR` without
+  calling any train native; the API table and ABI are unchanged.
 - **World API no longer faults on living peds.** `ped_info` stopped calling the current-target native, which faulted on freshly spawned living peds with no combat state yet and could freeze the game's script thread even when the exception was caught; the in-combat flag now comes from the game's safe in-combat check instead. Addon code no longer uses that native at all.
 - **World API ped calls reject dead peds.** `ped_info` works out `alive` first and only asks a living ped what it rides or carries, through fault-guarded reads. Every World API call that tasks or mutates a ped (`ped_fight`, `ped_go_to`, `ped_combat_style`, `ped_arm_set`, `ped_accuracy`, `ped_leave_vehicle`, `ped_rappel`, `ped_parachute`, `ped_parachute_state`, `ped_set_side`, `ped_give_weapon`, and the pilot behind `air_task`) now returns `KEROSENE_BAD_HANDLE` for a ped that is dead or dying, and the natives behind those calls are fault-guarded like the side write, so a poll of a dying game ped can no longer fault the addon tick. `ped_release` still works on a dead adopted ped.
 

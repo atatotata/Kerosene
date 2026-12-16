@@ -2701,104 +2701,22 @@ int32_t KEROSENE_CALL api_ped_parachute_state(void* ctx, KeroHandle ped) {
 int32_t KEROSENE_CALL api_spawn_train_crew(void* ctx, uint64_t model, KeroVec3 at, uint32_t crew, uint32_t category,
                                            uint32_t flags, KeroHandle* out_train, KeroHandle* out_peds,
                                            uint32_t peds_cap) {
-    Addon* a = byContext(ctx);
-    if (!a) return KEROSENE_NOT_ACTIVE;
+    // This build has no CREATE_MISSION_TRAIN wrapper or hash. SET_MISSION_TRAIN_COORDS on a vehicle made by
+    // game::createVehicle faults a game native; even when the SEH exception is caught it leaves the script
+    // thread broken and the game crashes later. Never call a mission-train native here: fail cleanly instead.
+    (void)ctx; (void)model; (void)at; (void)crew; (void)category;
+    (void)flags; (void)out_peds; (void)peds_cap;
     if (out_train) *out_train = KEROSENE_HANDLE_NONE;
-    if (!out_peds) peds_cap = 0;
-    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
-    if (!(flags & 1u)) {
-        util::log("world: spawn_train_crew is experimental; pass flags & 1 to confirm");
-        return KEROSENE_ERROR;
-    }
-    if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
-    uint64_t key = resolveModel(model);
-    if (!key) return KEROSENE_BAD_ARG;
-    if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
-        limitReached(*a, "world vehicles");
-        return KEROSENE_LIMIT;
-    }
-    if (pedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
-        limitReached(*a, "world peds");
-        return KEROSENE_LIMIT;
-    }
-    loadPlaces();
-    engine::Vec3 spot = toVec(at);
-    if (!haveShape(at)) {
-        // Nearest known station point to the player.
-        const engine::Handle player = engine::world::player();
-        const engine::Vec3 ref = engine::entity::exists(player) ? engine::entity::position(player) : engine::Vec3{};
-        float best = -1.f;
-        for (const Place& p : g_places) {
-            if (p.kind != 3) continue;
-            const float d = flatDistance(p.pos, ref);
-            if (best < 0.f || d < best) { best = d; spot = p.pos; }
-        }
-    }
-    if (!game::loadModel(key, 5000)) {
-        util::log("world: spawn_train_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
-        return KEROSENE_ERROR;
-    }
-    util::log("world: train step 1: create at %.1f %.1f %.1f", spot.x, spot.y, spot.z);
-    Vehicle v;
-    const bool spawned = game::createVehicle(key, toVector3(spot), 0.f, &v) && v.valid();
-    game::releaseModel(key);
-    if (!spawned) {
-        util::log("world: spawn_train_crew: the game made no train for 0x%016llX", (unsigned long long)key);
-        return KEROSENE_ERROR;
-    }
-    const engine::Handle th = toHandle(v);
-    engine::vehicle::missionEntity(th);
-    util::log("world: train step 2: SET_MISSION_TRAIN_COORDS");
-    engine::vehicle::setMissionTrainCoords(th, spot, 0.f);
-    util::log("world: train step 3: wait for _HAS_TRAIN_LOADED");
-    bool loaded = false;
-    for (int i = 0; i < 50 && !loaded; ++i) {
-        loaded = engine::vehicle::hasTrainLoaded(th);
-        if (!loaded) WAIT(100);
-    }
-    util::log("world: train step 4: _HAS_TRAIN_LOADED = %d", loaded ? 1 : 0);
-    if (!loaded) {
-        util::log("world: spawn_train_crew: the train never loaded; deleting it");
-        engine::vehicle::deleteMissionTrain(th);
-        return KEROSENE_ERROR;
-    }
-    util::log("world: train step 5: _IS_ENTITY_ON_TRAIN_TRACK");
-    const bool onTrack = engine::vehicle::isOnTrainTrack(th);
-    util::log("world: train step 6: _IS_ENTITY_ON_TRAIN_TRACK = %d", onTrack ? 1 : 0);
-    if (!onTrack) {
-        util::log("world: spawn_train_crew: the train is not on a track; deleting it");
-        engine::vehicle::deleteMissionTrain(th);
-        return KEROSENE_ERROR;
-    }
-    util::log("world: train step 7: SET_TRAIN_CRUISE_SPEED 10");
-    engine::vehicle::setTrainCruiseSpeed(th, 10.f);
-    util::log("world: train step 8: SET_TRAIN_SPEED 10");
-    engine::vehicle::setTrainSpeed(th, 10.f);
-    a->world.vehicles.push_back(th);
-    if (out_train) *out_train = toKeroHandle(th);
-    const uint64_t crewModel = resolveModel(category);
-    int32_t made = 0;
-    for (uint32_t i = 0; i < crew && i < peds_cap; ++i) {
-        engine::Handle ph;
-        engine::Vec3 seat = spot;
-        seat.x += 0.5f * float(i + 1);
-        if (!engine::assets::createPed(crewModel, seat, 0.f, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicleGuarded(ph, th, i == 0 ? -1 : int(i) - 1);
-        a->world.peds.push_back(ph);
-        out_peds[i] = toKeroHandle(ph);
-        ++made;
-    }
-    return made;
+    util::log("world: spawn_train_crew: trains are disabled in this build (unsafe native)");
+    return KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_train_speed(void* ctx, KeroHandle train, float speed) {
-    Addon* a = byContext(ctx);
-    if (!a) return KEROSENE_NOT_ACTIVE;
-    const engine::Handle t = toEngineHandle(train);
-    if (!engine::entity::exists(t) || !ownsVehicle(*a, t)) return KEROSENE_BAD_HANDLE;
-    const float wanted = speed > 0.f ? speed : 0.f;
-    const bool ok = engine::vehicle::setTrainCruiseSpeed(t, wanted) && engine::vehicle::setTrainSpeed(t, wanted);
-    return ok ? KEROSENE_OK : KEROSENE_ERROR;
+    // No train can be spawned in this build, so there is no valid mission train to speed up. Calling the
+    // train-speed natives on an ordinary vehicle is unsafe for the same reason as spawn_train_crew.
+    (void)ctx; (void)train; (void)speed;
+    util::log("world: train_speed: trains are disabled in this build (unsafe native)");
+    return KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* query, KeroVec3* out) {
