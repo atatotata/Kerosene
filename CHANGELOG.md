@@ -2045,6 +2045,12 @@ Fixed
   calling any train native; the API table and ABI are unchanged.
 - **World API no longer faults on living peds.** `ped_info` stopped calling the current-target native, which faulted on freshly spawned living peds with no combat state yet and could freeze the game's script thread even when the exception was caught; the in-combat flag now comes from the game's safe in-combat check instead. Addon code no longer uses that native at all.
 - **World API ped calls reject dead peds.** `ped_info` works out `alive` first and only asks a living ped what it rides or carries, through fault-guarded reads. Every World API call that tasks or mutates a ped (`ped_fight`, `ped_go_to`, `ped_combat_style`, `ped_arm_set`, `ped_accuracy`, `ped_leave_vehicle`, `ped_rappel`, `ped_parachute`, `ped_parachute_state`, `ped_set_side`, `ped_give_weapon`, and the pilot behind `air_task`) now returns `KEROSENE_BAD_HANDLE` for a ped that is dead or dying, and the natives behind those calls are fault-guarded like the side write, so a poll of a dying game ped can no longer fault the addon tick. `ped_release` still works on a dead adopted ped.
+- **World API ped slots no longer leak game-deleted peds.** `world.peds` and adopted peds are pruned before every
+  48-ped cap check (`spawn_ped`, `spawn_ped_placed`, all crew spawns, `ped_adopt`) and once a second in `addons::tick`.
+  A dead ped still holds its slot until its owner despawns or releases it, but a handle the game has already dropped
+  no longer does. Hitting a world limit now also logs a rate-limited generic diagnostic:
+  `world: <addon> ped limit: tracked N (alive A, dead D, gone G, adopted X)` (and the matching vehicle line for the
+  12-vehicle cap), so an addon that sees `KEROSENE_LIMIT` can tell which cap it hit.
 
 ## 0.12.0-alpha (2026-12-13)
 
