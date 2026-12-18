@@ -1468,9 +1468,12 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.2)
+### World API (ABI 1.3 in this fork)
 
-A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. Every call takes
+A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
+upstream's seven official 1.2 fields (`spawn_vehicle`, `spawn_ped`, `spawn_object`, `delete_spawned`, `model_key`,
+`model_kind`, `get_player_position`) in the API table, so a stock 1.2 addon keeps working unchanged on this fork
+(ABI minor 3); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1487,7 +1490,7 @@ Kerosene.
 | `ped_accuracy(ped, accuracy)` | UI | accuracy 0-100 for one of your peds |
 | `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, combat preset (0 stand, 1 chase, 2 cover hold, 3 cover advance) |
 | `ped_arm_set(ped, set)` | UI | give one of Kerosene's weapon sets (`giveWeaponSet` index) |
-| `spawn_ped`, `spawn_vehicle_crew`, `despawn` | worker | make and remove your own peds and vehicles: call from `post_job` |
+| `spawn_vehicle_crew`, `despawn` | worker | make and remove your own vehicles: call from `post_job` (peds: `spawn_ped_placed` below; upstream's simple `spawn_ped` is in the 1.2 table above) |
 | `find_spawn_point`, `spawn_ped_placed` | worker | place a ped or vehicle on pavement/road instead of mid-street or a roof |
 | `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
 | `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
@@ -1539,7 +1542,7 @@ mission ids are GTA V's, as in `src\autodrive.cpp`; this build has no blades-ful
 spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters to `TASK_RAPPEL_FROM_HELI(ped, 10.0)`.
 `ped_give_weapon` uses the inventory item give (`VI_GIVE_ITEM_TO_PED_ASYNC`), which waits, and returns `KEROSENE_ERROR`
 unless `HAS_PED_GOT_WEAPON` is true afterwards. These five calls append to the end of the table; `KEROSENE_API_HAS`
-finds them and the minor stays 2.
+finds them and the minor stays 3 in this fork.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
 game where it is safe to stand: it requests collision once for the whole ring and waits at most two frames per
@@ -1603,7 +1606,7 @@ released — before your sides are removed — and go back to the world as they 
 
 ### Transport and places
 
-The transport calls append after `entity_height_above_ground`; the ABI stays 1.2 (minor 2). As before, an addon finds
+The transport calls append after `entity_height_above_ground`; the World API ABI in this fork is 1.3 (minor 3). As before, an addon finds
 them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker-only calls return
 `KEROSENE_WRONG_FIBER` when called from the UI fiber.
 
