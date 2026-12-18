@@ -1110,8 +1110,10 @@ int32_t KEROSENE_CALL api_get_player_position(void* ctx, float out[4]) {
     out[1] = p.y;
     out[2] = p.z;
     out[3] = game::heading(me);
+    return KEROSENE_OK;
+}
 
-// ---- World API (ABI 1.2) -------------------------------------------------------------------------------------
+// ---- World API (ABI 1.3 in this fork: fields follow upstream's 1.2 fields) --------------------------------------
 static engine::Handle toEngineHandle(const KeroHandle& h) { return engine::Handle{h.a, h.b}; }
 static KeroHandle toKeroHandle(const engine::Handle& h) {
     KeroHandle r = KEROSENE_HANDLE_NONE;
