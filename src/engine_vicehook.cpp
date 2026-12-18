@@ -818,6 +818,16 @@ void setHomeSide(H p, uint32_t s) { PED::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH
 // ped (it answers crimes, arrests, goes after a wanted player) over our tasks.
 void stripLaw(H p) { LAW::_SET_PED_LAW_BEHAVIOUR(E(p), 0); }
 uint32_t homeSide(H p) { return PED::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(E(p)); }
+uint32_t homeSideGuarded(H p) {
+    constexpr uint64_t kGetDefaultGroup = 0x0C7926025A185B32ull;  // GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH
+    if (!p.valid() || !nativeUsable(kGetDefaultGroup)) return 0;
+    __try {
+        return PED::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(E(p));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nativeFaulted(kGetDefaultGroup, "GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH");
+        return 0;
+    }
+}
 bool canSee(H p, H t) { return PED::CAN_PED_IN_COMBAT_SEE_TARGET(E(p), E(t)) != FALSE; }
 int relationTo(H p, H o) { return int(PED::GET_RELATIONSHIP_BETWEEN_PEDS(E(p), E(o))); }
 H groupOf(H leader) { return Hd(PED::GET_PED_GROUP_INDEX(E(leader))); }
