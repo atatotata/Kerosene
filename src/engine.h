@@ -211,6 +211,7 @@ bool setSideGuarded(Handle p, uint32_t side);       // the same write, fault-gua
 void setHomeSide(Handle p, uint32_t side);          // the group the game puts it back in (default: the model's own)
 void stripLaw(Handle p);                            // no police, guard or bounty role: it reports, arrests and chases no one
 uint32_t homeSide(Handle p);
+uint32_t homeSideGuarded(Handle p);                 // the same read, fault-guarded (0 when refused or off)
 bool canSee(Handle p, Handle target);               // in its fight, it can see that target
 int relationTo(Handle p, Handle other);
 Handle groupOf(Handle leader);                      // none while the game has taken the group away

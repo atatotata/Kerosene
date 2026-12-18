@@ -1314,7 +1314,7 @@ int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out
     const bool alive = !engine::entity::isDead(p) && !engine::ped::isKilled(p);
     info.alive = alive ? 1u : 0u;
     info.side = engine::ped::sideGuarded(p);
-    info.home_side = engine::ped::homeSide(p);
+    info.home_side = engine::ped::homeSideGuarded(p);
     info.category = categoryOf(p, model);
     if (engine::ped::isPlayer(p)) info.flags |= KEROSENE_PEDFLAG_PLAYER;
     if (bodyguards::isBodyguard(p)) info.flags |= KEROSENE_PEDFLAG_BODYGUARD;
@@ -1387,8 +1387,9 @@ uint32_t KEROSENE_CALL api_ped_get_side(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return 0;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p)) return 0;
-    return engine::ped::side(p);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    // Guarded read: a dying ped's relationship read can fault, and the guarded call returns 0 instead of taking the tick with it.
+    return engine::ped::sideGuarded(p);
 }
 
 int32_t KEROSENE_CALL api_ped_fight(void* ctx, KeroHandle ped, KeroHandle target) {
@@ -2423,7 +2424,7 @@ float KEROSENE_CALL api_entity_height_above_ground(void* ctx, KeroHandle entity)
     return engine::entity::heightAboveGround(e);
 }
 
-// ---- Transport (ABI 1.2, minor stays 2) -------------------------------------------------------
+// ---- Transport (ABI 1.3 in this fork; fields follow upstream's seven 1.2 fields) ----------------
 
 // Known places, loaded once from data\mapmarkers.txt and data\locations.txt. mapmarkers is
 // group|kind|x|y|type|name (type: Airport, Marina, Helipad, Station); locations is
@@ -2947,7 +2948,7 @@ void fillApi(Addon& a) {
     t.model_key = api_model_key;
     t.model_kind = api_model_kind;
     t.get_player_position = api_get_player_position;
-    // World API (ABI 1.2)
+    // World API (ABI 1.3 in this fork; fields follow upstream's seven 1.2 fields above)
     t.player_pos = api_player_pos;
     t.wanted_get = api_wanted_get;
     t.wanted_clear = api_wanted_clear;
@@ -3224,7 +3225,7 @@ bool load(const Module& mod) {
     // Only the major version must match: a newer minor is the same layout with fields added at the end, and an addon
     // that uses them is expected to check KEROSENE_API_HAS (size and offset) first. So a minor-2 addon still loads on
     // a minor-1 host; the fields it does not find read as null and its HAS checks are false.
-    if (info.abi_major != KEROSENE_ADDON_ABI_MAJOR) {
+    if (info.abi_major != KEROSENE_ADDON_ABI_MAJOR || info.abi_minor > KEROSENE_ADDON_ABI_MINOR) {
         util::log("addon %s: rejected (built for addon API %u.%u, this Kerosene has %u.%u)", info.id, info.abi_major, info.abi_minor,
                   KEROSENE_ADDON_ABI_MAJOR, KEROSENE_ADDON_ABI_MINOR);
         return false;
