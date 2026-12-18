@@ -288,7 +288,7 @@ Probe probe(Vec3 from, Vec3 to, H ignore, Vec3* hitAt, H* hitEntity) {
     if (hitAt) *hitAt = toVec3(at);
     if (hitEntity) *hitEntity = H{ent[0], ent[1]};
     return Probe::Hit;
-
+}
 bool collisionLoaded(Vec3 at) {
     constexpr uint64_t kRequest = 0x9D5FCC36F5C8DF0Eull;  // REQUEST_COLLISION_AT_COORD
     constexpr uint64_t kLoaded = 0xEC63BA54940423B9ull;   // HAS_COLLISION_LOADED_AROUND_POSITION
