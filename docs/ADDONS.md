@@ -1502,7 +1502,7 @@ Kerosene.
 | `vehicle_wander(vehicle, speed, style)` | UI | your vehicle: wander |
 | `vehicle_info(vehicle, &info)` | UI | read-only on **any** vehicle: `KeroVehicleInfoV1` (exists, pos, heading, speed, health, driver, occupants, frozen, drive task status) |
 | `vehicle_unload(vehicle, flags)` | UI | your vehicle: order every occupant out; returns the number ordered out |
-| `ped_give_weapon(ped, hash, ammo, equip)` | worker | your ped: give a weapon item (32-bit joaat hash); `equip` also selects it. Waits, so post it |
+| `ped_give_weapon(ped, hash, ammo, equip)` | worker | your ped (also one you spawned with `spawn_ped`): give a weapon item (32-bit joaat hash); `equip` also selects it. Waits, so post it |
 | `spawn_air_crew(model, at, heading, crew, category, &vehicle, &peds, cap)` | worker | an aircraft 30 m or more above the ground with crew seated at once |
 | `air_task(vehicle, mode, at, target, speed, radius, altitude)` | UI | your aircraft's pilot: `KEROSENE_AIR_GOTO`, `_CIRCLE`, `_CHASE`, `_LAND` |
 | `ped_rappel(ped)` | UI | your ped in one of your helicopters: `TASK_RAPPEL_FROM_HELI` |
@@ -1541,7 +1541,8 @@ minimum/maximum cruise height (chase: the offset). `_LAND` is a helicopter only 
 mission ids are GTA V's, as in `src\autodrive.cpp`; this build has no blades-full-speed native, so the game's pilot AI
 spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters to `TASK_RAPPEL_FROM_HELI(ped, 10.0)`.
 `ped_give_weapon` uses the inventory item give (`VI_GIVE_ITEM_TO_PED_ASYNC`), which waits, and returns `KEROSENE_ERROR`
-unless `HAS_PED_GOT_WEAPON` is true afterwards. These five calls append to the end of the table; `KEROSENE_API_HAS`
+unless `HAS_PED_GOT_WEAPON` is true afterwards. It also works on a ped the addon spawned with `spawn_ped` (not only
+on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls append to the end of the table; `KEROSENE_API_HAS`
 finds them and the minor stays 3 in this fork.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the

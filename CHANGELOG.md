@@ -5,6 +5,16 @@ Kerosene was called Vice VI up to 0.4.2-alpha; entries before 0.5.0 use the old 
 Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-beta`). The version lives in
 `src/version.h`; bump it and add an entry here for every build you hand out.
 
+## Unreleased
+
+**`ped_give_weapon` now also works on peds an addon spawned with `spawn_ped`.**
+
+### Changed
+
+- **`ped_give_weapon` accepts a ped the addon itself spawned with `spawn_ped`**: besides the World API peds and
+  adopted peds it already accepted, a living ped from the addon's own `spawned` list is accepted too, so an addon
+  can arm peds it created with the simple spawn calls. Every other ownership check is unchanged.
+
 ## 0.14.5-alpha (2026-12-21)
 
 **The game's own armour on any vehicle, names for your saved outfits, a keyboard-only menu, and fixes for controllers,

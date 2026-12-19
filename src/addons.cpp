@@ -1306,6 +1306,12 @@ static bool ownsPed(const Addon& a, engine::Handle ped) {
     if (std::find(a.world.peds.begin(), a.world.peds.end(), ped) != a.world.peds.end()) return true;
     return adoptedPed(a, ped) != nullptr;
 }
+// A ped this addon's own spawn_ped (API 1.2) made: the entry is in `spawned` (untyped, so vehicles and objects sit in
+// it too) and it really is a ped now. Matching here is only a membership test, never a kind; the caller decides.
+static bool ownsSpawnedPed(const Addon& a, engine::Handle ped) {
+    const Entity e{ped.a, ped.b};
+    return std::find(a.spawned.begin(), a.spawned.end(), e) != a.spawned.end() && pedTaskable(ped);
+}
 // Another addon already has it: adopting it would give two owners and two releases.
 static bool ownedByAnyAddon(const engine::Handle& ped) {
     for (const auto& other : g_addons)
@@ -2352,7 +2358,7 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
-    if (!pedTaskable(p) || !ownsPed(*a, p)) return KEROSENE_BAD_HANDLE;
+    if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
     if (!weapon_hash || ammo < 0) return KEROSENE_BAD_ARG;
     // VI_GIVE_ITEM_TO_PED_ASYNC reports through a task and the wrapper waits on it: worker fiber only.
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
