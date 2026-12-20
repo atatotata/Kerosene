@@ -22,6 +22,8 @@ const char* const kGravity[] = {"Normal", "Low", "Very Low", "None"};
 constexpr int kClearAreaFlags = 0x0B5C0583;
 std::vector<Entity> g_frozen;
 std::vector<Ped> g_rioters;
+constexpr int32_t kRiotRounds = 90;  // rounds a rioter's gun is estimated to hold under Riot: Finite Ammo (pedammo.cpp)
+constexpr uint32_t kRiotAmmoFlags = KEROSENE_AMMO_FINITE | KEROSENE_AMMO_STRIP_WHEN_EMPTY;
 double g_nextFreeze = 0, g_nextRiot = 0, g_nextKeepClear = 0;
 
 // Traffic Density None and after (#52; 0.14.1, Daniel210191's pull request #321). None keeps the game's random trains
@@ -321,6 +323,7 @@ void unfreezeAll() {
 }
 
 void stopRiot() {
+    pedammo::untrackOwner(nullptr);  // the core's finite-ammo estimates (Riot: Finite Ammo) end with the riot
     for (Ped& p : g_rioters)
         if (game::exists(p)) {
             PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, FALSE);
@@ -398,8 +401,10 @@ int buildWorld(int timeM) {
         .noSave()
         .toggle("Riot Includes You", &g_riotPlayer, "Rioters may target you too.")
         .toggle("Riot: Finite Ammo", &g_riotFinite,
-                "New rioters use up their ammo and reload (no infinite clip). Restores the game's default when off.",
-                [] { if (!g_riotFinite) for (const Ped& r : g_rioters) engine::ped::setInfiniteClipGuarded(toHandle(r), true); })
+                "Each rioter's gun is estimated to hold 90 rounds. Kerosene counts the shots it sees, not the game's own "
+                "ammo, so the number is an estimate; when a gun runs out it is removed and the rioter falls back to its "
+                "other weapons, or to melee. Switching this off stops the counting.",
+                [] { if (!g_riotFinite) pedammo::untrackOwner(nullptr); })
         .noSave()
         .link("Traffic & Peds", popM, "How many cars and people the game creates, peds fleeing from you, no random police.")
         .list("Gravity", &g_gravity, names(kGravity), "World gravity level. Turn Everything Off sets it back to Normal.",
@@ -568,9 +573,15 @@ void tick(double now) {
             for (const Ped& r : g_rioters) known = known || r == p;
             if (!known) {
                 game::giveWeaponSet(p, int(i % 3));
-                if (g_riotFinite) engine::ped::setInfiniteClipGuarded(toHandle(p), false);
+                if (g_riotFinite) pedammo::set(toHandle(p), 0, kRiotRounds, kRiotAmmoFlags, nullptr);
                 PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
                 g_rioters.push_back(p);
+            } else if (g_riotFinite && !pedammo::tracked(toHandle(p), nullptr)) {
+                // The toggle was just switched on, or the last gun ran out and was removed: start a budget for the gun
+                // in hand now (if it is a gun).
+                const uint32_t w = engine::ped::heldWeapon(toHandle(p));
+                if (weapons::fireClass(w) != weapons::kFireOther)
+                    pedammo::set(toHandle(p), w, kRiotRounds, kRiotAmmoFlags, nullptr);
             }
             Ped target;
             if (g_riotPlayer && rand() % 4 == 0) target = me;
