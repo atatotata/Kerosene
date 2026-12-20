@@ -557,6 +557,20 @@ bool setCurrentWeapon(H p, uint32_t hash) {
     __try { vh::invoke<void>(kSetCurrentWeapon, E(p), hash, TRUE, 0, FALSE, FALSE, 0); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kSetCurrentWeapon, "SET_CURRENT_PED_WEAPON"); return false; }
 }
+// Finite ped ammo (ABI 1.3). Evidence for game 1.0.2.1 is research/ammo/NOTES.md:
+//   SET_AMMO_IN_CLIP (0x29A34B68232D56CB) faults and crashes the game (#115) - never called here.
+//   _REMOVE_ALL_PED_AMMO does nothing and SET_PED_AMMO_BY_TYPE 0/1 is ignored, so no native here writes a ped's
+//   rounds; and GET_PED_AMMO_BY_TYPE is recorded as stale (25 while the HUD said 26, 11) and was never checked
+//   on an NPC ped. With no trustworthy native to read or write a count, the World API answers KEROSENE_UNSUPPORTED
+//   instead of guessing; the record-writing method in ammo.cpp is player-only today.
+// SET_PED_INFINITE_AMMO_CLIP (0x494358BE0455E1F9) is the one working switch: the Weapons menu already drives the
+// player's No Reload with it (TRUE = bottomless magazine, FALSE = normal), so it is the only ammo helper here.
+constexpr uint64_t kSetInfiniteAmmoClip = 0x494358BE0455E1F9ull;  // SET_PED_INFINITE_AMMO_CLIP
+bool setInfiniteClipGuarded(H p, bool on) {
+    if (!nativeUsable(kSetInfiniteAmmoClip)) return false;
+    __try { vh::invoke<void>(kSetInfiniteAmmoClip, E(p), on ? TRUE : FALSE); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kSetInfiniteAmmoClip, "SET_PED_INFINITE_AMMO_CLIP"); return false; }
+}
 void setCombatAbility(H p, int ability) {
     if (!nativeUsable(kCombatAbility)) return;
     __try { vh::invoke<void>(kCombatAbility, E(p), ability); }

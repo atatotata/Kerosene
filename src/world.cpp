@@ -4,7 +4,8 @@
 namespace world {
 namespace {
 // ---- world ----
-bool g_freeze = false, g_riot = false, g_riotPlayer = false, g_flee = false, g_noCops = false, g_keepClear = false;
+bool g_freeze = false, g_riot = false, g_riotPlayer = false, g_riotFinite = false, g_flee = false, g_noCops = false,
+     g_keepClear = false;
 bool g_spareMission = true;
 int g_traffic = 4, g_peds = 4, g_gravity = 0, g_clearR = 1, g_clearWhat = 0;
 const float kDensity[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
@@ -338,6 +339,10 @@ int buildWorld(int timeM) {
                 [] { if (!g_riot) stopRiot(); })
         .noSave()
         .toggle("Riot Includes You", &g_riotPlayer, "Rioters may target you too.")
+        .toggle("Riot: Finite Ammo", &g_riotFinite,
+                "New rioters use up their ammo and reload (no infinite clip). Restores the game's default when off.",
+                [] { if (!g_riotFinite) for (const Ped& r : g_rioters) engine::ped::setInfiniteClipGuarded(toHandle(r), true); })
+        .noSave()
         .link("Traffic & Peds", popM, "How many cars and people the game creates, peds fleeing from you, no random police.")
         .list("Gravity", &g_gravity, names(kGravity), "World gravity level. Turn Everything Off sets it back to Normal.",
               [] { MISC::SET_GRAVITY_LEVEL(g_gravity); })
@@ -497,6 +502,7 @@ void tick(double now) {
             for (const Ped& r : g_rioters) known = known || r == p;
             if (!known) {
                 game::giveWeaponSet(p, int(i % 3));
+                if (g_riotFinite) engine::ped::setInfiniteClipGuarded(toHandle(p), false);
                 PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
                 g_rioters.push_back(p);
             }

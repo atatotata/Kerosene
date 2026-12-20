@@ -2295,6 +2295,38 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     return KEROSENE_OK;
 }
 
+// Finite ped ammo (ABI 1.3, worker only in the set half). On this game build there is no trustworthy native
+// to read or set an NPC ped's rounds: SET_AMMO_IN_CLIP faults and crashes (#115), _REMOVE_ALL_PED_AMMO does
+// nothing, the set-by-type native ignores lower values and GET_PED_AMMO_BY_TYPE is recorded stale
+// (research/ammo/NOTES.md). So the count is neither read nor written here and both calls say
+// KEROSENE_UNSUPPORTED instead of guessing; the clip flag is the one switch that works (see engine_vicehook.cpp).
+int32_t KEROSENE_CALL api_ped_ammo_get(void* ctx, KeroHandle ped, uint32_t weapon, int32_t* out_total) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out_total) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
+    // 0 names the weapon in hand; with nothing in hand there is no count to ask for.
+    if (!weapon && !engine::ped::heldWeapon(p)) return KEROSENE_BAD_ARG;
+    // The only read native is recorded stale for this build, so no number is handed out.
+    return KEROSENE_UNSUPPORTED;
+}
+
+int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (total < 0 || (flags & ~uint32_t(KEROSENE_AMMO_FINITE))) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
+    // Worker only, matching ped_give_weapon and the other World API calls that touch weapon state.
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    if (!(flags & KEROSENE_AMMO_FINITE))
+        return engine::ped::setInfiniteClipGuarded(p, true) ? KEROSENE_OK : KEROSENE_ERROR;  // the game's default clip
+    // A finite total needs a working ammo native, which this build does not have (see above).
+    (void)weapon;
+    return KEROSENE_UNSUPPORTED;
+}
+
 int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
                                          int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
                                          int32_t peds_cap) {
@@ -3003,6 +3035,8 @@ void fillApi(Addon& a) {
     t.train_speed = api_train_speed;
     t.ped_adopt = api_ped_adopt;
     t.ped_release = api_ped_release;
+    t.ped_ammo_get = api_ped_ammo_get;
+    t.ped_ammo_set = api_ped_ammo_set;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

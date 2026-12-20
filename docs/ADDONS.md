@@ -438,6 +438,8 @@ Kerosene.
 | `entity_height_above_ground(entity)` | UI | `GET_ENTITY_HEIGHT_ABOVE_GROUND` for any ped or vehicle; -1 when unavailable |
 | `ped_adopt(ped, flags)` | UI | adopt an existing ambient ped; `KEROSENE_ADOPT_MISSION` makes it a mission entity while you hold it |
 | `ped_release(ped)` | UI | give an adopted ped back: its group and tasks restored, never deleted |
+| `ped_ammo_get(ped, weapon, &total)` | UI | rounds your ped carries for `weapon` (0 = the weapon in hand), worker too |
+| `ped_ammo_set(ped, weapon, total, flags)` | worker | set your ped's rounds for `weapon` (0 = in hand); `KEROSENE_AMMO_FINITE` makes it use them up, off restores the default |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -473,6 +475,16 @@ spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters 
 unless `HAS_PED_GOT_WEAPON` is true afterwards. It also works on a ped the addon spawned with `spawn_ped` (not only
 on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls append to the end of the table; `KEROSENE_API_HAS`
 finds them and the minor stays 3 in this fork.
+
+**Ped ammo.** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair for an owned
+ped (World API, adopted, or one spawned with `spawn_ped`). On game build 1.0.2.1 neither count can be trusted: the
+only native that reads a ped's rounds is recorded stale, the one that empties a ped does nothing, the set-by-type
+native ignores lower values, and `SET_AMMO_IN_CLIP` crashes the game (issue #115). So `ped_ammo_get` answers
+`KEROSENE_UNSUPPORTED` (new return code 10) after checking the arguments and the handle, and `ped_ammo_set` with
+`KEROSENE_AMMO_FINITE` does the same instead of pretending. `ped_ammo_set` without the flag restores the game's
+default clip with `SET_PED_INFINITE_AMMO_CLIP` and is worker-fiber only (`KEROSENE_WRONG_FIBER` from the UI fiber).
+The core menu's **Riot Mode > Riot: Finite Ammo** option uses the same engine helper: new rioters get no infinite
+clip, and switching the option off restores the default for the rioters already out.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
 game where it is safe to stand: it requests collision once for the whole ring and waits at most two frames per
