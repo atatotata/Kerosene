@@ -336,6 +336,13 @@ template <typename T>
 std::vector<std::string> names(const T& arr) { return std::vector<std::string>(std::begin(arr), std::end(arr)); }
 }  // namespace
 
+// Riot: Finite Ammo bookkeeping, asked by pedammo.cpp's poll: a tracked core ped must still be one of the rioters.
+bool riotHolds(engine::Handle ped) {
+    for (const Ped& r : g_rioters)
+        if (toHandle(r) == ped) return true;
+    return false;
+}
+
 void reset() {
     unfreezeAll();
     stopRiot();
@@ -577,11 +584,16 @@ void tick(double now) {
                 PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
                 g_rioters.push_back(p);
             } else if (g_riotFinite && !pedammo::tracked(toHandle(p), nullptr)) {
-                // The toggle was just switched on, or the last gun ran out and was removed: start a budget for the gun
-                // in hand now (if it is a gun).
-                const uint32_t w = engine::ped::heldWeapon(toHandle(p));
-                if (weapons::fireClass(w) != weapons::kFireOther)
-                    pedammo::set(toHandle(p), w, kRiotRounds, kRiotAmmoFlags, nullptr);
+                // Either the switch was just turned on (no entry yet) or the rioter's last budget is used up. A fresh
+                // budget goes only to a gun the rioter holds now, and never revives an entry that ran out and was
+                // stripped for that same gun (H2): such a rioter stays without it, so the stripped gun cannot come
+                // back as a zombie count. Any other old entry is dropped first; the newest set then owns the ped.
+                const engine::Handle h = toHandle(p);
+                const uint32_t w = engine::ped::heldWeapon(h);
+                if (weapons::fireClass(w) != weapons::kFireOther && !pedammo::spent(h, w, nullptr)) {
+                    pedammo::untrack(h, nullptr);
+                    pedammo::set(h, w, kRiotRounds, kRiotAmmoFlags, nullptr);
+                }
             }
             Ped target;
             if (g_riotPlayer && rand() % 4 == 0) target = me;

@@ -20,12 +20,15 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   round off per shot it sees, at a typical fire rate per weapon class. The count is an **estimate**, and `ped_ammo_get`
   returns it for a tracked ped and `KEROSENE_UNSUPPORTED` (new code 10) for an untracked one. The ped's infinite clip
   is switched off; with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the gun's carry class is removed from the ped at 0
-  rounds so it falls back to its other guns, melee or unarmed, and without the flag the count just sits at 0. Calling
-  `ped_ammo_set` again resupplies; without `KEROSENE_AMMO_FINITE` it untracks the ped. `ped_ammo_set` is worker-fiber
-  only (`KEROSENE_WRONG_FIBER` otherwise); up to 64 tracked peds per addon (`KEROSENE_LIMIT` beyond).
+  rounds so it falls back to its other guns, melee or unarmed, and without the flag the count just sits at 0. The
+  tracker keeps one entry per ped: a new set replaces the ped's earlier one, and a spent (stripped) entry is not
+  refilled for that same gun. Resupply by untracking (a set without `KEROSENE_AMMO_FINITE`), giving the gun again and
+  setting with `KEROSENE_AMMO_FINITE`. `ped_ammo_set` is worker-fiber only (`KEROSENE_WRONG_FIBER` otherwise); up to
+  64 tracked peds per addon (`KEROSENE_LIMIT` beyond, nothing changed).
 - **Riot Mode gained a "Riot: Finite Ammo" sub-option**: each rioter's gun is estimated to hold 90 rounds; the rioter
   is tracked the same way, and when the estimate runs out the gun's carry class is removed so the rioter falls back
-  to its other weapons, or to melee. The counting stops when the option is switched off or the riot ends.
+  to its other weapons, or to melee. A rioter is never given a fresh budget for a gun that was stripped from them.
+  The counting stops when the option is switched off or the riot ends.
 
 ### Changed
 
