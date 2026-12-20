@@ -22,8 +22,9 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   is switched off; with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the gun's carry class is removed from the ped at 0
   rounds so it falls back to its other guns, melee or unarmed, and without the flag the count just sits at 0. The
   tracker keeps one entry per ped: a new set replaces the ped's earlier one, and a spent (stripped) entry is not
-  refilled for that same gun. Resupply by untracking (a set without `KEROSENE_AMMO_FINITE`), giving the gun again and
-  setting with `KEROSENE_AMMO_FINITE`. `ped_ammo_set` is worker-fiber only (`KEROSENE_WRONG_FIBER` otherwise); up to
+  refilled for that same gun. Resupply by untracking (a set without `KEROSENE_AMMO_FINITE`, which needs no weapon and
+  works on an unarmed ped too), giving the gun again and setting with `KEROSENE_AMMO_FINITE`. `ped_ammo_set` is
+  worker-fiber only (`KEROSENE_WRONG_FIBER` otherwise); up to
   64 tracked peds per addon (`KEROSENE_LIMIT` beyond, nothing changed).
 - **Riot Mode gained a "Riot: Finite Ammo" sub-option**: each rioter's gun is estimated to hold 90 rounds; the rioter
   is tracked the same way, and when the estimate runs out the gun's carry class is removed so the rioter falls back

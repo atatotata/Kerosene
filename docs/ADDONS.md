@@ -439,7 +439,7 @@ Kerosene.
 | `ped_adopt(ped, flags)` | UI | adopt an existing ambient ped; `KEROSENE_ADOPT_MISSION` makes it a mission entity while you hold it |
 | `ped_release(ped)` | UI | give an adopted ped back: its group and tasks restored, never deleted |
 | `ped_ammo_get(ped, weapon, &total)` | UI | estimated rounds your tracked ped has left for `weapon` (0 = the weapon in hand), worker too; `KEROSENE_UNSUPPORTED` if not tracked |
-| `ped_ammo_set(ped, weapon, total, flags)` | worker | track your ped with `total` rounds for `weapon` (0 = in hand), replacing any earlier entry for it: `KEROSENE_AMMO_FINITE` counts them down, `KEROSENE_AMMO_STRIP_WHEN_EMPTY` removes the gun at 0; without FINITE the ped is untracked (64 tracked peds per addon) |
+| `ped_ammo_set(ped, weapon, total, flags)` | worker | track your ped with `total` rounds for `weapon` (0 = in hand), replacing any earlier entry for it: `KEROSENE_AMMO_FINITE` counts them down, `KEROSENE_AMMO_STRIP_WHEN_EMPTY` removes the gun at 0; without FINITE the ped is untracked, no weapon needed (64 tracked peds per addon) |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -491,8 +491,9 @@ once the estimate reaches 0, so it falls back to its other guns, melee or unarme
 sits at 0. The tracker keeps one entry per ped: a new `ped_ammo_set` for the same ped replaces its earlier entry,
 whatever gun that counted. A spent entry (0 rounds, stripped) is not refilled by a set for that same gun: to resupply
 it, call `ped_ammo_set` without `KEROSENE_AMMO_FINITE` (which just untracks the ped and is worker-fiber only like the
-rest, `KEROSENE_WRONG_FIBER` from the UI fiber), give the gun again with `ped_give_weapon`, then set again with
-`KEROSENE_AMMO_FINITE`. At most 64 tracked peds per addon (`KEROSENE_LIMIT` beyond that, nothing changed). An entry
+rest, `KEROSENE_WRONG_FIBER` from the UI fiber; a weapon is not needed for it, so an unarmed or empty-handed ped can
+be untracked too — it always answers `KEROSENE_OK` once the handle and arguments check out), give the gun again with
+`ped_give_weapon`, then set again with `KEROSENE_AMMO_FINITE`. At most 64 tracked peds per addon (`KEROSENE_LIMIT` beyond that, nothing changed). An entry
 goes when its ped dies or disappears, when the ped is no longer the addon's (checked on the poll), when the addon's
 world is cleaned up or it retires, and when an adopted ped is released. The core menu's **Riot Mode > Riot: Finite
 Ammo** option uses the same tracker: each rioter's gun gets a fixed budget of 90 estimated rounds with strip when
