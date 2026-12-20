@@ -7,7 +7,21 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
+**`ped_ammo_get` and `ped_ammo_set` (ABI 1.3): finite ammo for your peds, and a "Riot: Finite Ammo" option.**
+
 **`ped_give_weapon` now also works on peds an addon spawned with `spawn_ped`.**
+
+### Added
+
+- **`ped_ammo_get` / `ped_ammo_set`** (ABI 1.3, appended after `ped_release`): read the rounds one of your peds
+  carries for a weapon (0 = the weapon in hand), and set them. With `KEROSENE_AMMO_FINITE` the ped uses its
+  rounds up (no infinite ammo, no infinite clip); without it the game's default is restored. `ped_ammo_set` is
+  worker-fiber only (`KEROSENE_WRONG_FIBER` otherwise). On game 1.0.2.1 neither count can be trusted: no native
+  that sets an NPC ped's ammo works (`SET_AMMO_IN_CLIP` crashes, #115; the set-by-type native ignores lower values)
+  and the one read native is recorded stale, so both calls answer `KEROSENE_UNSUPPORTED` (new code 10) rather than
+  guess; `ped_ammo_set` without the flag restores the game's default clip and returns `KEROSENE_OK`.
+- **Riot Mode gained a "Riot: Finite Ammo" sub-option**: new rioters are given no infinite clip, so they reload
+  instead of firing forever; turning it off restores the default for current rioters.
 
 ### Changed
 

@@ -62,7 +62,10 @@ void guardJob(void*) {
         rc = g_api->spawn_ped_placed(g_api->context, KEROSENE_CATEGORY_GANG, &q, 0.f, &ped);
     } else {
         at.x += 1.5f;
-        rc = g_api->spawn_ped(g_api->context, KEROSENE_CATEGORY_GANG, at, 0.f, &ped);
+        uint64_t out[2];
+        rc = g_api->spawn_ped(g_api->context, KEROSENE_CATEGORY_GANG, at.x, at.y, at.z, 0.f, out);
+        ped.a = out[0];
+        ped.b = out[1];
     }
     if (rc == KEROSENE_OK) {
         g_api->notify(g_api->context, "World: guard spawned.");
