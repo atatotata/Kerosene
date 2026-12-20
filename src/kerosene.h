@@ -545,19 +545,31 @@ namespace weatherfix { void addItems(int timeMenu); void tick(double now); bool 
 // No Restricted Areas (World > Restricted Areas, EXP): the neighbourhood's limits on you lifted (src/restricted.cpp)
 namespace restricted { void addItems(int worldMenu); void tick(double now); void off(); void shutdown(bool processExit); }
 namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); }
+namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags);
+bool riotHolds(engine::Handle ped); }  // Riot: Finite Ammo bookkeeping: the ped is one of the current rioters
 // Finite ped ammo (pedammo.cpp, 0.13.1): the World API's ped_ammo_get/ped_ammo_set and Riot: Finite Ammo. This game
 // build has no ammo native that reads or sets a ped's rounds (research/ammo/NOTES.md), so Kerosene estimates the
 // count itself: while a ped is tracked it gets no infinite clip, and each ~100 ms poll turns IS_PED_SHOOTING and the
 // weapon in hand into rounds spent by weapon class. An estimate, never the game's own number. `owner` is the Addon*
 // for an addon's peds, or nullptr for the core (Riot: Finite Ammo).
+// One entry per (owner, ped): a new set replaces the ped's earlier entry whatever weapon it counted, so the caps count
+// tracked peds, not sets. An entry that ran out under KEROSENE_AMMO_STRIP_WHEN_EMPTY stays spent for that same weapon
+// (a set for it does not refill it): untrack first to resupply the same gun.
 namespace pedammo {
-constexpr int kMaxPerAddon = 64;  // tracked entries per addon
-constexpr int kMaxCore = 32;      // tracked entries for the core (the riot keeps at most 24 rioters)
+constexpr int kMaxPerAddon = 64;  // tracked peds per addon (one entry per ped)
+constexpr int kMaxCore = 32;      // tracked peds for the core (the riot keeps at most 24 rioters)
 int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, const void* owner);  // KEROSENE_OK / _BAD_ARG / _LIMIT
 bool get(engine::Handle ped, uint32_t weapon, const void* owner, int32_t* out_total);  // true: tracked, *out_total the estimate
-bool tracked(engine::Handle ped, const void* owner);  // a live count (rounds > 0) or an entry still waiting for a gun
-void untrack(engine::Handle ped, const void* owner);  // drop this ped's entries for that owner
+// "Is this ped tracked": it has a live count (rounds > 0), or an entry still waiting for a gun to appear in hand. False
+// for an unknown ped and for one whose entry is at 0 rounds.
+bool tracked(engine::Handle ped, const void* owner);
+// True when the ped's entry is at 0 rounds for this same gun and was stripped (KEROSENE_AMMO_STRIP_WHEN_EMPTY).
+bool spent(engine::Handle ped, uint32_t weapon, const void* owner);
+// "Untrack": drop this ped's entry for that owner (its one entry, whatever weapon). Set without KEROSENE_AMMO_FINITE
+// does the same through the World API. Resupply a spent gun: untrack, give the gun again, then set with FINITE.
+void untrack(engine::Handle ped, const void* owner);
 void untrackOwner(const void* owner);                 // drop every entry of an addon (or nullptr: the core)
+bool owned(const void* owner, engine::Handle ped);    // addons.cpp: still the owner's ped? (nullptr: world::riotHolds)
 void tick(double now);                                // hook layer tick: prune, count, strip
 }  // namespace pedammo
 namespace freecam {
@@ -1064,6 +1076,7 @@ int settingsMenu();                      // Settings > Advanced > Addon Settings
 int known();                             // addons Kerosene knows of (loaded, or switched off): the main menu lists Addons then
 bool load(const Module& m);              // UI fiber: info, then init; false if the addon was rejected
 void tick(double now, float dt);         // UI fiber, every frame: the addons' tick functions
+bool pedammoOwned(const void* owner, engine::Handle ped);  // pedammo.cpp poll: is that ped still this addon's (or the core's)?
 void reap(const std::vector<uint64_t>& present);  // addons whose module is no longer loaded are switched off
 void scanBegin();                        // (API 1.3) the module scan starts: addons it finds start together at its end
 void scanEnd();                          // ... it ended: they start, what they require first (dependencies)

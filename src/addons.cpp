@@ -4465,6 +4465,16 @@ void rebuildSettings(ui::Menu& m) {
 }
 }  // namespace
 
+// H3: is `ped` still `owner`'s? Called from pedammo.cpp's 0.1 s poll to give back the slot of an entry whose ped is
+// alive but no longer the owner's (despawned, adopted ped released, or a despawned handle handed out again). nullptr is
+// the core (Riot: Finite Ammo), whose peds are the current rioters. Unknown owners get false: clean-up already untracked.
+bool pedammoOwned(const void* owner, engine::Handle ped) {
+    if (!owner) return world::riotHolds(ped);
+    for (const auto& up : g_addons)
+        if (up.get() == owner) return ownsPed(*up, ped) || ownsSpawnedPed(*up, ped);
+    return false;
+}
+
 int settingsMenu() { return g_settingsId; }
 int known() { return int(listed().size()); }
 
@@ -5268,3 +5278,8 @@ void found(HMODULE m, const std::wstring& path) {
 }
 #endif
 }  // namespace addons
+
+namespace pedammo {
+// The finite-ammo tracker's ownership question (kerosene.h namespace pedammo); the answer lives in addons.cpp.
+bool owned(const void* owner, engine::Handle ped) { return addons::pedammoOwned(owner, ped); }
+}  // namespace pedammo
