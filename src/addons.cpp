@@ -2398,8 +2398,14 @@ int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapo
     if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
     // Worker only, matching ped_give_weapon and the other World API calls that touch weapon state.
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    // Without KEROSENE_AMMO_FINITE the call only untracks the ped: no weapon is needed (an unarmed or empty-handed ped can
+    // be untracked), nothing is resolved and the game is left alone. Use it that way before re-setting the same gun.
+    if (!(flags & KEROSENE_AMMO_FINITE)) {
+        pedammo::untrack(p, a);
+        return KEROSENE_OK;
+    }
     uint32_t w = weapon;
-    if (!w) {  // 0 = the weapon in hand now
+    if (!w) {  // finite: 0 = the weapon in hand now, and there has to be one
         w = engine::ped::heldWeapon(p);
         if (!w) return KEROSENE_BAD_ARG;
     }
