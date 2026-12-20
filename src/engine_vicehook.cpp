@@ -623,17 +623,31 @@ bool setCurrentWeapon(H p, uint32_t hash) {
 }
 // Finite ped ammo (ABI 1.3). Evidence for game 1.0.2.1 is research/ammo/NOTES.md:
 //   SET_AMMO_IN_CLIP (0x29A34B68232D56CB) faults and crashes the game (#115) - never called here.
-//   _REMOVE_ALL_PED_AMMO does nothing and SET_PED_AMMO_BY_TYPE 0/1 is ignored, so no native here writes a ped's
-//   rounds; and GET_PED_AMMO_BY_TYPE is recorded as stale (25 while the HUD said 26, 11) and was never checked
-//   on an NPC ped. With no trustworthy native to read or write a count, the World API answers KEROSENE_UNSUPPORTED
-//   instead of guessing; the record-writing method in ammo.cpp is player-only today.
-// SET_PED_INFINITE_AMMO_CLIP (0x494358BE0455E1F9) is the one working switch: the Weapons menu already drives the
-// player's No Reload with it (TRUE = bottomless magazine, FALSE = normal), so it is the only ammo helper here.
+//   _REMOVE_ALL_PED_AMMO does nothing, SET_PED_AMMO_BY_TYPE 0/1 is ignored and GET_PED_AMMO_BY_TYPE is recorded stale
+//   (25 while the HUD said 26, 11), so no native here reads or writes a ped's rounds. Kerosene counts them itself
+//   (pedammo.cpp) from the two guarded reads below and the clip switch; the record-writing in ammo.cpp is player-only.
+// SET_PED_INFINITE_AMMO_CLIP (0x494358BE0455E1F9): the Weapons menu drives the player's No Reload with it (TRUE =
+// bottomless magazine, FALSE = normal). A ped is normally FALSE; the tracker only ever passes FALSE while it counts.
 constexpr uint64_t kSetInfiniteAmmoClip = 0x494358BE0455E1F9ull;  // SET_PED_INFINITE_AMMO_CLIP
 bool setInfiniteClipGuarded(H p, bool on) {
     if (!nativeUsable(kSetInfiniteAmmoClip)) return false;
     __try { vh::invoke<void>(kSetInfiniteAmmoClip, E(p), on ? TRUE : FALSE); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kSetInfiniteAmmoClip, "SET_PED_INFINITE_AMMO_CLIP"); return false; }
+}
+// IS_PED_SHOOTING as this build's natives.h has it (0x32F80E5ECB9E97D7; the same native isShooting above calls).
+bool isShootingGuarded(H p) {
+    constexpr uint64_t kId = 0x32F80E5ECB9E97D7ull;  // IS_PED_SHOOTING, this build's hash
+    if (!p.valid() || !nativeUsable(kId)) return false;
+    __try { return vh::invoke<BOOL>(kId, E(p)) != FALSE; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "IS_PED_SHOOTING"); return false; }
+}
+// _REMOVE_PED_WEAPONS_OF_TYPE(ped, carry class): the game's own remove for everything a ped carries of one class
+// (3 long gun, 2 handgun, 1 one-of-a-kind), as weapons.cpp clearKind calls it. Worker fiber only, as clearKind is.
+bool removeWeaponsOfTypeGuarded(H p, int carryClass) {
+    constexpr uint64_t kId = 0xEA2BB98924C11E6Cull;  // _REMOVE_PED_WEAPONS_OF_TYPE
+    if (!p.valid() || carryClass < 1 || carryClass > 3 || !nativeUsable(kId)) return false;
+    __try { vh::invoke<uint64_t>(kId, E(p), carryClass); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "_REMOVE_PED_WEAPONS_OF_TYPE"); return false; }
 }
 void setCombatAbility(H p, int ability) {
     if (!nativeUsable(kCombatAbility)) return;

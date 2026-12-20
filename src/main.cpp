@@ -282,6 +282,7 @@ void uiMain() {
             PERF("bodyguards::tick", bodyguards::tick(now));
             PERF("world::tick", world::tick(now));
             PERF("restricted::tick", restricted::tick(now));  // No Restricted Areas
+            PERF("pedammo::tick", pedammo::tick(now));  // after world::tick: the riot arms its peds first (0.13.1)
             PERF("sandbox::tick", sandbox::tick(now));  // Sandbox (0.12.0, Gamen0ut's #174)
             PERF("noclip::tick", noclip::tick(now, dt));
             PERF("animals::tick", animals::tick(now));
