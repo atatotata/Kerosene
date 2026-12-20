@@ -185,6 +185,7 @@ namespace jobs {
 bool post(const char* label, std::function<void()> fn);  // false: the queue is full (the user was told)
 bool busy();
 size_t queued();  // jobs waiting (not the one running)
+size_t capacity();  // how many jobs can wait in the queue
 const char* current();
 bool onWorker();  // this call runs inside a posted job on the worker fiber
 void workerMain();  // script entry of the worker fiber

@@ -4,18 +4,21 @@
 // _REMOVE_ALL_PED_AMMO does nothing, SET_PED_AMMO_BY_TYPE ignores lower values, GET_PED_AMMO_BY_TYPE is recorded
 // stale (25 while the HUD said 26, 11) and SET_AMMO_IN_CLIP crashes the game (#115). So Kerosene keeps the count
 // itself:
-//   * a tracked ped gets SET_PED_INFINITE_AMMO_CLIP FALSE once (a ped's normal setting: it reloads, it just doesn't
-//     get a bottomless clip) and is polled every 0.1 s;
+//   * one entry per (owner, ped): the newest ped_ammo_set replaces the ped's earlier entry, whatever weapon it
+//     counted. The caps (kMaxPerAddon, kMaxCore) therefore count tracked peds. A tracked ped gets
+//     SET_PED_INFINITE_AMMO_CLIP FALSE once (a ped's normal setting: it reloads, it just doesn't get a bottomless
+//     clip) and is polled every 0.1 s;
 //   * each poll reads two guarded things for that ped: IS_PED_SHOOTING and the weapon in hand. While the tracked gun
 //     is the one in hand, a shot edge costs at least one round and continued fire costs a per-class rate times the
 //     time since the last poll (handgun 3/s, SMG/rifle/MG 8/s, shotgun 1.2/s, sniper 0.7/s, a launcher 1 per shot
 //     edge, anything else 4/s). Rounds are whole; the remainder is carried to the next poll;
-//   * at 0, with KEROSENE_AMMO_STRIP_WHEN_EMPTY, the ped's carry class for that gun is removed with
-//     _REMOVE_PED_WEAPONS_OF_TYPE (posted to the worker, as weapons.cpp clearKind runs it) and the ped falls back to
-//     its other guns, melee or unarmed. Without the flag the count just sits at 0 for the addon to act on.
+//   * at 0, with KEROSENE_AMMO_STRIP_WHEN_EMPTY, the entry is "spent": the ped's carry class for that gun is removed
+//     with _REMOVE_PED_WEAPONS_OF_TYPE (posted to the worker, as weapons.cpp clearKind runs it) and the ped falls
+//     back to its other guns, melee or unarmed. A spent entry is never refilled for the same gun by a set: untrack
+//     it first (a set without KEROSENE_AMMO_FINITE, or untrack()) to resupply that gun. Without the flag the count
+//     just sits at 0 for the addon to act on.
 // It is an estimate: the rates are typical ones, a gun fired once per poll edge costs 1, and a resupply the addon does
-// not report through ped_ammo_set is invisible. An addon resupplies by calling ped_ammo_set again (after
-// ped_give_weapon). Nothing here runs for peds that are not tracked.
+// not report through ped_ammo_set is invisible. Nothing here runs for peds that are not tracked.
 #include "kerosene.h"
 
 #include <algorithm>
@@ -26,6 +29,8 @@ constexpr uint32_t kUnarmed = 0x5595784Fu;  // empty hands as the game reports t
 constexpr double kPoll = 0.1;               // seconds between polls of the tracked peds
 constexpr double kMaxStep = 0.5;            // a hitch (menu, load) cannot burn more than half a second of fire at once
 constexpr double kStripLogEvery = 2.0;      // "out of ammo, removing ..." lines: at most one per this many seconds
+constexpr double kStripRetry = 1.0;         // a strip that could not be queued is tried again no sooner than this
+constexpr double kStripBusyLogEvery = 10.0; // "the queue is full" lines: at most one per this many seconds
 
 struct Entry {
     engine::Handle ped;
@@ -37,7 +42,9 @@ struct Entry {
     double frac;         // rate remainder under one round
     double lastPoll;     // last poll time
     bool firing;         // IS_PED_SHOOTING at the last poll
-    bool stripped;       // the strip was posted, or there was nothing to strip by class
+    bool stripped;       // ran out under the strip flag: spent for `weapon`, never refilled for it by a set
+    bool posted;         // the remove job was queued, or there was no carry class to remove
+    double retryAt;      // when `posted` is still false: the next time to try queueing the job
 };
 
 std::vector<Entry> g_entries;
@@ -63,20 +70,28 @@ size_t countOf(const void* owner) {
         if (e.owner == owner) ++n;
     return n;
 }
-Entry* find(engine::Handle ped, const void* owner, uint32_t weapon) {
+// The ped's one entry for that owner.
+Entry* findByPed(engine::Handle ped, const void* owner) {
     for (Entry& e : g_entries)
-        if (e.ped == ped && e.owner == owner && e.weapon == weapon) return &e;
+        if (e.ped == ped && e.owner == owner) return &e;
     return nullptr;
 }
 std::string gunName(uint32_t h) {
     const std::string n = weapons::label(h);
     return n.empty() ? util::fmt("0x%08X", h) : n;
 }
+// As addons.cpp pedTaskable: it exists, it is a ped, it is not dead and it is not going down.
+bool taskable(engine::Handle p) {
+    return engine::entity::exists(p) && engine::entity::isPed(p) && !engine::entity::isDead(p) && !engine::ped::isKilled(p);
+}
 
-void strip(Entry& e, double now) {
-    e.stripped = true;
+// Queues the remove for an entry that ran out with the strip flag. The job carries copies only (ped, weapon, owner,
+// class) and checks everything again when it runs: by then the ped may be dead or gone, its owner may have dropped it,
+// or a new set may have replaced the entry.
+void postStrip(Entry& e, double now) {
     const int cls = carry::weaponClass(e.weapon);  // 3 long gun, 2 handgun, 1 one-of-a-kind, 0 not limited, -1 unknown
     if (cls < 1 || cls > 3) {
+        e.posted = true;  // nothing to remove by class: the count just sits at 0
         if (now - g_lastStripLog >= kStripLogEvery) {
             g_lastStripLog = now;
             util::log("ped ammo: %s is out and has no carry class to remove (class %d); the count stays at 0",
@@ -84,12 +99,28 @@ void strip(Entry& e, double now) {
         }
         return;
     }
+    if (now < e.retryAt) return;
+    auto busy = [&](const char* why) {
+        e.retryAt = now + kStripRetry;  // try again in a second, not on every 0.1 s poll
+        if (now - g_lastStripLog >= kStripBusyLogEvery) {
+            g_lastStripLog = now;
+            util::log("ped ammo: %s is out; %s the worker job to remove it will be retried once a second",
+                      gunName(e.weapon).c_str(), why);
+        }
+    };
+    // A full queue would make jobs::post raise its "Busy" notice on every try, so do not call it then.
+    if (jobs::queued() >= jobs::capacity()) { busy("the job queue is full;"); return; }
     const engine::Handle p = e.ped;
-    // The remove native waits on the game (clearKind polls frames after it): post it to the worker.
-    if (!jobs::post("Removing an empty gun", [p, cls] { engine::ped::removeWeaponsOfTypeGuarded(p, cls); })) {
-        e.stripped = false;  // the queue is full: try again on the next poll
+    const uint32_t w = e.weapon;
+    const void* owner = e.owner;
+    if (!jobs::post("Removing an empty gun", [p, w, owner, cls] {
+            if (!taskable(p) || !owned(owner, p) || !spent(p, w, owner)) return;
+            engine::ped::removeWeaponsOfTypeGuarded(p, cls);
+        })) {
+        busy("could not queue");
         return;
     }
+    e.posted = true;
     if (now - g_lastStripLog >= kStripLogEvery) {
         g_lastStripLog = now;
         util::log("ped ammo: %s is out; removing its carry class %d", gunName(e.weapon).c_str(), cls);
@@ -104,25 +135,23 @@ int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, 
         untrack(ped, owner);
         return KEROSENE_OK;
     }
+    Entry* e = findByPed(ped, owner);
+    if (!e) {
+        // The cap counts tracked peds (one entry per ped). At the cap nothing is touched, the ped isn't even given the
+        // clip setting; a ped that already has its entry is always accepted, since a set replaces that entry.
+        const size_t cap = owner ? size_t(kMaxPerAddon) : size_t(kMaxCore);
+        if (countOf(owner) >= cap) return KEROSENE_LIMIT;
+    }
     const double now = util::now();
     if (!weapon || weapon == kUnarmed) {
         weapon = engine::ped::heldWeapon(ped);
         if (!isGun(weapon)) weapon = 0;  // no gun in hand yet: wait for one (a knife or empty hands names no gun)
     }
-    Entry* e = find(ped, owner, weapon);
-    if (!e && weapon) {  // an entry still waiting for its gun takes this one
-        if (Entry* waiting = find(ped, owner, 0)) {
-            waiting->weapon = weapon;
-            waiting->cls = weapons::fireClass(weapon);
-            e = waiting;
-        }
-    }
-    if (!e) {
-        const size_t cap = owner ? size_t(kMaxPerAddon) : size_t(kMaxCore);
-        if (countOf(owner) >= cap) return KEROSENE_LIMIT;
-        g_entries.push_back({ped, owner, weapon, total, flags,
-                             weapon ? int(weapons::fireClass(weapon)) : int(weapons::kFireOther), 0.0, now, false, false});
-    } else {
+    if (e) {
+        // H2: an entry that ran out and was stripped for this same gun stays spent; a set does not revive it. Untrack
+        // first (set without KEROSENE_AMMO_FINITE, or untrack()) to resupply the same gun.
+        if (weapon && e->weapon == weapon && e->rounds <= 0 && e->stripped) return KEROSENE_OK;
+        // Otherwise the newest set replaces the ped's old entry, whatever gun it counted (one entry per ped).
         e->weapon = weapon;
         e->rounds = total;
         e->flags = flags;
@@ -131,6 +160,12 @@ int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, 
         e->lastPoll = now;
         e->firing = false;
         e->stripped = false;
+        e->posted = false;
+        e->retryAt = 0.0;
+    } else {
+        g_entries.push_back({ped, owner, weapon, total, flags,
+                             weapon ? int(weapons::fireClass(weapon)) : int(weapons::kFireOther), 0.0, now,
+                             false, false, false, 0.0});
     }
     // A ped's normal setting: it reloads, it just doesn't get a bottomless clip. The only value passed here.
     engine::ped::setInfiniteClipGuarded(ped, false);
@@ -139,25 +174,30 @@ int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, 
 
 bool get(engine::Handle ped, uint32_t weapon, const void* owner, int32_t* out_total) {
     if (!ped.valid() || !weapon || weapon == kUnarmed || !out_total) return false;
-    if (Entry* e = find(ped, owner, weapon)) {
+    Entry* e = findByPed(ped, owner);
+    if (!e) return false;
+    if (e->weapon == weapon) {
         *out_total = e->rounds;
         return true;
     }
-    // A ped tracked as "the weapon in hand" that is holding `weapon` now: settle it here rather than at the next poll.
-    Entry* waiting = isGun(weapon) ? find(ped, owner, 0) : nullptr;
-    if (waiting && engine::ped::heldWeapon(ped) == weapon) {
-        waiting->weapon = weapon;
-        waiting->cls = weapons::fireClass(weapon);
-        *out_total = waiting->rounds;
+    // Tracked as "the weapon in hand" and holding `weapon` now: settle it here rather than at the next poll.
+    if (e->weapon == 0 && isGun(weapon) && engine::ped::heldWeapon(ped) == weapon) {
+        e->weapon = weapon;
+        e->cls = int(weapons::fireClass(weapon));
+        *out_total = e->rounds;
         return true;
     }
     return false;
 }
 
 bool tracked(engine::Handle ped, const void* owner) {
-    for (const Entry& e : g_entries)
-        if (e.ped == ped && e.owner == owner && (e.weapon == 0 || e.rounds > 0)) return true;
-    return false;
+    const Entry* e = findByPed(ped, owner);
+    return e && (e->weapon == 0 || e->rounds > 0);
+}
+
+bool spent(engine::Handle ped, uint32_t weapon, const void* owner) {
+    const Entry* e = findByPed(ped, owner);
+    return e && weapon && e->weapon == weapon && e->rounds <= 0 && e->stripped;
 }
 
 void untrack(engine::Handle ped, const void* owner) {
@@ -176,9 +216,10 @@ void tick(double now) {
     g_nextPoll = now + kPoll;
     for (size_t i = 0; i < g_entries.size();) {
         Entry& e = g_entries[i];
-        // As pruneWorldPeds: a handle the game has dropped is not a live ped. Dead ones go too, so a corpse cannot hold
-        // a slot of the cap.
-        if (!engine::entity::exists(e.ped) || engine::entity::isDead(e.ped)) {
+        // As pruneWorldPeds: a handle the game has dropped is not a live ped; the dead go too. And a ped that is alive
+        // but no longer its owner's (despawned, adopted ped released, addon gone, rioter no longer tracked) gives its
+        // slot back: a despawned handle can be handed out again to somebody else's ped.
+        if (!engine::entity::exists(e.ped) || engine::entity::isDead(e.ped) || !owned(e.owner, e.ped)) {
             g_entries.erase(g_entries.begin() + long(i));
             continue;
         }
@@ -194,7 +235,8 @@ void tick(double now) {
             e.cls = weapons::fireClass(h);
             e.lastPoll = now;
         }
-        if (e.rounds <= 0) {  // empty: the count sits at 0 until the addon or world resupplies
+        if (e.rounds <= 0) {  // empty: the count sits at 0 until resupplied; a strip not yet queued is retried
+            if (e.stripped && !e.posted && now >= e.retryAt) postStrip(e, now);
             ++i;
             continue;
         }
@@ -221,7 +263,9 @@ void tick(double now) {
         }
         if (e.rounds <= 0 && (e.flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY) && !e.stripped) {
             e.rounds = 0;
-            strip(e, now);
+            e.stripped = true;  // spent for this gun: never refilled for it by a set
+            e.retryAt = 0.0;
+            postStrip(e, now);
         }
         ++i;
     }

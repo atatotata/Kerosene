@@ -18,8 +18,10 @@ std::string g_current;
 bool g_onWorker = false;
 }  // namespace
 
+size_t capacity() { return 32; }
+
 bool post(const char* label, std::function<void()> fn) {
-    if (g_queue.size() >= 32) {
+    if (g_queue.size() >= capacity()) {
         util::notify("Busy: %s is still running", i18n::tr(g_current.empty() ? "a job" : g_current.c_str()).c_str());
         return false;
     }
