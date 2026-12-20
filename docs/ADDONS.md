@@ -438,8 +438,8 @@ Kerosene.
 | `entity_height_above_ground(entity)` | UI | `GET_ENTITY_HEIGHT_ABOVE_GROUND` for any ped or vehicle; -1 when unavailable |
 | `ped_adopt(ped, flags)` | UI | adopt an existing ambient ped; `KEROSENE_ADOPT_MISSION` makes it a mission entity while you hold it |
 | `ped_release(ped)` | UI | give an adopted ped back: its group and tasks restored, never deleted |
-| `ped_ammo_get(ped, weapon, &total)` | UI | rounds your ped carries for `weapon` (0 = the weapon in hand), worker too |
-| `ped_ammo_set(ped, weapon, total, flags)` | worker | set your ped's rounds for `weapon` (0 = in hand); `KEROSENE_AMMO_FINITE` makes it use them up, off restores the default |
+| `ped_ammo_get(ped, weapon, &total)` | UI | estimated rounds your tracked ped has left for `weapon` (0 = the weapon in hand), worker too; `KEROSENE_UNSUPPORTED` if not tracked |
+| `ped_ammo_set(ped, weapon, total, flags)` | worker | track your ped with `total` rounds for `weapon` (0 = in hand): `KEROSENE_AMMO_FINITE` counts them down, `KEROSENE_AMMO_STRIP_WHEN_EMPTY` removes the gun at 0; without FINITE the ped is untracked |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -476,15 +476,24 @@ unless `HAS_PED_GOT_WEAPON` is true afterwards. It also works on a ped the addon
 on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls append to the end of the table; `KEROSENE_API_HAS`
 finds them and the minor stays 3 in this fork.
 
-**Ped ammo.** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair for an owned
-ped (World API, adopted, or one spawned with `spawn_ped`). On game build 1.0.2.1 neither count can be trusted: the
-only native that reads a ped's rounds is recorded stale, the one that empties a ped does nothing, the set-by-type
-native ignores lower values, and `SET_AMMO_IN_CLIP` crashes the game (issue #115). So `ped_ammo_get` answers
-`KEROSENE_UNSUPPORTED` (new return code 10) after checking the arguments and the handle, and `ped_ammo_set` with
-`KEROSENE_AMMO_FINITE` does the same instead of pretending. `ped_ammo_set` without the flag restores the game's
-default clip with `SET_PED_INFINITE_AMMO_CLIP` and is worker-fiber only (`KEROSENE_WRONG_FIBER` from the UI fiber).
-The core menu's **Riot Mode > Riot: Finite Ammo** option uses the same engine helper: new rioters get no infinite
-clip, and switching the option off restores the default for the rioters already out.
+**Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
+for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets
+a ped's rounds: the read (`GET_PED_AMMO_BY_TYPE`) is recorded stale, the empty-all native does nothing, the set-by-type
+native ignores lower values, and `SET_AMMO_IN_CLIP` crashes the game (issue #115). So Kerosene counts the rounds
+itself, and the number is an **estimate**: after `ped_ammo_set(..., KEROSENE_AMMO_FINITE)` puts the ped "on the books"
+with `total` rounds for one weapon hash (0 = the gun in hand at set time, or the first gun it draws), Kerosene polls
+that ped every ~0.1 s, reads two guarded things (IS_PED_SHOOTING and the weapon in hand), and takes off one round per
+shot edge plus a typical fire rate while the ped keeps shooting (handgun 3/s, SMG/rifle/MG 8/s, shotgun 1.2/s, sniper
+0.7/s, launcher one per shot, anything else 4/s). `ped_ammo_get` returns that estimate while the ped/weapon is tracked
+and `KEROSENE_UNSUPPORTED` (new return code 10) when it is not. The ped also gets `SET_PED_INFINITE_AMMO_CLIP FALSE`
+(a ped's normal setting). With `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the ped's carry class for that gun is removed
+once the estimate reaches 0, so it falls back to its other guns, melee or unarmed; without the flag the count just
+sits at 0. Resupply by calling `ped_ammo_set` again (after `ped_give_weapon`). `ped_ammo_set` without
+`KEROSENE_AMMO_FINITE` just untracks the ped, and is worker-fiber only (`KEROSENE_WRONG_FIBER` from the UI fiber);
+at most 64 tracked peds per addon (`KEROSENE_LIMIT` beyond that). Entries go when a ped dies or disappears, when the
+addon's world is cleaned up or it retires, and when an adopted ped is released. The core menu's **Riot Mode > Riot:
+Finite Ammo** option uses the same tracker: each rioter's gun gets a fixed budget of 90 estimated rounds with strip
+when empty, and the rioters are untracked when the option is switched off or the riot stops.
 
 **Placement.** `find_spawn_point` samples rings around `query->centre` (a zero centre means the player) and asks the
 game where it is safe to stand: it requests collision once for the whole ring and waits at most two frames per

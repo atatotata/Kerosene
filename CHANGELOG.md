@@ -7,21 +7,25 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**`ped_ammo_get` and `ped_ammo_set` (ABI 1.3): finite ammo for your peds, and a "Riot: Finite Ammo" option.**
+**`ped_ammo_get` and `ped_ammo_set` (ABI 1.3): finite ammo for your peds, counted by Kerosene as an estimate, and a "Riot: Finite Ammo" option.**
 
 **`ped_give_weapon` now also works on peds an addon spawned with `spawn_ped`.**
 
 ### Added
 
-- **`ped_ammo_get` / `ped_ammo_set`** (ABI 1.3, appended after `ped_release`): read the rounds one of your peds
-  carries for a weapon (0 = the weapon in hand), and set them. With `KEROSENE_AMMO_FINITE` the ped uses its
-  rounds up (no infinite ammo, no infinite clip); without it the game's default is restored. `ped_ammo_set` is
-  worker-fiber only (`KEROSENE_WRONG_FIBER` otherwise). On game 1.0.2.1 neither count can be trusted: no native
-  that sets an NPC ped's ammo works (`SET_AMMO_IN_CLIP` crashes, #115; the set-by-type native ignores lower values)
-  and the one read native is recorded stale, so both calls answer `KEROSENE_UNSUPPORTED` (new code 10) rather than
-  guess; `ped_ammo_set` without the flag restores the game's default clip and returns `KEROSENE_OK`.
-- **Riot Mode gained a "Riot: Finite Ammo" sub-option**: new rioters are given no infinite clip, so they reload
-  instead of firing forever; turning it off restores the default for current rioters.
+- **`ped_ammo_get` / `ped_ammo_set`** (ABI 1.3, appended after `ped_release`): finite ammo for one of your peds,
+  counted by Kerosene. No native on game 1.0.2.1 reads or sets a ped's rounds (the read is stale, the empty-all does
+  nothing, the set-by-type ignores lower values, `SET_AMMO_IN_CLIP` crashes, #115), so `ped_ammo_set` with
+  `KEROSENE_AMMO_FINITE` tracks the ped with `total` rounds for a weapon (0 = the gun in hand) and Kerosene takes a
+  round off per shot it sees, at a typical fire rate per weapon class. The count is an **estimate**, and `ped_ammo_get`
+  returns it for a tracked ped and `KEROSENE_UNSUPPORTED` (new code 10) for an untracked one. The ped's infinite clip
+  is switched off; with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the gun's carry class is removed from the ped at 0
+  rounds so it falls back to its other guns, melee or unarmed, and without the flag the count just sits at 0. Calling
+  `ped_ammo_set` again resupplies; without `KEROSENE_AMMO_FINITE` it untracks the ped. `ped_ammo_set` is worker-fiber
+  only (`KEROSENE_WRONG_FIBER` otherwise); up to 64 tracked peds per addon (`KEROSENE_LIMIT` beyond).
+- **Riot Mode gained a "Riot: Finite Ammo" sub-option**: each rioter's gun is estimated to hold 90 rounds; the rioter
+  is tracked the same way, and when the estimate runs out the gun's carry class is removed so the rioter falls back
+  to its other weapons, or to melee. The counting stops when the option is switched off or the riot ends.
 
 ### Changed
 

@@ -357,6 +357,7 @@ void releaseAdopted(Addon& a, size_t i) {
     const AdoptedPed ad = a.world.adopted[i];
     a.world.adopted.erase(a.world.adopted.begin() + long(i));
     const engine::Handle p = ad.ped;
+    pedammo::untrack(p, &a);  // a released ped is no longer this addon's to count rounds for
     if (!engine::entity::exists(p) || engine::entity::isDead(p)) return;
     if (ad.side) engine::ped::setSideGuarded(p, ad.side);
     engine::ped::clearTasksGuarded(p);
@@ -371,6 +372,7 @@ void releaseAdopted(Addon& a, size_t i) {
 
 // Everything the World API made for this addon goes: its blips, its peds, its vehicles (occupants first) and its sides.
 void worldCleanup(Addon& a) {
+    pedammo::untrackOwner(&a);  // its finite-ammo estimates end with its world
     for (int32_t b : a.world.blips) {
         int blip = b;
         engine::blips::remove(blip);
@@ -2295,36 +2297,40 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     return KEROSENE_OK;
 }
 
-// Finite ped ammo (ABI 1.3, worker only in the set half). On this game build there is no trustworthy native
-// to read or set an NPC ped's rounds: SET_AMMO_IN_CLIP faults and crashes (#115), _REMOVE_ALL_PED_AMMO does
-// nothing, the set-by-type native ignores lower values and GET_PED_AMMO_BY_TYPE is recorded stale
-// (research/ammo/NOTES.md). So the count is neither read nor written here and both calls say
-// KEROSENE_UNSUPPORTED instead of guessing; the clip flag is the one switch that works (see engine_vicehook.cpp).
+// Finite ped ammo (ABI 1.3, worker only in the set half). No native on this build reads or sets an NPC ped's rounds
+// (research/ammo/NOTES.md), so Kerosene keeps an estimated count itself while the ped is tracked (pedammo.cpp):
+// ped_ammo_set starts or resets it, ped_ammo_get returns it. A ped or weapon that is not tracked is KEROSENE_UNSUPPORTED.
 int32_t KEROSENE_CALL api_ped_ammo_get(void* ctx, KeroHandle ped, uint32_t weapon, int32_t* out_total) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (!out_total) return KEROSENE_BAD_ARG;
     const engine::Handle p = toEngineHandle(ped);
     if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
-    // 0 names the weapon in hand; with nothing in hand there is no count to ask for.
-    if (!weapon && !engine::ped::heldWeapon(p)) return KEROSENE_BAD_ARG;
-    // The only read native is recorded stale for this build, so no number is handed out.
-    return KEROSENE_UNSUPPORTED;
+    uint32_t w = weapon;
+    if (!w) {  // 0 names the weapon in hand; with nothing in hand there is no count to ask for
+        w = engine::ped::heldWeapon(p);
+        if (!w) return KEROSENE_BAD_ARG;
+    }
+    int32_t total = 0;
+    if (!pedammo::get(p, w, a, &total)) return KEROSENE_UNSUPPORTED;
+    *out_total = total;
+    return KEROSENE_OK;
 }
 
 int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
-    if (total < 0 || (flags & ~uint32_t(KEROSENE_AMMO_FINITE))) return KEROSENE_BAD_ARG;
+    if (total < 0 || (flags & ~uint32_t(KEROSENE_AMMO_FINITE | KEROSENE_AMMO_STRIP_WHEN_EMPTY))) return KEROSENE_BAD_ARG;
     const engine::Handle p = toEngineHandle(ped);
     if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
     // Worker only, matching ped_give_weapon and the other World API calls that touch weapon state.
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
-    if (!(flags & KEROSENE_AMMO_FINITE))
-        return engine::ped::setInfiniteClipGuarded(p, true) ? KEROSENE_OK : KEROSENE_ERROR;  // the game's default clip
-    // A finite total needs a working ammo native, which this build does not have (see above).
-    (void)weapon;
-    return KEROSENE_UNSUPPORTED;
+    uint32_t w = weapon;
+    if (!w) {  // 0 = the weapon in hand now
+        w = engine::ped::heldWeapon(p);
+        if (!w) return KEROSENE_BAD_ARG;
+    }
+    return pedammo::set(p, w, total, flags, a);  // OK, or LIMIT when this addon's tracking cap is full
 }
 
 int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,

@@ -512,6 +512,21 @@ namespace weatherfix { void addItems(int timeMenu); void tick(double now); bool 
                        void testUseImage(void* base); void holdSeason(int rank);
                        int missionNow(); }  // 0.13.1: 1 a mission or activity runs, 0 none, -1 can't tell (not 1.0.2.1)
 namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); }
+// Finite ped ammo (pedammo.cpp, 0.13.1): the World API's ped_ammo_get/ped_ammo_set and Riot: Finite Ammo. This game
+// build has no ammo native that reads or sets a ped's rounds (research/ammo/NOTES.md), so Kerosene estimates the
+// count itself: while a ped is tracked it gets no infinite clip, and each ~100 ms poll turns IS_PED_SHOOTING and the
+// weapon in hand into rounds spent by weapon class. An estimate, never the game's own number. `owner` is the Addon*
+// for an addon's peds, or nullptr for the core (Riot: Finite Ammo).
+namespace pedammo {
+constexpr int kMaxPerAddon = 64;  // tracked entries per addon
+constexpr int kMaxCore = 32;      // tracked entries for the core (the riot keeps at most 24 rioters)
+int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, const void* owner);  // KEROSENE_OK / _BAD_ARG / _LIMIT
+bool get(engine::Handle ped, uint32_t weapon, const void* owner, int32_t* out_total);  // true: tracked, *out_total the estimate
+bool tracked(engine::Handle ped, const void* owner);  // a live count (rounds > 0) or an entry still waiting for a gun
+void untrack(engine::Handle ped, const void* owner);  // drop this ped's entries for that owner
+void untrackOwner(const void* owner);                 // drop every entry of an addon (or nullptr: the core)
+void tick(double now);                                // hook layer tick: prune, count, strip
+}  // namespace pedammo
 namespace freecam {
 int buildMenu();
 void tick(double now, float dt);
@@ -694,6 +709,9 @@ void giveMe(uint32_t weapon);                       // into your hands, as the W
 std::vector<std::pair<uint32_t, std::string>> findWeapons(const std::string& text, size_t most);  // by name: every word
 int variantsMenu();                                 // Give Weapons > Unique Variants (the Item Spawner links to it, 0.13.0)
 int variantsOf(uint32_t gun, int* count);           // one gun's unique variants page, set to that gun (*count: how many)
+// Fire-rate class for the ped ammo estimate (pedammo.cpp, 0.13.1), from the game's weapon group.
+enum FireClass { kFireHandgun = 0, kFireAuto, kFireShotgun, kFireSniper, kFireLauncher, kFireOther };
+int fireClass(uint32_t weapon);                     // kFireOther for anything not in the catalog or not a gun
 }
 // Item Spawner (items.cpp, 0.13.0, issue #17): every item of the kinds a story character keeps, from the game's item
 // catalog, into your inventory; what you have, Missing Only, and the game's collection (EXP).

@@ -905,6 +905,22 @@ void onShotImpl() {
 
 }  // namespace
 
+// Fire-rate class for the ped ammo estimate (0.13.1, pedammo.cpp): the game's own weapon group, so the estimate needs
+// no table of its own. Anything not in the catalog, or in a group that doesn't fire rounds (melee, throwables, tools),
+// is kFireOther.
+int fireClass(uint32_t h) {
+    validate();
+    const Weapon* w = find(h);
+    if (!w) return kFireOther;
+    const std::string g = groupName(w->group);
+    if (g == "Pistols" || g == "Revolvers") return kFireHandgun;
+    if (g == "SMGs" || g == "Assault Rifles" || g == "Rifles" || g == "Machine Guns") return kFireAuto;
+    if (g == "Shotguns") return kFireShotgun;
+    if (g == "Sniper Rifles") return kFireSniper;
+    if (g == "Heavy & Launchers") return kFireLauncher;
+    return kFireOther;
+}
+
 void testImpact(int mode) {
     int keep = g_impact;
     g_impact = mode;
