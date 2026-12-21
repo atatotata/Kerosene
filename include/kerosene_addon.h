@@ -665,7 +665,8 @@ typedef struct KeroseneAddonInfoV1 {
  * flags are KEROSENE_BODYSHAPE_*. model is the ped model key (game::modelOf); model_name is its name (peds::nameOf).
  * controls is how many controls body_shape_control takes (0 .. controls-1), controls_present how many of them the
  * player's ped body store has now. active is 1 when a profile is on the ped now; body_fat and body_muscle are the
- * averages of the profile's fat-kind and muscle-kind controls in percent (0 when there is no profile). */
+ * averages of the profile's fat-kind and muscle-kind controls in percent (0 when there is no profile). Profiles are
+ * settings in bodyshape.ini (at most 256 models; kept on Unload, cleared by body_shape_reset all and Reset Kerosene). */
 typedef struct KeroBodyShapeInfoV1 {
     uint32_t size;
     uint32_t flags;
@@ -680,11 +681,12 @@ typedef struct KeroBodyShapeInfoV1 {
 } KeroBodyShapeInfoV1;
 
 /* One Body Shape control, filled by body_shape_control: index 0..KeroBodyShapeInfoV1.controls-1. game_id is the
- * control's "more" game id (its "less" id is in body_shape's own table; has_less is 1 when it has one). group is
+ * control's "more" game id (its "less" id is in body_shape's own table). has_less is 1 when the control has a
+ * less pair and the player's ped body store carries it now (the table's entry otherwise). group is
  * 0..5 (Chest, Belly & Waist, Hips & Butt, Legs, Arms & Shoulders, Back & Neck); kind is 0 shape, 1 fat, 2 muscle.
  * present is 1 when the player's ped body store has the control now (0 on a story character or no profile ped);
- * value is the profile's percent for the control now (0 when none), clamped to lo..hi (-100..150 paired controls,
- * -50..150 single ones). label is the menu label (always filled). */
+ * value is the profile's percent for the control now (0 when none), clamped to lo..hi: -100..150 paired controls
+ * (has_less 1), -50..150 single ones. label is the menu label (always filled). */
 typedef struct KeroBodyControlV1 {
     uint32_t size;
     uint32_t index;
@@ -1250,9 +1252,10 @@ typedef struct KeroseneApiV1 {
 
     /* body_shape_control: fills out with control `index` (out->size 0 or at least sizeof(KeroBodyControlV1)).
      * KEROSENE_BAD_ARG for a null out, a short out->size or an index outside 0..controls-1; otherwise KEROSENE_OK and
-     * the descriptor is always filled (label, group, kind, game_id, has_less, lo, hi). present and value report the
-     * player's ped/profile and are 0 when the player is the story character, loading, unsupported, or no profile is
-     * remembered for the model. */
+     * the descriptor is always filled (label, group, kind, game_id, has_less, lo, hi); has_less and lo are the pair
+     * actually present on the player's ped store when there is one (paired -100..150, single -50..150). present and
+     * value report the player's ped/profile and are 0 when the player is the story character, loading, unsupported,
+     * or no profile is remembered for the model. */
     int32_t(KEROSENE_CALL* body_shape_control)(void* ctx, int32_t index, KeroBodyControlV1* out);
 
     /* body_shape_set: sets the control `index` of the profile for the current eligible non-story model. `percent` must
@@ -1260,23 +1263,31 @@ typedef struct KeroseneApiV1 {
      * and saved to bodyshape.ini about a second later (and on Unload). Returns KEROSENE_OK, KEROSENE_BAD_ARG for a bad
      * index or a NaN/infinite percent, KEROSENE_UNSUPPORTED when the body-shape runtime is not available on this game
      * build, the player is the story character, or the model is not an eligible human ped with a body-control store
-     * that has this control, KEROSENE_ERROR when there is no player ped yet (loading) or the core faulted. Setting all
-     * controls to 0 drops the profile on the next frame (the ped's own body goes back). */
+     * that has this control, KEROSENE_ERROR when there is no player ped yet (loading), the core faulted, or a new
+     * profile would be the 257th (256 models kept at most). Setting all controls to 0 drops the profile on the next
+     * frame (the ped's own body goes back). */
     int32_t(KEROSENE_CALL* body_shape_set)(void* ctx, int32_t index, float percent);
 
     /* body_shape_reset: all == 0 clears the profile of the current non-story model (KEROSENE_UNSUPPORTED on the story
      * character or an ineligible model); all != 0 clears every remembered model profile (story settings in Wardrobe >
-     * Body Shape are not touched). The ped's own body goes back on the next frame; returns KEROSENE_OK, or
-     * KEROSENE_UNSUPPORTED / KEROSENE_ERROR as for body_shape_set. */
+     * Body Shape are not touched; Reset Kerosene does this too). The ped's own body goes back on the next frame;
+     * returns KEROSENE_OK, or KEROSENE_UNSUPPORTED / KEROSENE_ERROR as for body_shape_set. */
     int32_t(KEROSENE_CALL* body_shape_reset)(void* ctx, int32_t all);
 
     /* ---- Remembered Model Changer takeover (fork ABI 1.7, minor 7) ---- */
     /* One remembered takeover (Kerosene\takeover.ini, never a Saved NPC slot): the model and exact outfit of the
      * non-story ped the player became with the Model Changer (Become Them). Auto-Resume (default off) brings it back
-     * once after a save is loaded (when the story character is in control and the game is settled, not loading, in a
-     * cutscene or a mission, on the phone or dead), or on takeover_resume_now. Model Changer > Restore Original
-     * Character (the explicit restore) and takeover_forget clear the remembered record; Auto-Resume stays a setting.
-     * Restores the game does on its own (the Phone Guard, death, Failsafe, the story's own switches) do not clear it. */
+     * at most once per save load: a load is a loading screen (faded out) that ends with the player ped gone or
+     * replaced, or the first player ped of a Kerosene start. It tries once when the story character is in control
+     * and the game has been settled for 4 s (not loading or switching, not in a cutscene, a mission or an activity
+     * that can be read, not on the phone, not dead). Kerosene's own restores (Phone Guard, death, Failsafe, recovery,
+     * swap) are not loads and never start a second try. Turning Auto-Resume on mid-session marks the current load as
+     * handled: it applies from the next save load only. takeover_resume_now works any time, not tied to a load.
+     * Consecutive failed automatic tries (the switch fails or the game undoes it right away, e.g. Failsafe) switch
+     * Auto-Resume off and are logged. Explicit Restore Original Character and takeover_forget clear the remembered
+     * record; Auto-Resume stays a setting. Reset Kerosene / Reset Settings to Defaults clears takeover.ini too (record
+     * and Auto-Resume). Restores the game does on its own (the Phone Guard, death, Failsafe, the story's own
+     * switches) do not clear the remembered record. */
     /* takeover_info: UI fiber, any fiber. Fills out (out->size 0 or at least sizeof(KeroTakeoverInfoV1)) and returns
      * KEROSENE_OK; KEROSENE_BAD_ARG for a null or short out. flags: KEROSENE_TAKEOVER_REMEMBERED (1), _AUTO (2, the
      * Auto-Resume setting is on), _TRANSFORMED (4, the player is in a non-story model now), _PLAYING (8, and it is the
@@ -1287,26 +1298,29 @@ typedef struct KeroseneApiV1 {
      * Captures the player's current non-story human ped model and its exact outfit (the same capture Saved NPCs use;
      * it may learn the model's looks and take a few seconds). KEROSENE_OK and the profile is written to
      * takeover.ini; KEROSENE_UNSUPPORTED when the player is the story character (Jason/Lucia), an animal or not a
-     * non-story ped model; KEROSENE_ERROR when the game isn't ready (no player ped) or the file could not be
-     * written. Notifies the player of what was remembered. */
+     * non-story ped model, or the ped/model changed while the capture ran (nothing is remembered then);
+     * KEROSENE_ERROR when the game isn't ready (no player ped) or the file could not be written. Notifies the
+     * player of what was remembered. */
     int32_t(KEROSENE_CALL* takeover_remember)(void* ctx);
 
     /* takeover_forget: UI fiber (the file is tiny, written at once; also fine from a worker job). Clears the
      * remembered model and outfit and writes takeover.ini; the Auto-Resume setting is kept. Returns KEROSENE_OK
-     * (also when nothing was remembered) or KEROSENE_ERROR when the file could not be written. */
+     * (also when nothing was remembered) or KEROSENE_ERROR when the file could not be written. Notifies the player
+     * only when a remembered record was actually cleared (nothing to forget is logged only). */
     int32_t(KEROSENE_CALL* takeover_forget)(void* ctx);
 
     /* takeover_set_auto: UI fiber (also fine from a worker job). on is 0 or 1 (anything else KEROSENE_BAD_ARG). Saves
      * the Auto-Resume setting in takeover.ini and returns KEROSENE_OK, or KEROSENE_ERROR when the file could not be
-     * written. It does not resume anything now: it applies from the next save load (call takeover_resume_now to
-     * resume at once). */
+     * written (the setting is rolled back then). It does not resume anything now: turning it on applies from the
+     * next save load (call takeover_resume_now to resume at once). */
     int32_t(KEROSENE_CALL* takeover_set_auto)(void* ctx, int32_t on);
 
     /* takeover_resume_now: UI fiber (also fine from a worker job). Queues a worker job that brings the remembered
      * model (and its outfit, when one was remembered) back now through the Model Changer's own switch (the story ped
-     * stays hidden, so Restore Original Character brings the player back). Returns KEROSENE_OK once queued (the job
-     * does nothing if the player is already that model), or KEROSENE_ERROR when nothing is remembered, the model is
-     * not a ped model in this game build, or the job queue is full. */
+     * stays hidden, so Restore Original Character brings the player back). Works any time, not tied to a save load,
+     * and uses up this load's automatic try; manual resumes are not counted as Auto-Resume failures. Returns
+     * KEROSENE_OK once queued (the job does nothing if the player is already that model), or KEROSENE_ERROR when
+     * nothing is remembered, the model is not a ped model in this game build, or the job queue is full. */
     int32_t(KEROSENE_CALL* takeover_resume_now)(void* ctx);
 } KeroseneApiV1;
 

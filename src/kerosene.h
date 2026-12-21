@@ -928,8 +928,11 @@ bool clearSavedNpc(int slot);                              // empties the slot (
 void wearCharacterLook(const Ped& p, int index);  // worker fiber: look `index` of p's model on p (Character Looks)
 void becomeInLook(uint64_t model, int index);     // worker fiber: you become `model`, in its look `index`
 // Remembered Model Changer takeover (World API 1.7): Kerosene\takeover.ini keeps the non-story model and its exact outfit
-// the player became (Become Them). Auto-Resume (default off) brings it back once after a save load. Restore Original
-// Character (explicit) and takeoverForget clear the record; Auto-Resume stays a setting. The story ped stays hidden.
+// the player became (Become Them). Auto-Resume (default off) brings it back at most once per save load (a loading
+// screen that ends with the ped gone or replaced, or the first player ped of a Kerosene start); Kerosene's own
+// restores (Phone Guard, death, Failsafe, recovery, swap) are not loads and never start another try. Restore Original
+// Character (explicit) and takeoverForget clear the record; Auto-Resume stays a setting. Reset Kerosene clears
+// takeover.ini too (record and Auto-Resume). The story ped stays hidden.
 enum class TakeoverResult { Ok, Unsupported, Error };
 struct TakeoverInfo {
     bool remembered = false, autoResume = false, transformed = false, playing = false;
@@ -937,11 +940,11 @@ struct TakeoverInfo {
     std::string label;             // pretty model name
     int pieces = 0;                // outfit pieces remembered
 };
-void takeoverTick(double now);                      // UI fiber, every frame: Auto-Resume once after a load
+void takeoverTick(double now);                      // UI fiber, every frame: learns loads, Auto-Resume once per load
 TakeoverInfo takeoverStatus();                      // UI fiber: the remembered takeover and the player's state now
 TakeoverResult takeoverRemember(std::string* why);  // worker fiber: remember the current non-story model and its exact outfit
 bool takeoverForget(const char* why);               // clears the remembered record (Auto-Resume kept); false: file not written
-bool takeoverSetAuto(bool on);                      // saves Auto-Resume (applies from the next load)
+bool takeoverSetAuto(bool on);                      // saves Auto-Resume (applies from the next save load only; rolled back if not written)
 bool takeoverResumeNow(std::string* why);           // UI fiber: queues the worker job that resumes the remembered takeover now
 void takeoverOnRestore(const char* why);            // explicit Restore Original Character: forgets the remembered takeover
 void becomeCopyOf(const Ped p);                            // worker fiber: you become a copy of p (its model and outfit); p stays
@@ -1052,8 +1055,9 @@ void resetAll();                       // Reset Kerosene: both characters' own b
 void shutdown(bool processExit);       // DllMain detach: our pose callbacks off (no game calls; waits unless the game is exiting)
 void simSet(bool on, int who);         // the simulator only: the menu acts as if the game were there (who 0 Jason, 1 Lucia)
 // Body Shape for the player's non-story model (0.14.2 fork, World API 1.7): per-model profiles of the body controls only
-// (kControls; no face, fit, bounce, size or standing), bodyshape.ini model.<key>.body.<control>. The story character keeps
-// Wardrobe > Body Shape. UI fiber; the ped's own base is read fresh before the first write.
+// (kControls; no face, fit, bounce, size or standing), bodyshape.ini model.<key>.body.<control> (at most 256 models,
+// cleared by resetModels(true) or Reset Kerosene; kept on off()). The story character keeps Wardrobe > Body Shape. UI
+// fiber; the ped's own base is read fresh before the first write, once its store values have filled in (never saved).
 enum class Result { Ok, BadArg, Unsupported, Error };
 struct ModelInfo {
     uint32_t flags = 0;            // KEROSENE_BODYSHAPE_* (kerosene_addon.h)
@@ -1068,8 +1072,8 @@ struct ControlInfo {
     int index = 0;
     uint32_t gameId = 0;           // the control's "more" game id
     int group = 0, kind = 0;       // group 0..5; kind 0 shape, 1 fat, 2 muscle
-    bool hasLess = false, present = false;
-    float value = 0.f, lo = 0.f, hi = 0.f;  // profile percent now, clamp range
+    bool hasLess = false, present = false;  // hasLess: the ped's store carries the control's less pair (the table's entry otherwise)
+    float value = 0.f, lo = 0.f, hi = 0.f;  // profile percent now, clamp range (paired -100..150, single -50..150)
     std::string label;
 };
 int controlCount();                             // body controls: 0 .. count-1 for controlInfo / setControl

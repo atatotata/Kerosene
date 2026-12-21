@@ -252,6 +252,7 @@ struct Shape {
 };
 Shape g_s[2];
 struct ModelProfile { Shape s; std::string name; };  // another human ped model: body controls only (no face/fit/bounce/size)
+constexpr size_t kMaxModels = 256;                    // remembered model profiles at most (a new one beyond: setControl errors)
 std::map<uint64_t, ModelProfile> g_models;           // key: the model key (game::modelOf); only while a body control is non-zero
 int g_who = -1;                // whose body is on screen now: JASON, LUCIA, or -1 (none: another model, no game)
 Shape& cur() { return g_s[g_who == JASON ? JASON : LUCIA]; }
@@ -298,7 +299,7 @@ void load() {
         if (dot == std::string::npos || dot == mp.size() || dot - mp.size() != 16) continue;
         const uint64_t key = strtoull(kv.first.c_str() + mp.size(), nullptr, 16);
         if (!key) continue;
-        if (!g_models.count(key) && g_models.size() >= 256) continue;
+        if (!g_models.count(key) && g_models.size() >= kMaxModels) continue;
         ModelProfile& m = g_models[key];
         const std::string field = kv.first.substr(dot + 1);
         if (field == "name") {
@@ -308,7 +309,8 @@ void load() {
             for (int i = 0; i < NC; ++i)
                 if (ck == kControls[i].key) {
                     const double v = strtod(kv.second.c_str(), nullptr);
-                    m.s.body[i] = std::isfinite(v) ? float(std::min(150.0, std::max(-100.0, v))) : 0.f;
+                    const double lo = kControls[i].less ? -100.0 : -50.0;  // paired -100..150, single -50..150 (as setControl)
+                    m.s.body[i] = std::isfinite(v) ? float(std::min(150.0, std::max(lo, v))) : 0.f;
                     break;
                 }
         }
@@ -494,9 +496,13 @@ uintptr_t component(uintptr_t obj, size_t type) {
     }
     return 0;
 }
-uintptr_t storeOf(uintptr_t ped) {
+uint32_t ecsOf(uintptr_t ped) {
     uint32_t ecs = 0;
-    if (!ped || !rd(ped + kEcsOff, ecs) || !ecs) return 0;
+    return ped && rd(ped + kEcsOff, ecs) ? ecs : 0;
+}
+uintptr_t storeOf(uintptr_t ped) {
+    const uint32_t ecs = ecsOf(ped);
+    if (!ecs) return 0;
     const uintptr_t ent = guardedEntity(ecs);
     uint8_t t3 = 0, t1 = 0, t2 = 0;
     if (!ent || !rd(g_base + kType3, t3) || !rd(g_base + kType1, t1) || !rd(g_base + kType2, t2)) return 0;
@@ -1504,7 +1510,7 @@ bool g_said = false;
 bool g_baseRead = false;        // this character's own body was read on this ped
 
 // The values each control should have for this character: base + the slider (more / less), clamped.
-// Every control in kControls (0 .. NC-1) for wanted() and applyBodyTo(). IDs are compared, not tables.
+// Every control in kControls (0 .. NC-1) for wanted() and applyBodyState(). IDs are compared, not tables.
 void wanted(const Shape& sh, const std::vector<std::pair<uint32_t, bool>>& present, int count, std::map<uint32_t, float>& out) {
     out.clear();
     auto has = [&](uint32_t id) {
@@ -1627,13 +1633,18 @@ void restoreBodyState(uintptr_t ped, const Shape& sh, const std::map<uint32_t, f
 // Non-story model profiles, applied on the player's ped while it is another human model (playedWho() < 0).
 uintptr_t g_mped = 0;               // the ped the profile was applied to (for putting its own body back)
 uint64_t g_mmodel = 0;              // its model key
+uint32_t g_mecs = 0;                // the ped's Entity Component Store id: a pooled pointer or handle reused by a new ped isn't it
+Ped g_mhandle{};                    // its game ped handle
 uint64_t g_mprofileOf = 0;          // the profile whose base was read on g_mped
 std::map<uint32_t, float> g_mwritten;
 std::map<uint32_t, std::pair<int, double>> g_mfights;
 std::set<uint32_t> g_mletGo;
 bool g_mbaseRead = false;
+bool g_mdirty = true;               // setControl / resetModels / resetAll: the fight counter and let-go list start over
 Shape g_mshape;                     // the active profile's shape and base (read fresh from this ped, never saved)
 std::string g_msaid;                // last "shaping model" line (once per model change)
+double g_msince = 0;                // when this ped identity (pointer, ecs, handle, model) was first seen
+constexpr double kModelSettle = 2.0;  // how long the base read waits for a new ped's store values to fill in
 
 bool modelEligible(uintptr_t ped, uint64_t model) {
     if (!ped || !model || !game::modelIsPed(model)) return false;
@@ -1642,15 +1653,18 @@ bool modelEligible(uintptr_t ped, uint64_t model) {
     return game::leadOfModel(model) < 0;
 }
 void modelClear() {
-    restoreBodyState(g_mped, g_mshape, g_mwritten);
+    if (g_mped && g_mecs && g_mecs == ecsOf(g_mped)) restoreBodyState(g_mped, g_mshape, g_mwritten);
     g_mwritten.clear();
     g_mfights.clear();
     g_mletGo.clear();
     g_mshape = Shape{};
     g_mped = 0;
     g_mmodel = 0;
+    g_mecs = 0;
+    g_mhandle = Ped{};
     g_mprofileOf = 0;
     g_mbaseRead = false;
+    g_msince = 0;
 }
 // The player's ped and model for the profile calls (0 when there is no player ped yet).
 uintptr_t modelPed(uint64_t* modelOut) {
@@ -1674,10 +1688,16 @@ void modelTick(double now) {
         if (!g_mwritten.empty() || g_mped) modelClear();
         return;
     }
-    if (ped != g_mped || model != g_mmodel) {
-        if (!g_mwritten.empty()) modelClear();  // another model/ped: the previous one's own body goes back first
-        g_mped = ped, g_mmodel = model;
-        g_mshape = Shape{};  // the base is read fresh from this ped; never Jason/Lucia's or an earlier ped's
+    const uint32_t ecs = ecsOf(ped);
+    const Ped handle = game::me();
+    if (ped != g_mped || ecs != g_mecs || handle != g_mhandle || model != g_mmodel) {
+        // Another model, or another ped (a new one at a reused pointer or handle): the previous ped's own body goes back
+        // first, if it is still that ped (same Entity Component Store id). The base is then read fresh from this ped.
+        if (!g_mwritten.empty() || g_mped) modelClear();
+        g_mped = ped, g_mmodel = model, g_mecs = ecs, g_mhandle = handle;
+        g_msince = now;
+        g_mshape = Shape{};  // never Jason/Lucia's or an earlier ped's
+        g_mdirty = true;
         g_mbaseRead = false;
         if (g_msaid != it->second.name) {
             g_msaid = it->second.name;
@@ -1704,6 +1724,23 @@ void modelTick(double now) {
     }
     if (!g_mbaseRead) {
         dofsOf(store, g_dofs);
+        // The values this profile will write: the controls this ped's store lists (men lack the women's, and so on) and
+        // how many already have a value. A ped just created (setPlayerModel, Become Them) fills its store in late:
+        // wait for them (at most kModelSettle) before reading the base, so nothing is written before the ped's own
+        // values are kept. The base is never saved (it is this ped's, not a setting).
+        int listed = 0, ready = 0, oursListed = 0, oursReady = 0;
+        for (const Dof& d : g_dofs)
+            if (ours(d.id)) {
+                ++oursListed;
+                if (d.has) ++oursReady;
+                for (int i = 0; i < NC; ++i)
+                    if (sh.body[i] != 0 && kControls[i].more == d.id) {
+                        ++listed;
+                        if (d.has) ++ready;
+                    }
+            }
+        const bool filled = listed > 0 ? ready == listed : oursReady > 0;
+        if (!filled && now - g_msince < kModelSettle) return;  // still filling in: a frame later
         int added = 0;
         for (const Dof& d : g_dofs)
             if (d.has && ours(d.id) && !sh.base.count(d.id)) {
@@ -1715,11 +1752,11 @@ void modelTick(double now) {
         g_mletGo.clear();
         const std::string label = it->second.name.empty() ? peds::nameOf(model) : it->second.name;
         util::log("bodyshape: profile read base: %d control values kept for %s", added, label.c_str());
-        if (added) markSave();
     }
-    if (g_bodyDirty) {
+    if (g_mdirty) {  // a profile value changed (setControl / resetModels / resetAll): the fight counter and let-go start over
         g_mletGo.clear();
         g_mfights.clear();
+        g_mdirty = false;
     }
     applyBodyState(store, sh, now, g_mwritten, g_mfights, g_mletGo);
 }
@@ -1837,9 +1874,10 @@ void tick(double now) {
         util::log("bodyshape: a fault inside the game's pose: face, fit, bounce and standing are off until you restart");
         util::toast("Body Shape: face, fit and bounce switched off after a fault (ViceHook.log)");
     }
-    // Nothing set for either character and nothing of ours on the game: nothing to do (not even asking who is played).
+    // Nothing set for either character, no model profile on the player and no profile to apply (only the story
+    // character played): nothing to do (not even asking who is played). Model profiles only count while transformed.
     if (!anyActive(g_s[0]) && !anyActive(g_s[1]) && g_written.empty() && !g_sizeWritten && !g_face.live.load() && !g_bounce.live.load() &&
-        !g_fit.live.load() && g_hlOff.load() == 0 && g_mwritten.empty() && !g_mped && g_models.empty())
+        !g_fit.live.load() && g_hlOff.load() == 0 && g_mwritten.empty() && !g_mped && (g_models.empty() || !game::transformed()))
         return;
     const int who = playedWho();
     const int was = g_who;
@@ -1948,7 +1986,8 @@ void off() {
     g_hlOff.store(0);
     g_ped = 0;
     g_pedWho = -1;
-    if (g_state > 0) g_models.clear();  // Unload Kerosene: model profiles off with the story character's settings (saved)
+    // Model profiles are settings like the story characters' g_s: kept (and saved if dirty), never cleared here.
+    // resetAll (Reset Kerosene) and bodyshape_reset clear them explicitly.
 #endif
     if (g_dirtySave) {
         g_dirtySave = false;
@@ -2260,6 +2299,18 @@ ModelInfo modelInfo() {
     }
     return info;
 }
+// Whether this ped's store carries the control's "less" pair (its lower id): the clamp is -100..150 only then,
+// -50..150 otherwise (the same rule setControl and the saved-file load use).
+bool pairPresent(uintptr_t store, const Control& c) {
+    if (!store || !c.less) return false;
+    dofsOf(store, g_dofs);
+    for (const Dof& d : g_dofs) if (d.id == c.less) return true;
+    return false;
+}
+Result modelRuntime() {  // setControl / resetModels: Unsupported without the game's Body Shape, Error after a core fault
+    if (!check()) return Result::Unsupported;
+    return g_coreFault.load() ? Result::Error : Result::Ok;
+}
 void controlInfo(int index, ControlInfo* out) {
     if (!out) return;
     ControlInfo r;
@@ -2277,7 +2328,13 @@ void controlInfo(int index, ControlInfo* out) {
         uint64_t model = 0;
         const uintptr_t ped = modelPed(&model);
         if (modelIsCurrent(ped, model)) {
-            r.present = modelPresent(index);
+            const uintptr_t store = storeOf(ped);
+            const bool pair = pairPresent(store, c);
+            r.hasLess = pair;
+            r.lo = pair ? -100.f : -50.f;
+            r.present = false;
+            dofsOf(store, g_dofs);
+            for (const Dof& d : g_dofs) if (d.has && d.id == c.more) r.present = true;
             auto it = g_models.find(model);
             if (it != g_models.end()) r.value = std::min(r.hi, std::max(r.lo, it->second.s.body[index]));
         }
@@ -2286,7 +2343,8 @@ void controlInfo(int index, ControlInfo* out) {
 }
 Result setControl(int index, float percent) {
     if (index < 0 || index >= NC || !std::isfinite(percent)) return Result::BadArg;
-    if (!modelRuntimeUp()) return Result::Unsupported;
+    const Result rt = modelRuntime();
+    if (rt != Result::Ok) return rt;
     uint64_t model = 0;
     const uintptr_t ped = modelPed(&model);
     if (!ped) return Result::Error;
@@ -2294,24 +2352,32 @@ Result setControl(int index, float percent) {
     const uintptr_t store = storeOf(ped);
     if (!store || !modelPresent(index)) return Result::Unsupported;
     const Control& c = kControls[index];
-    const float lo = c.less ? -100.f : -50.f, hi = 150.f;
+    const bool pair = pairPresent(store, c);
+    const float lo = pair ? -100.f : -50.f, hi = 150.f;
+    auto it = g_models.find(model);
+    if (it == g_models.end() && g_models.size() >= kMaxModels) {
+        util::log("bodyshape: no profile saved for model %016llX: %u model profiles are kept already (bodyshape.ini)",
+                  (unsigned long long)model, unsigned(kMaxModels));
+        return Result::Error;
+    }
     ModelProfile& m = g_models[model];
     if (m.name.empty()) m.name = peds::nameOf(model);
     m.s.body[index] = std::min(hi, std::max(lo, percent));
     if (!anyBody(m.s)) g_models.erase(model);  // all zero: no profile
     g_mletGo.clear();
     g_mfights.clear();
-    g_bodyDirty = true;
+    g_mdirty = true;
     markSave();
     return Result::Ok;
 }
 Result resetModels(bool all) {
-    if (!modelRuntimeUp()) return Result::Unsupported;
+    const Result rt = modelRuntime();
+    if (rt != Result::Ok) return rt;
     if (all) {
         g_models.clear();
         g_mletGo.clear();
         g_mfights.clear();
-        g_bodyDirty = true;
+        g_mdirty = true;
         markSave();
         return Result::Ok;
     }
@@ -2322,7 +2388,7 @@ Result resetModels(bool all) {
     if (g_models.erase(model)) {
         g_mletGo.clear();
         g_mfights.clear();
-        g_bodyDirty = true;
+        g_mdirty = true;
         markSave();
     }
     return Result::Ok;
@@ -2352,9 +2418,10 @@ void resetAll() {
         s.base = base, s.own = own;
     }
     g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = true;
-    g_models.clear();  // resetAll (0.14.2): the non-story model profiles too (their peds' own bodies go back on the next tick)
+    g_models.clear();  // explicit reset only (resetAll / bodyshape_reset; off() keeps them): their peds' own bodies go back on the next tick
     g_mfights.clear();
     g_mletGo.clear();
+    g_mdirty = true;
     g_dirtySave = true;
     g_saveAt = util::now();
 }

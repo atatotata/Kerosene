@@ -6241,12 +6241,28 @@ void dressSavedNpc(const Ped& p, int slot) {
     dressPedIn(p, pedLabel(p), s.o, util::fmt(i18n::tr("saved NPC %d").c_str(), slot));
 }
 
-// ---- Remembered takeover (Model Changer > Become Them; World API 1.7) -----------------------------------------
+// ---- Remembered takeover (World API 1.7) ----------------------------------------------------------------------
 // One remembered model and its exact outfit, in Kerosene\takeover.ini (never a Saved NPC slot). Auto-Resume (default
-// off) brings it back once after a save load, when the story character is in control and the game is settled; or on
-// takeoverResumeNow. Model Changer > Restore Original Character (explicit) forgets it; the game's own restores
-// (Phone Guard, death, Failsafe) do not. The model switch itself is the Saved NPCs' path: game::setPlayerModel /
+// off) brings it back at most once per save load, when the story character is in control and the game is settled; or
+// on takeoverResumeNow. Explicit Restore Original Character and takeoverForget clear the record; the game's own
+// restores (Phone Guard, death, Failsafe) do not. The model switch is the Saved NPCs' path: game::setPlayerModel /
 // becomeIn, so the story ped stays hidden and Restore Original Character brings the player back.
+//
+// Loads: an epoch counts save loads. A load is a loading-screen fade during which the player ped is gone or is
+// replaced by another ped when the fade ends (the in-place Jason/Lucia lead swap has no fade), or the first player
+// ped of this Kerosene start. Kerosene's own restores (Phone Guard, death, Failsafe, recovery, swap) happen in the
+// world without a loading screen fade, so they start no epoch and no second auto-resume. Auto-Resume fires at most
+// once per epoch; Auto off during the tick, takeoverSetAuto(true), takeoverRemember and takeoverResumeNow all mark
+// the current epoch as handled, so turning Auto-Resume on mid-session applies from the next save load only. A manual
+// takeoverResumeNow is not blocked by the epoch (it consumes it; it works at any time). A fade during which the
+// player was dead/dying (a death and respawn) is not a load.
+//
+// Failures: an automatic resume that fails (the switch was refused, the model is not a ped, the player became some
+// other model), or that is undone right after (no longer transformed within kTakeoverWatch s, back on the story
+// character: Failsafe or the game), counts. kTakeoverMaxFailures consecutive failures switch Auto-Resume off (saved
+// in takeover.ini, logged and notified), so a model the game always undoes isn't retried on every load. An automatic
+// resume that sticks for kTakeoverWatch s resets the count. Turning Auto on again resets it too. Not-now skips
+// (mission, cutscene, phone, loading) and manual resumes are not failures.
 namespace {
 struct Takeover {
     bool remembered = false, autoResume = false;
@@ -6257,11 +6273,26 @@ struct Takeover {
 };
 Takeover g_tk;
 bool g_tkLoaded = false;
-Ped g_tkFiredMe{};                  // the story ped Auto-Resume was already tried for on this load (once per load)
+uint64_t g_tkEpoch = 0;             // save loads seen by this Kerosene start
+uint64_t g_tkHandled = 0;           // the epoch Auto-Resume was handled for (fired, set while off, remembered, manual)
+bool g_tkEverPed = false;           // a player ped was seen in this Kerosene start (the first one is a load)
+bool g_tkFadeSeen = false;          // a loading-screen fade is in progress
+bool g_tkFadeLost = false;          // ... and the player ped was gone during it
+bool g_tkFadeDead = false;          // ... and the player ped was dead/dying during it (a death, not a load)
+Ped g_tkFadePed{};                  // the player ped when the fade began
 double g_tkControlSince = 0;        // the story character has been in control continuously since then
-double g_tkBossyLogAt = -1e9;
-const char* kTakeoverHeader = "# Kerosene remembered takeover (Model Changer > Become Them): the non-story model and outfit Auto-Resume brings back.\n"
-                              "# Private to Kerosene (not a Saved NPC slot). Forget it with Model Changer > Restore Original Character.\n";
+double g_tkBossyLogAt = -1e9;       // last "auto-resume waiting" log
+int g_tkFailures = 0;               // consecutive failed automatic resumes
+bool g_tkWatch = false;             // an automatic resume just ran: watch it stick
+double g_tkWatchAt = 0;
+constexpr double kTakeoverSettle = 4.0;       // the story character in control this long before auto-resume
+constexpr double kTakeoverWatch = 15.0;       // an automatic resume must stick this long to count as stable
+constexpr int kTakeoverMaxFailures = 3;
+constexpr uint64_t kIsCutscenePlaying = 0x991549DE4D64762Aull;  // IS_CUTSCENE_PLAYING (not in the SDK's natives.h)
+bool cutscenePlaying() { return game::nativeOk(kIsCutscenePlaying) && vh::invoke<BOOL>(kIsCutscenePlaying) != 0; }
+const char* kTakeoverHeader = "# Kerosene remembered takeover: the non-story model and outfit Auto-Resume brings back.\n"
+                              "# Private to Kerosene (not a Saved NPC slot). Restore Original Character or your addon's Forget clears it;\n"
+                              "# Reset Kerosene (Reset Settings to Defaults) clears this file (the record and Auto-Resume).\n";
 std::wstring takeoverPath() { return util::dataDir() + L"takeover.ini"; }
 void loadTakeover() {
     if (g_tkLoaded) return;
@@ -6307,6 +6338,54 @@ void forgetRemembered(const char* why, bool notifyPlayer) {
     util::log("takeover: remembered character cleared: %s (%s)", label.c_str(), why);
     if (notifyPlayer) util::notify("Remembered character forgotten: %s", label.c_str());
 }
+bool saveTakeover(const char* why);
+
+// The story character in control (Auto-Resume's starting condition): nullptr when yes.
+const char* takeoverControl(const Ped& me) {
+    if (game::transformed()) return "the player isn't the story character";
+    if (game::lead() < 0) return "the player isn't Jason or Lucia";
+    if (!game::exists(me) || !game::isPed(me)) return "no player ped";
+    if (PED::IS_PED_DEAD_OR_DYING(me, TRUE) || ENTITY::IS_ENTITY_DEAD(me)) return "the player is dead or dying";
+    return nullptr;
+}
+// ... and the game is settled enough to switch model; nullptr when Auto-Resume may switch now. The auto-resume
+// worker job checks this again at its top before touching anything (the world may change while jobs are queued).
+const char* takeoverNotNow(const Ped& me) {
+    if (const char* c = takeoverControl(me)) return c;
+    if (CAM::IS_SCREEN_FADED_OUT()) return "the screen is faded out";
+    if (STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) return "a character switch is in progress";
+    if (cutscenePlaying()) return "a cutscene is playing";
+    const int mission = weatherfix::missionNow();
+    if (mission == 1) return "a mission or activity is running";
+    if (mission != 0) return "missions can't be read on this game build";
+    if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(me, FALSE)) return "the phone task is running";
+    return nullptr;
+}
+void takeoverAutoFailed(const char* why) {
+    ++g_tkFailures;
+    util::log("takeover: auto-resume failed (%d of %d): %s", g_tkFailures, kTakeoverMaxFailures, why);
+    if (g_tkFailures < kTakeoverMaxFailures) return;
+    g_tkFailures = 0;
+    g_tk.autoResume = false;
+    g_tkHandled = g_tkEpoch;
+    g_tkWatch = false;
+    if (!saveTakeover("auto-resume off after repeated failures")) {
+        util::notify("Auto-Resume switched off after %d failed resumes, but takeover.ini couldn't be written (ViceHook.log)",
+                     kTakeoverMaxFailures);
+        return;
+    }
+    util::notify("Auto-Resume switched off after %d failed resumes of %s (ViceHook.log)", kTakeoverMaxFailures, g_tk.label.c_str());
+}
+enum ResumeResult { kResumeOk, kResumeSkipped, kResumeFailed };
+void takeoverJobDone(bool autoResume, ResumeResult r, const char* why) {
+    if (!autoResume || r == kResumeSkipped) return;  // manual resumes and not-now skips aren't failures
+    if (r == kResumeFailed) {
+        takeoverAutoFailed(why);
+        return;
+    }
+    g_tkWatch = true;  // it switched: watch it stick (takeoverTick)
+    g_tkWatchAt = util::now();
+}
 void takeoverResumeJob(bool autoResume) {
     loadTakeover();
     if (!g_tk.remembered) return;
@@ -6316,70 +6395,137 @@ void takeoverResumeJob(bool autoResume) {
     if (!game::modelIsPed(model)) {
         util::log("takeover: %s can't be resumed: not a ped model in this game build", label.c_str());
         util::notify("%s is not a ped model in this game build", label.c_str());
+        takeoverJobDone(autoResume, kResumeFailed, "the remembered model is not a ped model");
         return;
     }
     for (int i = 0; i < 100; ++i) {  // up to 10 s for a load/switch to finish
         const Ped me = game::me();
         if (game::exists(me) && !CAM::IS_SCREEN_FADED_OUT() && !STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) break;
         if (i == 99) {
-            util::log("takeover: %s not resumed: the game is still loading (%s)", label.c_str(), autoResume ? "auto-resume" : "manual");
+            util::log("takeover: %s not resumed: the game is still loading after 10 s (%s)", label.c_str(), autoResume ? "auto-resume" : "manual");
+            takeoverJobDone(autoResume, kResumeSkipped, "still loading");
             return;
         }
         WAIT(100);
+    }
+    if (autoResume) {
+        const char* notNow = takeoverNotNow(game::me());  // the tick's predicate again: cutscene, mission, phone, dead...
+        if (notNow) {
+            util::log("takeover: auto-resume of %s skipped: %s", label.c_str(), notNow);
+            takeoverJobDone(true, kResumeSkipped, notNow);
+            return;
+        }
     }
     const Ped me = game::me();
     if (game::transformed()) {
         if (game::modelOf(me) == model) {
             util::log("takeover: already %s: nothing to resume", label.c_str());
+            takeoverJobDone(autoResume, kResumeOk, "already");
             return;
         }
         util::log("takeover: %s not resumed: the player is another model now (%s)", label.c_str(), autoResume ? "auto-resume" : "manual");
         if (!autoResume) util::notify("You're another model now: Restore Original Character first, then resume");
+        takeoverJobDone(autoResume, kResumeFailed, "the player became another model");
         return;
     }
     keepOff("you resumed your remembered character");
     if (!o.empty()) {
         util::log("takeover: resuming %s in its remembered outfit (%d pieces, %s)", label.c_str(), o.pieces(), autoResume ? "auto-resume" : "manual");
         becomeIn(model, o, label);
+        takeoverJobDone(autoResume, kResumeOk, "outfit");
         return;
     }
     if (!game::setPlayerModel(model)) {
         util::log("takeover: the game didn't switch to %s", label.c_str());
         util::notify("The game didn't switch to %s (ViceHook.log)", label.c_str());
+        takeoverJobDone(autoResume, kResumeFailed, "the game didn't switch to the remembered model");
         return;
     }
     for (int i = 0; i < 20 && !alive(game::me()); ++i) WAIT(100);
     if (animals::controlling()) animals::becameAnimal(game::me());
     util::log("takeover: resumed %s (model only, %s)", label.c_str(), autoResume ? "auto-resume" : "manual");
     util::notify("You are now %s", label.c_str());
+    takeoverJobDone(autoResume, kResumeOk, "model");
 }
 }  // namespace
 
 void takeoverTick(double now) {
     loadTakeover();
-    if (!g_tk.remembered || !g_tk.autoResume) {
-        g_tkControlSince = 0;
-        return;
-    }
     const Ped me = game::me();
-    const bool control = !game::transformed() && game::lead() >= 0 && game::exists(me) && game::isPed(me) &&
-                         !PED::IS_PED_DEAD_OR_DYING(me, TRUE);
-    if (!control) {
+    const bool exists = game::exists(me);
+
+    // Save loads (epoch): a loading-screen fade during which the player ped was gone or ends replaced by another
+    // ped (unless the old one was dead/dying: a death and respawn), or the first player ped of this Kerosene start.
+    // Kerosene's own restores (Phone Guard, death, Failsafe, recovery, swap) change the ped with no fade: no epoch.
+    if (CAM::IS_SCREEN_FADED_OUT()) {
+        if (!g_tkFadeSeen) {
+            g_tkFadeSeen = true;
+            g_tkFadeLost = g_tkFadeDead = false;
+            g_tkFadePed = exists ? me : Ped{};
+        }
+        if (!exists) g_tkFadeLost = true;
+        else if (PED::IS_PED_DEAD_OR_DYING(me, TRUE) || ENTITY::IS_ENTITY_DEAD(me)) g_tkFadeDead = true;
+    } else if (g_tkFadeSeen && !STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) {
+        g_tkFadeSeen = false;
+        const bool newPed = exists && g_tkFadePed != me;
+        if (exists && !g_tkFadeDead && (g_tkFadeLost || newPed)) {
+            ++g_tkEpoch;
+            g_tkControlSince = 0;
+            g_tkWatch = false;  // a load ends any watch of the previous load's resume
+            util::log("takeover: save load %llu (%s)", (unsigned long long)g_tkEpoch, g_tkFadeLost ? "the player ped was gone" : "another player ped");
+        }
+    }
+    if (exists && !g_tkEverPed) {
+        g_tkEverPed = true;
+        ++g_tkEpoch;
+        g_tkControlSince = 0;
+        util::log("takeover: save load %llu (first player ped)", (unsigned long long)g_tkEpoch);
+    }
+
+    // Did the last automatic resume stick? No longer transformed (back on the story character, alive and in control)
+    // within kTakeoverWatch s of it: the game undid it (Failsafe or the game's own restore) -> one failure.
+    if (g_tkWatch) {
+        if (!g_tk.remembered || !g_tk.autoResume) g_tkWatch = false;
+        else if (now - g_tkWatchAt >= kTakeoverWatch) {
+            g_tkWatch = false;
+            g_tkFailures = 0;
+            util::log("takeover: auto-resume of %s stuck", g_tk.label.c_str());
+        } else if (!jobs::busy() && !game::transformed() && !takeoverControl(me) && !CAM::IS_SCREEN_FADED_OUT() &&
+                   !STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) {
+            g_tkWatch = false;
+            takeoverAutoFailed("it was undone right after resuming (Failsafe or the game)");
+        }
+    }
+
+    if (!g_tk.remembered || !g_tk.autoResume) {
+        g_tkHandled = g_tkEpoch;  // turning Auto-Resume on mid-session applies from the next save load only
         g_tkControlSince = 0;
         return;
     }
-    if (g_tkFiredMe.a == me.a && g_tkFiredMe.b == me.b) return;  // once per load (the story ped changes on a reload)
+    if (g_tkHandled == g_tkEpoch) {  // this load is done (fired, marked handled while off, remembered or manually resumed)
+        g_tkControlSince = 0;
+        return;
+    }
+    if (takeoverControl(me)) {
+        g_tkControlSince = 0;
+        return;
+    }
     if (g_tkControlSince == 0) g_tkControlSince = now;
-    if (now - g_tkControlSince < 4.0) return;  // let the load settle before touching anything
+    if (now - g_tkControlSince < kTakeoverSettle) return;  // let the load settle before touching anything
     if (jobs::busy()) return;
     if (CAM::IS_SCREEN_FADED_OUT() || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) {
         g_tkControlSince = now;  // still switching: wait from here
         return;
     }
-    if (weatherfix::missionNow() == 1) return;  // a mission or activity is running: not now (tried again when it ends)
-    if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(me, FALSE)) return;  // Phone Guard's restore is due: no ping-pong
+    if (const char* notNow = takeoverNotNow(me)) {  // cutscene, mission/activity, mission unreadable, phone: not now, try again when it's over
+        if (now - g_tkBossyLogAt > 30.0) {
+            g_tkBossyLogAt = now;
+            util::log("takeover: auto-resume waiting: %s", notNow);
+        }
+        return;
+    }
     g_tkControlSince = 0;
-    g_tkFiredMe = me;  // this load is handled: one try only
+    g_tkHandled = g_tkEpoch;  // this load is handled: one automatic try only
     if (!game::modelIsPed(g_tk.model)) {
         util::log("takeover: auto-resume skipped: %s is not a ped model in this game build", g_tk.label.c_str());
         return;
@@ -6389,7 +6535,7 @@ void takeoverTick(double now) {
         util::log("takeover: auto-resume of %s skipped: the job queue is full", label.c_str());
         return;
     }
-    util::log("takeover: auto-resume after load: queued %s", label.c_str());
+    util::log("takeover: auto-resume after load %llu: queued %s", (unsigned long long)g_tkEpoch, label.c_str());
 }
 
 TakeoverInfo takeoverStatus() {
@@ -6428,6 +6574,13 @@ TakeoverResult takeoverRemember(std::string* why) {
     util::log("takeover: remembering %s (%s), ped %llX:%llX wears%s", label.c_str(), modelId(me).c_str(),
               (unsigned long long)me.a, (unsigned long long)me.b, items.c_str());
     Outfit o = npcOutfit(me, "takeover", nullptr, nullptr);  // may learn the model's looks (a few seconds)
+    {   // it can wait seconds: the player must still be this ped, alive and in this model before anything is kept
+        const Ped p = game::me();
+        if (!game::exists(p) || p != me)
+            return fail(TakeoverResult::Error, "The player changed while remembering: nothing was remembered");
+        if (!game::transformed() || PED::IS_PED_DEAD_OR_DYING(p, TRUE) || ENTITY::IS_ENTITY_DEAD(p) || game::modelOf(p) != model)
+            return fail(TakeoverResult::Unsupported, "The player is no longer that model: nothing was remembered");
+    }
     o.exact = everyPiece(me);  // 1:1, as Saved NPCs
     util::log("takeover: 1:1: %s", pieceList(o.exact).c_str());
     g_tk.remembered = true;
@@ -6435,14 +6588,16 @@ TakeoverResult takeoverRemember(std::string* why) {
     g_tk.label = label;
     g_tk.o = o;
     g_tk.pieces = o.pieces();
-    g_tkFiredMe = Ped{};
+    g_tkHandled = g_tkEpoch;  // a fresh record isn't auto-resumed for this load
+    g_tkWatch = false;
+    g_tkFailures = 0;
     if (!saveTakeover("remember")) {
         util::notify("Couldn't write takeover.ini (ViceHook.log)");
         if (why) *why = "takeover.ini couldn't be written";
         return TakeoverResult::Error;
     }
     util::log("takeover: remembered %s: look %d, %zu keys, %zu exact pieces, %d pieces", label.c_str(), o.look, o.keys.size(), o.exact.size(), o.pieces());
-    util::notify("Remembered %s (%d pieces): Restore Original Character forgets it", label.c_str(), o.pieces());
+    util::notify("Remembered %s (%d pieces): Restore Original Character or your addon's Forget clears it", label.c_str(), o.pieces());
     if (why) why->clear();
     return TakeoverResult::Ok;
 }
@@ -6451,8 +6606,7 @@ bool takeoverForget(const char* why) {
     loadTakeover();
     const bool had = g_tk.remembered;
     if (had) forgetRemembered(why ? why : "forgotten", true);
-    else if (!saveTakeover(why ? why : "forgotten")) return false;
-    g_tkFiredMe = Ped{};
+    else if (!saveTakeover(why ? why : "forgotten")) return false;  // keeps Auto-Resume
     return true;
 }
 
@@ -6461,10 +6615,17 @@ bool takeoverSetAuto(bool on) {
     if (g_tk.autoResume == on) return true;
     g_tk.autoResume = on;
     if (!saveTakeover("auto-resume")) {
+        g_tk.autoResume = !on;  // rolled back: takeover.ini wasn't written
         util::notify("Couldn't write takeover.ini (ViceHook.log)");
         return false;
     }
-    util::log("takeover: auto-resume %s", on ? "on" : "off");
+    g_tkHandled = g_tkEpoch;  // applies from the next save load only, not to the one in progress
+    g_tkControlSince = 0;
+    if (on) {
+        g_tkFailures = 0;
+        g_tkWatch = false;
+    }
+    util::log("takeover: auto-resume %s (from the next save load only)", on ? "on" : "off");
     return true;
 }
 
@@ -6472,7 +6633,7 @@ bool takeoverResumeNow(std::string* why) {
     loadTakeover();
     if (!g_tk.remembered) {
         if (why) *why = "no character is remembered";
-        util::notify("No character is remembered: use Model Changer > Become Them, then Remember");
+        util::notify("No character is remembered: use your addon's Remember action (Stat Editor > Remembered Takeover)");
         return false;
     }
     if (!game::modelIsPed(g_tk.model)) {
@@ -6484,6 +6645,8 @@ bool takeoverResumeNow(std::string* why) {
         if (why) *why = "the job queue is full";
         return false;
     }
+    g_tkHandled = g_tkEpoch;  // uses up this load's automatic try (manual resumes are not counted as failures)
+    g_tkWatch = false;
     util::log("takeover: manual resume queued: %s", g_tk.label.c_str());
     if (why) why->clear();
     return true;

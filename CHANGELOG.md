@@ -17,20 +17,39 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   7; appended after `world_timers_reset`): a per-model Body Shape profile of the 35 body controls (`kControls`, no face,
   fit, bounce, size, standing or pose hooks) for each non-story human model the player becomes. Stored in `bodyshape.ini`
   as `model.<16-hex key>.name` / `model.<16-hex key>.body.<control key>`, never colliding with `jason.*`/`lucia.*`;
-  zero or absent is no profile. The ped's own body is read fresh from its body-control store before the first write,
-  only controls that ped's store has are changed, the game's resets are handled like Jason and Lucia, and the base is
-  restored on reset, model/ped change, unload or `bodyshape::off()`. UI-fiber calls; on the story character the info
-  flags `KEROSENE_BODYSHAPE_STORY` and the setters return `KEROSENE_UNSUPPORTED`. `resetAll()` (Reset Kerosene)
-  clears the model profiles too.
+  zero or absent is no profile, at most 256 models (a 257th is refused with `KEROSENE_ERROR` and logged; the file load
+  skips extras the same way). The ped's own body is read fresh from its body-control store before the first write
+  (waiting up to 2 s for a new ped's store values to fill in, e.g. right after `setPlayerModel`; the base is never
+  saved), the ped is identified by pointer, Entity Component Store id and handle (a new ped at a reused address gets
+  its own base and writes), only controls that ped's store has are changed, and the game's resets are handled like
+  Jason and Lucia (fight counter and let-go list start over when a profile value is set or reset). The base is
+  restored on reset, model/ped change, or unload. Profiles are settings: `bodyshape::off()` (Unload / Reset
+  Settings) keeps and saves them like `jason.*`/`lucia.*`; `body_shape_reset(all=1)`, `resetAll()` (Reset Characters
+  / Reset Kerosene) and Reset Kerosene moving `bodyshape.ini` aside clear them. `body_shape_control` reports
+  `has_less`/`lo` for the clamp the player's ped actually gets (paired -100..150 only when its store carries that
+  control's "less" pair, else single -50..150), and the saved-file load clamps by the same rule. UI-fiber calls; on
+  the story character the info flags `KEROSENE_BODYSHAPE_STORY` and the setters return `KEROSENE_UNSUPPORTED`;
+  `KEROSENE_ERROR` for no ped, the 256-model cap or a core fault. No core menu rows: the addon draws the UI.
 - **`takeover_info` / `takeover_remember` / `takeover_forget` / `takeover_set_auto` / `takeover_resume_now`** (fork ABI
   1.7; appended after the `body_shape_*` calls): remembers the non-story model and exact outfit the player became in
   its own `Kerosene\takeover.ini` (not a Saved NPC slot; model, label, encoded outfit, pieces, `auto=0` default).
-  `takeover_remember` is worker-fiber only (captures the outfit, may learn looks); the others work on the UI fiber.
-  Auto-Resume runs once per save load after the story character has been in control for 4 s with no fade/switch,
-  mission, phone task or busy job, and brings the model (and outfit through the Model Changer's `becomeIn` path) back;
-  it does not loop on failure. Explicit Model Changer > Restore Original Character clears the remembered takeover;
-  the Phone Guard, death, Failsafe and the story's own restores do not. `takeover.ini` format:
-  `remember.model`, `remember.label`, `remember.outfit`, `remember.pieces`, `auto`.
+  `takeover_remember` is worker-fiber only (captures the outfit, may learn looks; re-checks the ped, life, model and
+  transformation after the capture before keeping anything); the others work on the UI fiber. `takeover_set_auto`
+  rolls back and returns `KEROSENE_ERROR` if `takeover.ini` can't be written. Auto-Resume runs **at most once per
+  save load** (a loading-screen fade with the player ped gone or replaced, or the first player ped of a Kerosene
+  start; death/respawn fades and Kerosene's own restores with no load fade — Phone Guard, death, Failsafe, recovery,
+  swap — don't count, so internal restores never re-fire). It fires once the story character has been in control for
+  4 s with no busy job, fade/switch, cutscene (`IS_CUTSCENE_PLAYING`), mission/activity or unreadable mission
+  (`weatherfix::missionNow()` must be 0), or phone task; the worker job re-checks that predicate at its top before
+  switching. Enabling auto mid-session applies from the next save load only (the tick with auto off, `set_auto(true)`,
+  `remember` and `resume_now` mark the current load handled); manual `resume_now` always works. It brings the model
+  (and outfit through the Model Changer's `becomeIn` path) back. Automatic resumes that fail, or are undone right
+  after (back on the story character within 15 s, e.g. Failsafe), count; 3 consecutive failures switch Auto-Resume
+  off (saved, logged, notified); a stable resume or turning auto on resets the count; manual resumes don't count.
+  Explicit Model Changer > Restore Original Character clears the remembered takeover; the Phone Guard, death,
+  Failsafe and the story's own restores do not. Reset Kerosene (Reset Settings) moves `takeover.ini` aside with the
+  other settings files. `takeover.ini` format: `remember.model`, `remember.label`, `remember.outfit`,
+  `remember.pieces`, `auto`.
 - **`world_timers_reset`** (World API fork ABI 1.6, minor 6; appended after `item_give`): an addon can ask Kerosene
   to reset open-world cooldown timers with a `mask` of `1` gang hideouts, `2` vehicle fences (sale cooldown and
   daily cap), `4` vendor restock timers and `8` all groups (any non-zero combination of those bits is accepted;

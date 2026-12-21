@@ -4,10 +4,11 @@
 // to their original default state, exactly as they were before installing the mod". Settings > Reset Kerosene:
 //   Reset Settings to Defaults  every option back to its default: the switches, numbers and lists, Remembered Options,
 //                               hotkeys and pad combos, Key Bindings, the menu's position, size, colours and theme, the
-//                               language, NEW tags, Experimental Options, the Training Levels locks and Body Shape.
+//                               language, NEW tags, Experimental Options, the Training Levels locks, Body Shape and
+//                               the remembered takeover (takeover.ini: remembered character + Auto-Resume, World API 1.7).
 //                               Effects are switched off first (as Turn Everything Off, Body Shape's own body back),
 //                               ViceHook's Reload Plugins key goes back to Insert, then the files that hold them
-//                               (settings, training, body shape, body layers and drivetrain files) are moved into Kerosene\backup\reset-<time>\
+//                               (settings, training, body shape, body layers, drivetrain and takeover files) are moved into Kerosene\backup\reset-<time>\
 //                               and Kerosene reloads (ViceHook's plugin reload), so every module starts from the defaults
 //                               it has built in: nothing is left over from a value missed by a list of resets here.
 //                               Until the reload, writes to those files are dropped (util::holdFiles), so a module saving
@@ -31,7 +32,7 @@ namespace resetkero {
 namespace {
 constexpr double kConfirm = 5.0;  // seconds to press a reset again
 const wchar_t* const kSettingsFiles[] = {L"settings.ini", L"training.ini", L"bodyshape.ini", L"body_layers.ini",
-                                        L"drivetrain.ini", L"drivetrain_vehicles.ini"};
+                                        L"drivetrain.ini", L"drivetrain_vehicles.ini", L"takeover.ini"};  // takeover.ini: remembered takeover + Auto-Resume
 
 int g_armed = -1;           // which action was pressed once (0 everything, 1 settings, 2 characters)
 double g_armedAt = 0;
@@ -158,8 +159,8 @@ int buildMenu() {
             if (confirmed(0, "Press Reset Everything again within 5 s: every setting back to its default and your characters back as they were"))
                 characters(true);
         });
-        m.action("Reset Settings to Defaults", "Every option, hotkey, key binding, the menu's look and Body Shape "
-                 "back to how Kerosene comes. Old settings are backed up and Kerosene reloads. Press twice.", [] {
+        m.action("Reset Settings to Defaults", "Every option, hotkey, key binding, the menu's look, Body Shape and the "
+                 "remembered takeover back to how Kerosene comes. Old settings are backed up and Kerosene reloads. Press twice.", [] {
             if (!confirmed(1, "Press Reset Settings to Defaults again within 5 s: your current settings are backed up first")) return;
             if (g_busy) return util::toast("%s", i18n::tr("Reset Kerosene is already running").c_str());
             settingsNow();

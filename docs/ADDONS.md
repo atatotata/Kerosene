@@ -1583,26 +1583,39 @@ Lucia only; for the other human ped models the player can become through Model C
 (four calls appended after `world_timers_reset`) keeps a per-model profile of the 35 body controls (`kControls` in
 `src\bodyshape.cpp`: no face, fit, bounce, size or standing, and no pose hooks). Profiles live in `bodyshape.ini`
 under `model.<16-hex model key>.name` and `model.<16-hex model key>.body.<control key>` (a distinct key scheme that
-never collides with `jason.*` / `lucia.*`; zero or absent means no profile and nothing is written). When the player is
-a transformed non-story human ped (`PED::IS_PED_HUMAN`, not an animal model, not a lead model) with a non-zero
-profile, the ped's own body values are read fresh from its body-control store before the first write and only
-controls that ped's store actually has (male/female differences) are changed. The same game-reset handling as Jason
-and Lucia applies (values the game keeps resetting are left to the game after 45 fights in 3 s; a held value is
-written back when it changes), and the ped's own base is restored when the profile is reset or emptied, the model or
-ped changes, the player is unloaded, or `bodyshape::off()` runs at Unload. A profile is not shared with the story
-Shape. All four calls are UI-fiber only (no waits; the setting is applied on the next frame) and return
-`KEROSENE_OK`, `KEROSENE_BAD_ARG`, `KEROSENE_UNSUPPORTED` or `KEROSENE_ERROR`:
-`body_shape_info(out)` fills `KeroBodyShapeInfoV1` (`size`, `flags` `KEROSENE_BODYSHAPE_*`, `model`, `model_name`,
-`controls` 35, `controls_present`, `active`, `body_fat`, `body_muscle`); on the story character `flags` has
+never collides with `jason.*` / `lucia.*`; zero or absent means no profile and nothing is written), at most 256
+models (a new model beyond that is refused with `KEROSENE_ERROR` and logged; the saved file skips extra keys the
+same way). Profiles are settings like `jason.*`/`lucia.*`: `bodyshape::off()` (Unload Kerosene) puts the current
+ped's own body back but keeps them, and only `body_shape_reset(all=1)`, `bodyshape::resetAll()` (Reset Characters /
+Reset Kerosene) and Reset Kerosene's move of `bodyshape.ini` aside clear them. When the player is a transformed
+non-story human ped (`PED::IS_PED_HUMAN`, not an animal model, not a lead model) with a non-zero profile, the ped's
+own body values are read fresh from its body-control store before the first write (never saved) and only controls
+that ped's store actually has (male/female differences) are changed. The base read waits for a newly created ped's
+store values to fill in (up to 2 s after the ped was first seen, e.g. right after `setPlayerModel` / Become Them),
+so nothing is written before the ped's own base is captured. The ped is identified by its pointer, its Entity
+Component Store id and its handle, so a new ped at a reused address or handle (same model) gets its own base read
+and its own writes instead of inheriting the old ped's. The same game-reset handling as Jason and Lucia applies
+(values the game keeps resetting are left to the game after 45 fights in 3 s; a held value is written back when it
+changes: the fight counter and let-go list start over when a profile value is set, a model's profile is reset, or
+Reset Kerosene runs), and the ped's own base is restored when the profile is reset or emptied, the model or ped
+changes, or the player is unloaded (`bodyshape::off()`). A profile is not shared with the story Shape. All four calls
+are UI-fiber only (no waits; the setting is applied on the next frame) and return `KEROSENE_OK`, `KEROSENE_BAD_ARG`,
+`KEROSENE_UNSUPPORTED` or `KEROSENE_ERROR` (no body-shape runtime, core fault): `body_shape_info(out)` fills
+`KeroBodyShapeInfoV1` (`size`, `flags` `KEROSENE_BODYSHAPE_*`, `model`, `model_name`, `controls` 35,
+`controls_present`, `active`, `body_fat`, `body_muscle`); on the story character `flags` has
 `KEROSENE_BODYSHAPE_STORY` and the setter calls return `KEROSENE_UNSUPPORTED` (tell the player to use Wardrobe >
 Body Shape). `body_shape_control(index, out)` fills `KeroBodyControlV1` (`size`, `index`, `game_id` the control's
 "more" id, `group` 0-5, `kind` 0 shape / 1 fat / 2 muscle, `has_less`, `present`, `value`, `lo`, `hi`, `label`);
-`present` and `value` describe the player's ped and profile now (0 on the story character or with no profile) while
-the descriptor is always filled. `body_shape_set(index, percent)` clamps to `lo..hi` (paired controls -100..150,
-single ones -50..150), remembers and saves it (about a second later, or on Unload); all controls zero drops the
+`has_less`/`lo` describe the actual single/paired clamp for the player's ped now (`has_less` 1 and `lo` -100 only
+when the control has a "less" pair and the ped's store carries it; otherwise 0 and -50), and `present` and `value`
+describe the player's ped and profile now (0 on the story character or with no profile) while the descriptor is
+always filled. `body_shape_set(index, percent)` clamps to `lo..hi` (paired -100..150, single -50..150, same rule on
+the saved-file load), remembers and saves it (about a second later, or on Unload); all controls zero drops the
 profile and the ped's own body goes back. `body_shape_reset(all)` clears the current model's profile (`all` 0) or
 every model's (`all` 1). `KEROSENE_UNSUPPORTED` also covers an ineligible model or a ped whose store lacks the
-control; `KEROSENE_ERROR` means no player ped yet or a core fault.
+control; `KEROSENE_ERROR` means no player ped yet, 256 profiles already kept, or a core fault. The UI for these is
+the addon's own (Kerosene's core menus have no model-profile rows; StatEditor 0.2.0 calls them for "Remembered
+Takeover").
 
 **Remembered Model Changer takeover (fork ABI minor 7).** `takeover_*` (five calls appended after the `body_shape_*`
 four) remembers the non-story model and exact outfit the player became (the Saved NPCs capture and `Outfit` encoding,
@@ -1610,21 +1623,43 @@ in its own file `Kerosene\takeover.ini`: `remember.model`, `remember.label`, `re
 `auto`; it never occupies a Saved NPC slot). The player must be a transformed non-story human ped model: on Jason or
 Lucia `takeover_remember` returns `KEROSENE_UNSUPPORTED` and changes nothing. Auto-Resume is off by default
 (`auto=0`). `takeover_remember` is a worker-fiber call only (`KEROSENE_NOT_IN_JOB` outside a `post_job` job: the
-capture may learn the model's looks and takes a few seconds); `takeover_forget`, `takeover_set_auto`,
-`takeover_resume_now` and `takeover_info` may be called from the UI fiber (or a worker job) and do not wait.
-`takeover_info(out)` fills `KeroTakeoverInfoV1` (`size`, `flags` `KEROSENE_TAKEOVER_REMEMBERED`, `_AUTO`,
-`_TRANSFORMED`, `_PLAYING`, `model`, `model_label`, `outfit_pieces`, `auto_resume`). `takeover_forget` clears the
-remembered record and keeps the Auto-Resume setting; `takeover_set_auto(on)` saves `auto` (0/1, anything else is
-`KEROSENE_BAD_ARG`) and applies from the next save load; `takeover_resume_now` queues a worker job that brings the
-remembered model (and outfit through the Model Changer's own `wardrobe::becomeIn` path; model only when the outfit is
-empty) back now, and returns `KEROSENE_ERROR` when nothing is remembered, the model is not a ped model in this build,
-or the job queue is full. **Auto-Resume** runs once per save load: while `remember` and `auto` are on, the story
-character is in control (`!game::transformed()`, `game::lead() >= 0`, a live non-dead player ped), the game has been
-settled for 4 s, no worker job is running, the screen is not faded or switching, no mission/activity is running
-(`weatherfix::missionNow() != 1`), and the Phone Guard phone task is not active, the tick queues the resume once for
-that story ped and does not loop if it fails. **Model Changer > Restore Original Character (explicit)** clears the
-remembered takeover (and exact outfit) so it does not come back on the next load; the game's own restores (Phone
-Guard, death, Failsafe, the story's switches) do not clear it.
+capture may learn the model's looks and takes a few seconds); it re-checks after the capture that the player is
+still the same ped, alive, transformed and in that model before keeping anything (`KEROSENE_UNSUPPORTED` /
+`KEROSENE_ERROR` with nothing changed otherwise). `takeover_forget`, `takeover_set_auto`, `takeover_resume_now` and
+`takeover_info` may be called from the UI fiber (or a worker job) and do not wait. `takeover_info(out)` fills
+`KeroTakeoverInfoV1` (`size`, `flags` `KEROSENE_TAKEOVER_REMEMBERED`, `_AUTO`, `_TRANSFORMED`, `_PLAYING`, `model`,
+`model_label`, `outfit_pieces`, `auto_resume`). `takeover_forget` clears the remembered record and keeps the
+Auto-Resume setting (it notifies the player only when a record was actually remembered; a no-op forget only saves);
+`takeover_set_auto(on)` saves `auto` (0/1, anything else is `KEROSENE_BAD_ARG`), rolls the change back and returns
+`KEROSENE_ERROR` if `takeover.ini` couldn't be written, and applies from the next save load only; `takeover_resume_now`
+queues a worker job that brings the remembered model (and outfit through the Model Changer's own
+`wardrobe::becomeIn` path; model only when the outfit is empty) back now, and returns `KEROSENE_ERROR` when nothing
+is remembered, the model is not a ped model in this build, or the job queue is full; its message points at the
+caller's Remember action (no core menu has such a row).
+
+**Auto-Resume** runs at most once per save load. A load is a loading-screen fade during which the player ped is gone
+or which ends with another player ped (the in-place Jason/Lucia lead swap has no fade), or the first player ped of a
+Kerosene start; a fade during which the player was dead/dying (a death and respawn) is not a load, and Kerosene's own
+restores (Phone Guard, death, Failsafe, recovery, consensual swap) happen in the world without a load fade, so they
+never start a second automatic resume. While `remember` and `auto` are on and the current load has not been
+handled: the story character is in control (`!game::transformed()`, `game::lead() >= 0`, a live non-dead non-dying
+player ped), the game has been settled for 4 s, no worker job is running, the screen is not faded or switching, no
+cutscene is playing (`IS_CUTSCENE_PLAYING`, hash `0x991549DE4D64762A`, when the game has the native), no
+mission/activity is running or missions can't be read (`weatherfix::missionNow()` must be 0; 1 and -1 both mean not
+now), and the Phone Guard phone task is not active, the tick queues the resume once for that load (marking it
+handled). The worker job re-checks that same predicate at its top before switching (and still waits up to 10 s for a
+load/switch to end), so a mission, cutscene, phone or death that began in between skips it (not counted as a
+failure). Turning Auto-Resume on in `takeover_set_auto`, `takeover_remember`, `takeover_resume_now`, or having it off
+during a load's tick, marks the current load handled: enabling it mid-session applies from the next save load only.
+A manual `takeover_resume_now` is never blocked by this (and consumes the current load's automatic try). Failures:
+an automatic resume that fails (switch refused, model not a ped, player became another model) or that is undone
+right after (back on the story character within 15 s, e.g. Failsafe or the game) counts; 3 consecutive failures
+switch Auto-Resume off (saved to `takeover.ini`, logged and notified) so such a model isn't retried on every load.
+An automatic resume that sticks for 15 s, or turning Auto-Resume on again, resets the count. Manual resumes and
+skipped (not-now) tries don't count. **Explicit Restore Original Character** clears the remembered takeover (and
+exact outfit) so it does not come back on the next load; the game's own restores (Phone Guard, death, Failsafe, the
+story's switches) do not clear it. **Reset Kerosene** (Reset Settings to Defaults / Reset Everything) moves
+`takeover.ini` aside with the other settings files, clearing the remembered record and Auto-Resume.
 
 **Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
 for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets
