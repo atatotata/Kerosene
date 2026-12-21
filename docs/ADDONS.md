@@ -1672,46 +1672,87 @@ story's switches) do not clear it. **Reset Kerosene** (Reset Settings to Default
 player is playing now (Jason or Lucia only; `KEROSENE_UNSUPPORTED` when transformed, loading, switching, a
 cutscene-faded screen, or dead). They are UI-fiber calls (no waits; `KEROSENE_NOT_ACTIVE` when the addon is not
 running) and all memory reads go through the Body Shape core's SEH-guarded paths (`g_coreFault`, same as the other
-`body_shape_*` calls). `out` must be non-null with `out->size` 0 or at least `sizeof(KeroBodyCopyV1)`
-(`KEROSENE_BAD_ARG` otherwise). `KeroBodyCopyV1`: `size`, `flags` `KEROSENE_BODYCOPY_*` (`SUPPORTED` 1 runtime
-works, `READY` 2 the player is the story character and can be copied onto now, `ACTIVE` 4 an exact copy is stored
-for the story character, `EXACT` 8 stored as absolute control targets), `copied` (stored controls in
-`copy_info`; controls set now in the copy calls), `clamped` (source values clamped into -0.5..1.5; copy calls
-only), `skipped` (source controls the character's body store lacks; copy calls only), `reserved` (0),
-`source_model`, `source_label[64]` (display name, at most 63 chars).
+`body_shape_*` calls).
+
+Output buffers: `out` must be non-null with `out->size` 0 or at least `sizeof(KeroBodyCopyV1)`; otherwise the call
+returns `KEROSENE_BAD_ARG` and does not write `out` (`copy_from_ped` checks this before the source).
+`KeroBodyCopyV1`: `size`, `flags` `KEROSENE_BODYCOPY_*` (`SUPPORTED` 1 runtime works, `READY` 2 the player is the
+story character and can be copied onto now, `ACTIVE` 4 an exact copy is stored for the story character, `EXACT` 8
+stored as absolute control targets), `copied` (stored controls in `copy_info`; controls set by this call in the
+copy calls), `clamped` (source values clamped into -0.5..1.5; copy calls only), `skipped` (source controls the
+character's body store lacks; copy calls only), `reserved` (0), `source_model`, `source_label[64]` (display name, at
+most 63 chars). Whenever `out` is valid (non-null, `out->size` 0 or large enough) it is left a valid zeroed
+`KeroBodyCopyV1` with `size = sizeof` on every other return, `KEROSENE_NOT_ACTIVE`, `KEROSENE_BAD_ARG` (bad radius)
+and `KEROSENE_BAD_HANDLE` included; only the success paths fill the fields above.
 
 `body_shape_copy_from_ped(source, out)` validates `source` through its `KeroHandle` (`KEROSENE_BAD_HANDLE` when it
 is not a live ped now) and refuses (`KEROSENE_ERROR`) the player ped, the hidden story ped, a dead or dying ped, a
-non-human ped, or a ped with no body-control store / no controls the story character's store also has ("nothing to
-copy"); the source is left untouched. It reads both ped body stores (raw control values, only the 35 `kControls`
-ids), copies every source control the character's store has and is finite, clamps values to -0.5..1.5, counts the
-rest as `skipped`. On success the character's stored exact copy (`Shape::abs` + source) is replaced, every body
-percent slider (`body[]`) is zeroed so the copy replaces them, the character's `base` and `own` size are kept (they
-are the restore target), and the settings are saved to `bodyshape.ini` with the usual debounce and marked dirty
-(`failsafe::beforeChange("Body Shape")`). `body_shape_copy_nearest(radius, out)` does the same with the nearest
-living human ped within `radius` metres (`KEROSENE_BAD_ARG` unless finite 1..50), skipping the player, the hidden
-story character and bodyguards (`KEROSENE_ERROR` when nobody qualifies); it then calls the same core copy.
+ragdolling ped, a non-human ped, or a ped with no body-control store / no controls the story character's store also
+has ("nothing to copy"); the source is left untouched. It reads both ped body stores live at the moment of the call
+(raw control values, only the 35 `kControls` ids), copies every source control the character's store has and is
+finite, clamps values to -0.5..1.5, counts the rest as `skipped`. The values are the source's live frame values,
+not a rest-pose snapshot: a living ped in an animation that moves these controls (stumbling, climbing, falling) is
+copied as seen; dead, dying and ragdolling sources are refused. On success the character's stored exact copy
+(`Shape::abs` + source) is replaced, every body percent slider (`body[]`) is zeroed so the copy replaces them, the
+character's `base` and `own` size are kept (they are the restore target), and the settings are saved to
+`bodyshape.ini` with the usual debounce and marked dirty (`failsafe::beforeChange("Body Shape")`); the core first
+syncs its per-ped tracking to the ped played now, so a freshly made copy is never judged against a stale ped on the
+next tick. `body_shape_copy_nearest(radius, out)` does the same with the nearest living, non-ragdolling human ped
+within `radius` metres (`KEROSENE_BAD_ARG` unless finite 1..50), skipping the player, the hidden story character,
+bodyguards, dead and ragdolling peds (`KEROSENE_ERROR` when nobody qualifies); it then calls the same core copy.
+
+Polling and limits: a copy identical to what is already stored (same values, source label and model, no body
+slider set) is a no-op returning `KEROSENE_OK` with no save, no touch, no fight/let-go reset and no log, so an
+addon may poll it every frame. A copy that changes what is stored is written at most once per 0.25 s: a changed
+copy arriving within 0.25 s of the previous changed one is refused with `KEROSENE_ERROR` ("try again") and nothing
+is touched; manual calls and the first copy are unaffected. Failure logs from these calls are written at most once
+per 2 s per call and no notification is raised.
 
 Storage: `<who>.abs.<8-hex control id>=<float>` per copied control id (both `more` and `less` ids of the 35
 controls), `<who>.copy_source>=<label>` and `<who>.copy_model>=<16-hex model key>`, under the same
-`jason.*`/`lucia.*` scheme as body/face/fit/bounce/base in `bodyshape.ini`. On load only
-known control ids are accepted, values are clamped to -0.5..1.5 and non-finite ones skipped (128 entries cap); an
-empty `abs` drops the source fields, and saving writes no copy keys when none is stored. `body_shape_copy_info(out)`
-returns `KEROSENE_OK` and the stored state of the story character played now; while transformed or loading it
-reports `KEROSENE_BODYCOPY_READY` clear and, when the story ped is known (`game::basePed()`), that character's
-stored copy (`copied`, `source_model`, `source_label`). `body_shape_copy_clear()` drops the stored copy and source
-for the story character played now (`KEROSENE_OK` also when nothing was stored; `KEROSENE_UNSUPPORTED` when not
-playing Jason or Lucia now); the character's own body returns on the next tick.
+`jason.*`/`lucia.*` scheme as body/face/fit/bounce/base in `bodyshape.ini`. On load only exact 8-hex known control
+ids are accepted, values are clamped to -0.5..1.5 and non-finite ones skipped (128 entries cap); `copy_source` is
+cut at 63 chars and `copy_model` must be exactly 16 hex digits (else 0); an empty `abs` drops the source fields,
+and saving writes no copy keys when none is stored.
+
+Persistence and lifecycle: the exact copy is a setting per story character, like the body sliders and non-story
+model profiles. It survives relaunch, save load, death/respawn/rebuild and Jason<->Lucia switches; coming back to a
+character applies its stored copy again, and no character switch or ped change drops a stored copy. The runtime
+tracking (what was written to which ped, fight/let-go state, base-read flag) is reset when the ped or character
+changes: the ped tracked before gets its own body back first when it is still the same live ped (the shared ped
+now, or the hidden lead resolved through its saved ped handle and Entity Component Store id), and the new ped then
+re-reads its own base and gets its character's stored copy, sliders and profile applied. A copy is cleared only by
+Reset Body or Reset Everything in Wardrobe > Body Shape, `bodyshape::resetAll()` (Reset Kerosene, which also moves
+`bodyshape.ini` aside), or per control by moving a body slider for that control (Wardrobe > Body Shape; a Body
+Fat/Muscle macro or Random Body drops the controls it sets), where both the `more` and `less` ids go and the
+source label/model are cleared when no copied controls remain. `bodyshape::off()` (Unload, Reset Kerosene) puts the
+ped's own body back as before but keeps the stored sliders, exact copies and model profiles saved in
+`bodyshape.ini`; it does not erase the exact copy.
 
 Applying: the copy values are absolute raw targets (`[-0.5, 1.5]`) written to the ped's body-control store every
 tick through the existing apply path (same fight counter, 45-in-3 s let-go and dirty reset, base restore and
-failsafe handling); controls not in the copy keep the existing percent/base behavior. Moving a body slider for a
-control (Wardrobe > Body Shape), a Body Fat/Muscle macro or Random Body drops the copy targets for the controls
-moved (both their `more` and `less` ids) and the slider applies as percent; the source label/model are cleared
-when no copied controls remain. Reset Body, Reset Everything, `bodyshape::resetAll()` (Reset Kerosene),
-`bodyshape::off()` (Unload) and a character switch or ped change (death/respawn/rebuild) clear the exact copy and
-restore the character's own base values through the existing restore logic. While transformed the copy stays
-stored (not applied on the hidden ped) and comes back when the same story ped is played again.
+failsafe handling); controls not in the copy keep the existing slider/base behavior. A copied control that the game
+keeps setting back and Body Shape leaves to the game (let-go) is no longer forced each tick but stays stored and is
+still counted in `copied` (and `copy_info` keeps reporting `ACTIVE` | `EXACT`), because the stored copy itself is
+unchanged; moving a slider on that control, Reset or a re-copy replaces it. While transformed the copy stays stored
+(not applied on the hidden ped) and is applied again when the same story character is played again.
+
+`body_shape_copy_info(out)` fills `out` with the stored state and changes nothing; it needs no live target, so it
+works while dead, loading, transformed, during a cutscene fade or while switching. Its subject is the story
+character the player is playing now (`SUPPORTED` | `READY`); when the player is not the story character now,
+`READY` is clear and the subject is the story ped known (`game::basePed()`), else the last story character
+identified this session. `ACTIVE` | `EXACT` with `copied`, `source_model` and `source_label` are reported when that
+character has a stored copy (after a fault, only the last known character is used). `body_shape_copy_clear()` is
+state-only too and needs no live target (works while dead, loading, transformed, faded or switching); it drops the
+stored copy and source of the same character `copy_info` names, and the character's own body returns on the next
+tick. When no story character can be named at all (never identified this session, e.g. transformed with no story
+ped), it clears both characters' stored copies. `KEROSENE_OK` is also returned when nothing was stored;
+`KEROSENE_UNSUPPORTED` only when the Body Shape runtime is not available on this build.
+
+Menu note: while a copy is active the Body Shape percent sliders for the copied controls have no effect on the body
+(the copy's exact absolute targets win and the stored percents were zeroed); the open menu is not refreshed and
+may show those sliders at 0 or their previous position until it is reopened, while `body_shape_copy_info` reports
+`ACTIVE` | `EXACT` throughout and is the reliable poll for "a copy is active". Reset Body, Reset Everything or moving a slider on that control ends the copy.
 
 **Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
 for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets

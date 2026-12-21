@@ -279,6 +279,19 @@ bool isBodyId(uint32_t id) {
         if (c.more == id || (c.less && c.less == id)) return true;
     return false;
 }
+// Exactly n hex digits at s, nothing else (no sign, prefix, spaces or trailing text): ids and model keys read from
+// bodyshape.ini.
+bool hexDigits(const char* s, size_t n, uint64_t* out) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) return false;
+        v = v << 4 | uint64_t(d);
+    }
+    if (out) *out = v;
+    return true;
+}
 
 void load() {
     if (g_loaded) return;
@@ -309,9 +322,8 @@ void load() {
         for (const auto& kv : ini.kv) {
             if (kv.first.compare(0, ap.size(), ap) != 0) continue;
             if (kv.first.size() != ap.size() + 8) continue;
-            char* end = nullptr;
-            const unsigned long id = strtoul(kv.first.c_str() + ap.size(), &end, 16);
-            if (!end || *end || !id || !isBodyId(uint32_t(id))) continue;
+            uint64_t id = 0;
+            if (!hexDigits(kv.first.c_str() + ap.size(), 8, &id) || !id || id > 0xFFFFFFFFu || !isBodyId(uint32_t(id))) continue;
             const float v = strtof(kv.second.c_str(), nullptr);
             if (!std::isfinite(v) || s.abs.size() >= 128) continue;
             s.abs[uint32_t(id)] = std::min(kCtlMax, std::max(kCtlMin, v));
@@ -323,8 +335,8 @@ void load() {
                 return std::string();
             };
             s.copySource = getStr(p + "copy_source").substr(0, kCopyLabelMax);
-            const std::string cm = getStr(p + "copy_model");
-            s.copyModel = cm.empty() ? 0 : strtoull(cm.c_str(), nullptr, 16);
+            uint64_t cm = 0;
+            s.copyModel = hexDigits(getStr(p + "copy_model").c_str(), 16, &cm) ? cm : 0;
         } else {
             s.abs.clear();
             s.copySource.clear();
@@ -419,6 +431,7 @@ void dropAbs(Shape& s, int i) {
     if (s.abs.empty()) { s.copySource.clear(); s.copyModel = 0; }
 }
 void dropAllAbs(Shape& s) { s.abs.clear(); s.copySource.clear(); s.copyModel = 0; }
+bool anyCopy(const Shape& s) { return !s.abs.empty() || !s.copySource.empty() || s.copyModel != 0; }
 float faceValue(int i, float pct) { return pct >= 0 ? pct / 100.f * kFace[i].hi : -pct / 100.f * kFace[i].lo; }
 
 // ============================================================================================
@@ -1550,6 +1563,11 @@ void poseJobCallback(uintptr_t job) {
 // ============================================================================================
 uintptr_t g_ped = 0;            // the ped the values were last written to
 int g_pedWho = -1;
+uint32_t g_pedEcs = 0;          // its Entity Component Store id (a pointer reused by a new ped isn't it)
+Ped g_pedHandle;                // its game ped handle (the hidden lead after a switch still resolves through it)
+int g_lastWho = -1;             // last story character identified as played (copy_info/copy_clear while no target is live)
+double g_copyWriteAt = 0;       // when a changed exact body copy was last stored
+constexpr double kCopyWriteGap = 0.25;  // changed exact copies are stored at most this often (polling addons)
 std::map<uint32_t, float> g_written;  // body controls we wrote, and what
 std::map<uint32_t, std::pair<int, double>> g_fights;
 std::set<uint32_t> g_letGo;
@@ -1619,6 +1637,7 @@ int playedWho() {
     const int who = whoOf(me);
     if (who != g_whoCached || me != g_whoPed)
         util::log("bodyshape: the ped played is %s", who == JASON ? "Jason" : who == LUCIA ? "Lucia" : "not Jason or Lucia");
+    if (who >= 0) g_lastWho = who;
     g_whoPed = me, g_whoCached = who, g_whoAt = t;
     return who;
 }
@@ -1689,6 +1708,50 @@ void restoreBodyState(uintptr_t ped, const Shape& sh, const std::map<uint32_t, f
             auto b = sh.base.find(w.first);
             if (b != sh.base.end()) guardedSet(store, w.first, b->second);
         }
+}
+
+// Put back a tracked ped's own values for what was written (base per written control, own size). Guarded writes.
+void restoreTracked(uintptr_t ped, const Shape& sh) {
+    if (!ped) return;
+    if (const uintptr_t store = storeOf(ped))
+        for (const auto& w : g_written) {
+            auto b = sh.base.find(w.first);
+            if (b != sh.base.end()) guardedSet(store, w.first, b->second);
+        }
+    if (g_sizeWritten && sh.own > 0) sizeSet(ped, sh.own - 1.f);
+}
+// Moves the runtime's tracking to the ped played now (object, handle, Entity Component Store id) and story character
+// who. What was written for the ped tracked before (or the other lead on a ped they share) goes back to that
+// character's own body first, when that ped is still the same live ped: the same object now, or the hidden lead
+// resolved through its handle to the same object and ECS id. Then the write, fight, let-go and base-read state
+// start over for the new ped. Stored exact copies, sliders and model profiles stay per character (bodyshape.ini):
+// tick re-reads the new ped's base and applies its character's stored copy and sliders. No touch/save here (tick
+// runs every frame; copyFromPed saves its own change).
+void trackPed(uintptr_t pedObj, const Ped& handle, uint32_t ecs, int who) {
+    if (g_ped && g_pedWho >= 0) {
+        uintptr_t old = 0;
+        if (pedObj == g_ped && ((ecs && ecs == g_pedEcs) || (!ecs && !g_pedEcs)))
+            old = pedObj;  // the same ped object is still the player's ped
+        else {
+            const Ped h = g_pedHandle;
+            if (h.valid() && game::exists(h) && game::isPed(h)) {
+                const uintptr_t o = uintptr_t(metaped::pedObject(h));
+                if (o && o == g_ped && ecsOf(g_ped) == g_pedEcs && o != pedObj) old = g_ped;  // e.g. the hidden lead
+            }
+        }
+        if (old) restoreTracked(old, g_s[g_pedWho]);
+    }
+    g_written.clear();
+    g_fights.clear();
+    g_letGo.clear();
+    g_sizeWritten = false;
+    g_ped = pedObj;
+    g_pedWho = who;
+    g_pedEcs = ecs;
+    g_pedHandle = handle;
+    g_boundSkel = 0;
+    g_bodyDirty = true;
+    g_baseRead = false;
 }
 
 // Non-story model profiles, applied on the player's ped while it is another human model (playedWho() < 0).
@@ -1965,32 +2028,12 @@ void tick(double now) {
     const uintptr_t ped = uintptr_t(pedObject());
     if (!ped) return;
     if (ped != g_ped || who != g_pedWho) {
-        // Jason and Lucia can share one ped: what was written for the one played before goes back to that one's own
-        const int oldWho = g_pedWho;
-        if (ped == g_ped && oldWho >= 0 && !g_written.empty()) {
-            const uintptr_t store = storeOf(ped);
-            for (const auto& w : g_written) {
-                auto b = g_s[oldWho].base.find(w.first);
-                if (store && b != g_s[oldWho].base.end()) guardedSet(store, w.first, b->second);
-            }
-        }
-        if (ped == g_ped && oldWho >= 0 && g_sizeWritten && g_s[oldWho].own > 0) sizeSet(ped, g_s[oldWho].own - 1.f);
-        // A lead switch, a rebuilt/dead respawn or a changed ped: an exact body copy for the character left is tied
-        // to the ped it was applied to; it is dropped (saved) and the ped's own body is what goes back above.
-        if (oldWho >= 0 && (!g_s[oldWho].abs.empty() || !g_s[oldWho].copySource.empty() || g_s[oldWho].copyModel)) {
-            util::log("bodyshape: %s's exact body copy cleared (%s)", whoName(oldWho),
-                      ped != g_ped ? "the ped changed" : "the story character switched");
-            dropAllAbs(g_s[oldWho]);
-            touch();
-        }
-        g_written.clear();
-        g_fights.clear();
-        g_letGo.clear();
-        g_sizeWritten = false;
-        g_ped = ped, g_pedWho = who;
-        g_boundSkel = 0;
-        g_bodyDirty = true;
-        g_baseRead = false;
+        // A lead switch, a respawn/rebuild or another ped. The ped tracked before gets its own body back when it
+        // is still the same live ped (the shared ped now, or the hidden lead reached through its handle); the
+        // tracking then starts clean for this ped. Stored copies, sliders and profiles are settings per character
+        // (bodyshape.ini) and stay: below, this tick reads the new ped's own base and applies its character's
+        // stored copy and sliders.
+        trackPed(ped, game::me(), ecsOf(ped), who);
     }
     // the character's own size and body, read the first time something is set, before anything of ours is on them
     // (kept in bodyshape.ini, so later starts and an Insert reload use the same)
@@ -2041,12 +2084,9 @@ void off() {
                 if (b != g_s[g_pedWho].base.end()) guardedSet(store, w.first, b->second);
             }
         if (g_sizeWritten && g_s[g_pedWho].own > 0) sizeSet(g_ped, g_s[g_pedWho].own - 1.f);
-        // Unload: an exact body copy is dropped for the character it was on (the ped's own body went back above).
-        if (!g_s[g_pedWho].abs.empty() || !g_s[g_pedWho].copySource.empty() || g_s[g_pedWho].copyModel) {
-            dropAllAbs(g_s[g_pedWho]);
-            g_dirtySave = true;
-            util::log("bodyshape: %s's exact body copy cleared (unload)", whoName(g_pedWho));
-        }
+        // Unload: the character's own body goes back, but stored settings (sliders, exact body copies, model
+        // profiles) stay in bodyshape.ini like the rest, saved below when changed. Reset Kerosene moves the file
+        // aside and resetAll clears them explicitly.
         util::log("bodyshape: the character's own body put back");
     }
     // The non-story model profile (on g_mped, if any): the ped's own body goes back.
@@ -2062,6 +2102,8 @@ void off() {
     g_hlOff.store(0);
     g_ped = 0;
     g_pedWho = -1;
+    g_pedEcs = 0;
+    g_pedHandle = Ped{};
     // Model profiles are settings like the story characters' g_s: kept (and saved if dirty), never cleared here.
     // resetAll (Reset Kerosene) and bodyshape_reset clear them explicitly.
 #endif
@@ -2550,6 +2592,35 @@ Result copyTarget(int* who, std::string* why) {
     if (who) *who = w;
     return Result::Ok;
 }
+bool guardedRagdoll(const Ped& p) {
+    __try { return PED::IS_PED_RAGDOLL(p) != 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_coreFault.store(true); return true; }
+}
+// Failure logs from copy calls that an addon may poll every frame: at most one per 2 s per site.
+double g_copyLogAt[4] = {};
+void copyLog(int site, const char* msg) {
+    const double now = util::now();
+    if (g_copyLogAt[site] > 0 && now - g_copyLogAt[site] < 2.0) return;
+    g_copyLogAt[site] = now;
+    util::log("bodyshape: %s", msg);
+}
+// The story character a stored exact copy belongs to when no live target is needed (copy_info / copy_clear, no
+// requirement that the player is the story character now): the one played now when copyTarget says the player can
+// be copied onto; else the known story ped's character (game::basePed, while transformed, fading, dead, loading or
+// switching); else the last story character identified this session (-1 when none ever was). After a fault only
+// the last known is returned (no more game calls).
+int storyTarget() {
+    if (g_coreFault.load()) return g_lastWho;
+    int who = -1;
+    if (copyTarget(&who, nullptr) == Result::Ok) return who;
+    if (g_coreFault.load()) return g_lastWho;
+    const Ped b = game::basePed();
+    if (game::exists(b) && game::isPed(b)) {
+        const int w = whoOf(b);
+        if (w >= 0) { g_lastWho = w; return w; }
+    }
+    return g_lastWho;
+}
 }  // namespace
 
 // Copy another living human ped's exact body-control values onto the story character played now (fork ABI 1.8).
@@ -2574,6 +2645,10 @@ Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
         if (why) *why = "that ped is dead or dying";
         return Result::Error;
     }
+    if (guardedRagdoll(source)) {  // mid-fall/ragdoll control values are transient (never copied, skipped by nearest)
+        if (why) *why = "that ped is ragdolling: its body values are mid-fall";
+        return Result::Error;
+    }
     if (!guardedHuman(source)) {
         if (why) *why = "only a living human ped has a body to copy";
         return Result::Error;
@@ -2596,8 +2671,10 @@ Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
         return Result::Error;
     }
     if (!srcStore || !dstStore) {
-        util::log("bodyshape: copy from %s (model %016llX): no body-control store to copy", label.c_str(),
-                  (unsigned long long)model);
+        char msg[320];
+        snprintf(msg, sizeof msg, "copy from %s (model %016llX): no body-control store to copy", label.c_str(),
+                 (unsigned long long)model);
+        copyLog(0, msg);
         if (why) *why = "that ped has no body controls to copy";
         return Result::Error;
     }
@@ -2621,12 +2698,39 @@ Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
         next[d.id] = v;
     }
     if (next.empty()) {
-        util::log("bodyshape: copy from %s (model %016llX) -> %s: nothing to copy (%d controls skipped)",
-                  label.c_str(), (unsigned long long)model, whoName(who), skipped);
+        char msg[320];
+        snprintf(msg, sizeof msg, "copy from %s (model %016llX) -> %s: nothing to copy (%d controls skipped)",
+                 label.c_str(), (unsigned long long)model, whoName(who), skipped);
+        copyLog(1, msg);
         if (why) *why = "that ped has no body controls to copy that this story character also has";
         return Result::Error;
     }
     Shape& sh = g_s[who];
+    CopyInfo r;
+    r.flags = kCopySupported | kCopyReady | kCopyActive | kCopyExact;
+    r.sourceModel = model;
+    r.sourceLabel = label;
+    r.copied = int(next.size());
+    r.clamped = clamped;
+    r.skipped = skipped;
+    // The same copy is already stored and no body slider is set to clear: nothing to write, save, reset or log.
+    // (An addon polling every frame with the same source does not churn saves or reset the fight/let-go guards.)
+    if (sh.abs == next && sh.copySource == label && sh.copyModel == model && !anyBody(sh)) {
+        if (out) *out = r;
+        return Result::Ok;
+    }
+    // Changed copies are stored at most once per kCopyWriteGap seconds; inside that window ERRORS without storing.
+    const double t = util::now();
+    if (g_copyWriteAt > 0 && t - g_copyWriteAt < kCopyWriteGap) {
+        if (why) *why = "a different exact body copy was stored less than 0.25 s ago (try again)";
+        copyLog(3, "copy: a changed copy arrived within 0.25 s of the last one: not stored (throttled)");
+        return Result::Error;
+    }
+    g_copyWriteAt = t;
+    // Sync the runtime's tracking with the ped played now BEFORE storing (no touch/save inside): the ped tracked
+    // before gets its own body back if it is still the same live ped, and stale tracking from an idle period can
+    // no longer judge the fresh copy as belonging to an old ped and drop it on the next tick.
+    trackPed(dstPed, me, ecsOf(dstPed), who);
     sh.abs = next;
     for (float& v : sh.body) v = 0.f;  // the exact copy replaces the story character's body sliders (base/own kept)
     sh.copySource = label;
@@ -2635,15 +2739,12 @@ Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
     g_letGo.clear();
     g_fights.clear();
     touch();
-    util::log("bodyshape: copy %s (model %016llX) -> %s: %d controls copied, %d clamped, %d skipped",
-              label.c_str(), (unsigned long long)model, whoName(who), int(next.size()), clamped, skipped);
-    CopyInfo r;
-    r.flags = kCopySupported | kCopyReady | kCopyActive | kCopyExact;
-    r.sourceModel = model;
-    r.sourceLabel = label;
-    r.copied = int(next.size());
-    r.clamped = clamped;
-    r.skipped = skipped;
+    {
+        char msg[384];
+        snprintf(msg, sizeof msg, "copy %s (model %016llX) -> %s: %d controls copied, %d clamped, %d skipped",
+                 label.c_str(), (unsigned long long)model, whoName(who), int(next.size()), clamped, skipped);
+        util::log("bodyshape: %s", msg);
+    }
     if (out) *out = r;
     return Result::Ok;
 }
@@ -2666,7 +2767,7 @@ Result copyNearest(float radius, CopyInfo* out, std::string* why) {
         if (p == me || p == original) continue;
         if (!game::exists(p) || !game::isPed(p)) continue;
         if (bodyguards::isBodyguard(p)) continue;
-        if (guardedDead(p) || !guardedHuman(p)) continue;
+        if (guardedDead(p) || guardedRagdoll(p) || !guardedHuman(p)) continue;
         if (g_coreFault.load()) {
             if (why) *why = "a body-shape call faulted (ViceHook.log)";
             return Result::Error;
@@ -2675,42 +2776,53 @@ Result copyNearest(float radius, CopyInfo* out, std::string* why) {
         if (!best.valid() || d < bestD) best = p, bestD = d;
     }
     if (!best.valid()) {
-        util::log("bodyshape: copy nearest: no living human ped within %.1f m", double(radius));
+        char msg[160];
+        snprintf(msg, sizeof msg, "copy nearest: no living human ped within %.1f m", double(radius));
+        copyLog(2, msg);
         if (why) *why = "no living human ped nearby to copy a body from";
         return Result::Error;
     }
     return copyFromPed(best, out, why);
 }
 
+// Stored-copy state for the story character a copy belongs to; needs no live target (works while dead, loading,
+// transformed, faded or switching) and changes nothing.
 CopyInfo copyInfo() {
     CopyInfo r;
-    if (!check() || g_coreFault.load()) return r;
-    r.flags |= kCopySupported;
+    if (!check()) return r;
+    const bool fault = g_coreFault.load();
+    if (!fault) r.flags |= kCopySupported;
     int who = -1;
-    const bool ready = copyTarget(&who, nullptr) == Result::Ok;
-    if (ready) r.flags |= kCopyReady;
-    if (who < 0) {  // transformed or loading: name the story character the stored copy belongs to, when known
-        const Ped b = game::basePed();
-        if (game::exists(b) && game::isPed(b)) who = whoOf(b);
-    }
-    if (who >= 0) {
+    if (!fault && copyTarget(&who, nullptr) == Result::Ok) r.flags |= kCopyReady;
+    if (who < 0) who = storyTarget();
+    if (who >= 0 && !g_s[who].abs.empty()) {
         const Shape& sh = g_s[who];
-        if (!sh.abs.empty()) {
-            r.flags |= kCopyActive | kCopyExact;
-            r.copied = int(sh.abs.size());
-            r.sourceModel = sh.copyModel;
-            r.sourceLabel = sh.copySource;
-        }
+        r.flags |= kCopyActive | kCopyExact;
+        r.copied = int(sh.abs.size());
+        r.sourceModel = sh.copyModel;
+        r.sourceLabel = sh.copySource;
     }
     return r;
 }
 
+// Drops the stored exact copy (+ source) for the story character copy_info names; state only (no live target
+// needed). Clears both characters' copies when no story character can be named (never identified this session).
 Result copyClear() {
-    int who = -1;
-    const Result tr = copyTarget(&who, nullptr);
-    if (tr != Result::Ok) return tr;
+    if (!check()) return Result::Unsupported;
+    const int who = storyTarget();
+    if (who < 0) {
+        if (!anyCopy(g_s[JASON]) && !anyCopy(g_s[LUCIA])) return Result::Ok;
+        dropAllAbs(g_s[JASON]);
+        dropAllAbs(g_s[LUCIA]);
+        g_bodyDirty = true;
+        g_letGo.clear();
+        g_fights.clear();
+        touch();
+        util::log("bodyshape: both %s's and %s's exact body copies cleared", whoName(JASON), whoName(LUCIA));
+        return Result::Ok;
+    }
     Shape& sh = g_s[who];
-    if (sh.abs.empty() && sh.copySource.empty() && !sh.copyModel) return Result::Ok;
+    if (!anyCopy(sh)) return Result::Ok;
     dropAllAbs(sh);
     g_bodyDirty = true;
     g_letGo.clear();
@@ -2736,7 +2848,8 @@ CopyInfo copyInfo() { return CopyInfo{}; }
 Result copyClear() { return Result::Unsupported; }
 #endif
 
-// Reset Kerosene (0.12.0, #101): both characters' body, size, face, fit and bounce back to their own, saved at once.
+// Reset Kerosene (0.12.0, #101): both characters' body, size, face, fit, bounce and exact body copies back to
+// their own, saved at once.
 void resetAll() {
     for (Shape& s : g_s) {
         const auto base = s.base;
