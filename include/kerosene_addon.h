@@ -9,10 +9,11 @@
  * between addons, ViceHook plugins and Lua mods (emit_event, subscribe_named, json_get); and an ecosystem: addons that
  * need other addons (KEROSENE_ADDON_REQUIRES: started in order, held back with the reason when something is missing),
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
- * This fork (ABI 1.5, minor 5) also appends the World API after Kyuhl's seven 1.2 fields: everything from player_pos down. Check
- * KEROSENE_API_HAS(api, field) before using it; upstream 0.12.1+ has a shorter table (minor 2) and the check is false.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
+/* This fork (ABI 1.6, minor 6) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+ * addon_info: everything from player_pos down. Check KEROSENE_API_HAS(api, field) before using it; an upstream
+ * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
 #define KEROSENE_ADDON_H
 
@@ -25,7 +26,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 5u
+#define KEROSENE_ADDON_ABI_MINOR 6u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -550,7 +551,7 @@ typedef void(KEROSENE_CALL* KeroStringFn)(void* user, const char* value); /* the
 typedef void(KEROSENE_CALL* KeroTextFn)(void* user, char* out, uint32_t capacity);
 typedef void(KEROSENE_CALL* KeroJobFn)(void* user);
 
-/* ---- World API (ABI 1.2) ------------------------------------------------------------------------------------ */
+/* ---- World API (fork extension; this fork ABI 1.6, minor 6; official 1.2 and 1.3 fields come first) --------- */
 /* An opaque world entity (ped, vehicle or blip). All zero is invalid; a handle stops being valid when the entity is
  * gone, when Kerosene reloads, or when your addon stops. The game's entity reference is two 64-bit cells, so a handle
  * carries both without narrowing. Initialize one with KEROSENE_HANDLE_NONE. */
@@ -975,7 +976,7 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_OK, or KEROSENE_NOT_FOUND when it isn't installed (or Kerosene hasn't found it yet). */
     int32_t(KEROSENE_CALL* has_addon)(void* ctx, const char* requirement);
     int32_t(KEROSENE_CALL* addon_info)(void* ctx, const char* id, KeroAddonStatusV1* out);
-    /* ---- World API (ABI 1.4 in this fork): all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
+    /* ---- World API (ABI 1.6 in this fork): follows the official 1.2 and 1.3 fields above; all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
     /* World API spawn_ped (KeroVec3 form) is NOT here: upstream 1.2's spawn_ped (same name, different
      * signature) sits above; this fork's placement spawn is spawn_ped_placed below (null query = at the
      * query centre / player). Dropped in the 0.13.1 rebase; existing callers use spawn_ped_placed. */
@@ -1042,7 +1043,7 @@ typedef struct KeroseneApiV1 {
      * a blip the addon does not own. */
     int32_t(KEROSENE_CALL* blip_colour)(void* ctx, int32_t blip, uint32_t colour);
 
-    /* ---- World API vehicle extension (ABI 1.2, appended) ---- */
+    /* ---- World API vehicle extension (fork ABI 1.6, minor 6) ---- */
     /* Worker fiber only: a road node near query->centre between min_radius and max_radius, obeying
      * KEROSENE_SPAWN_OUT_OF_SIGHT. Fills the node position and its heading. */
     int32_t(KEROSENE_CALL* find_road_spawn)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos, float* out_heading);
@@ -1063,7 +1064,7 @@ typedef struct KeroseneApiV1 {
      * out (0 or more), or the KEROSENE_* error code negated (a negative value) on failure. */
     int32_t(KEROSENE_CALL* vehicle_unload)(void* ctx, KeroHandle vehicle, int32_t flags);
 
-    /* ---- World API air extension (ABI 1.2, appended) ---- */
+    /* ---- World API air extension (fork ABI 1.6, minor 6) ---- */
     /* Your own ped: give a weapon item (a 32-bit joaat hash as in src/weapons_default.inc). Worker fiber only: the
      * item give waits. Returns KEROSENE_OK once HAS_PED_GOT_WEAPON is true, or KEROSENE_ERROR. `equip` also makes it
      * the current weapon (SET_CURRENT_PED_WEAPON). */
@@ -1087,7 +1088,7 @@ typedef struct KeroseneApiV1 {
     /* This build's GET_ENTITY_HEIGHT_ABOVE_GROUND for any entity, or -1 when the native is missing or faulted. */
     float(KEROSENE_CALL* entity_height_above_ground)(void* ctx, KeroHandle entity);
 
-    /* ---- Transport (ABI 1.2, still minor 2): worker-only finds and spawns, UI commands. ---- */
+    /* ---- Transport (fork ABI 1.6, minor 6): worker-only finds and spawns, UI commands. ---- */
     /* Worker. Finds water (GET_WATER_HEIGHT > groundZ + 1.5) in a seeded ring [min_radius, max_radius] around
      * query->centre, honouring seed, min_separation and OUT_OF_SIGHT. out_pos.z is the water surface. KEROSENE_OK or
      * KEROSENE_ERROR when there is no water. */
@@ -1120,7 +1121,7 @@ typedef struct KeroseneApiV1 {
                                               uint32_t peds_cap);
     int32_t(KEROSENE_CALL* train_speed)(void* ctx, KeroHandle train, float speed);  /* cruise + current; 0 stops */
 
-    /* ---- World API adoption (ABI 1.2, still minor 2): an ambient ped you did not spawn. ---- */
+    /* ---- World API adoption (fork ABI 1.6, minor 6): an ambient ped you did not spawn. ---- */
     /* Adopts a ped that already exists: alive, not the player, in no player group, no bodyguard, owned by no addon.
      * flags is KEROSENE_ADOPT_MISSION or 0. It records the ped's group and mission state and puts it in your owned
      * list, so every owned-ped call works on it; it counts toward the 48-ped cap (KEROSENE_LIMIT when full). Returns
@@ -1132,7 +1133,7 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_BAD_HANDLE when the ped is not one you adopted. */
     int32_t(KEROSENE_CALL* ped_release)(void* ctx, KeroHandle ped);
 
-    /* ---- Ped ammo (ABI 1.3) ---- */
+    /* ---- Ped ammo (fork ABI 1.6, minor 6) ---- */
     /* Rounds an owned ped is estimated to carry for `weapon` (0 = the weapon in hand). This game build has no ammo
      * native that reads or sets a ped's rounds, so Kerosene counts them itself while the ped is tracked with
      * ped_ammo_set: the returned number is that estimate (KEROSENE_OK and *out_total), not the game's count.
@@ -1151,7 +1152,7 @@ typedef struct KeroseneApiV1 {
      * fiber. Worker only. */
     int32_t(KEROSENE_CALL* ped_ammo_set)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags);
 
-    /* ---- Giving items (ABI 1.4) ---- */
+    /* ---- Giving items (fork ABI 1.6, minor 6) ---- */
     /* Worker fiber (post_job) only. Gives `count` (1..99) of the game item `item` (its hash) to the player's
      * inventory through the same transaction as the Item Spawner (items::giveNow) and marks it found in the game's
      * collection. Returns KEROSENE_OK, KEROSENE_NOT_IN_JOB when called outside a worker job, KEROSENE_BAD_ARG for
@@ -1159,7 +1160,7 @@ typedef struct KeroseneApiV1 {
      * from the UI fiber or a tick. */
     int32_t(KEROSENE_CALL* item_give)(void* ctx, uint32_t item, int32_t count);
 
-    /* ---- World timers (ABI 1.5) ---- */
+    /* ---- World timers (fork ABI 1.6, minor 6) ---- */
     /* Resets open-world cooldown timers. `mask` is a non-zero combination of these bits (only 1, 2, 4 and 8 are
      * accepted; anything else is KEROSENE_BAD_ARG):
      *   1  gang hideouts        (hideout respawn timers)
@@ -1171,7 +1172,7 @@ typedef struct KeroseneApiV1 {
      * negative KEROSENE_* code: -KEROSENE_NOT_ACTIVE (bad ctx or addon off), -KEROSENE_BAD_ARG (bad mask),
      * -KEROSENE_NOT_IN_JOB (called outside a post_job worker job), -KEROSENE_ERROR when the timer map is not
      * available for this game build or the reset could not be done. Like vehicle_unload, errors are negated: test for
-     * a negative value. Worker fiber only; post it. The fork that carries this call (ABI minor 5) ships it with an
+     * a negative value. Worker fiber only; post it. The fork that carries this call (ABI minor 6) ships it with an
      * inert backend (no timer addresses mapped yet): it logs one line, touches nothing and returns -KEROSENE_ERROR
      * for every mask until a discovery pass fills the timer tables in. */
     int32_t(KEROSENE_CALL* world_timers_reset)(void* ctx, uint32_t mask);

@@ -1189,7 +1189,7 @@ int32_t KEROSENE_CALL api_get_player_position(void* ctx, float out[4]) {
     return KEROSENE_OK;
 }
 
-// ---- World API (ABI 1.4 in this fork: fields follow upstream's 1.2 fields) --------------------------------------
+// ---- World API (ABI 1.6 in this fork: fields follow upstream's official 1.2 and 1.3 fields) --------------------
 static engine::Handle toEngineHandle(const KeroHandle& h) { return engine::Handle{h.a, h.b}; }
 static KeroHandle toKeroHandle(const engine::Handle& h) {
     KeroHandle r = KEROSENE_HANDLE_NONE;
@@ -2371,7 +2371,7 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     return KEROSENE_OK;
 }
 
-// Finite ped ammo (ABI 1.3, worker only in the set half). No native on this build reads or sets an NPC ped's rounds
+// Finite ped ammo (fork ABI 1.6, minor 6; worker only in the set half). No native on this build reads or sets an NPC ped's rounds
 // (research/ammo/NOTES.md), so Kerosene keeps an estimated count itself while the ped is tracked (pedammo.cpp):
 // ped_ammo_set starts or resets it, ped_ammo_get returns it. A ped or weapon that is not tracked is KEROSENE_UNSUPPORTED.
 int32_t KEROSENE_CALL api_ped_ammo_get(void* ctx, KeroHandle ped, uint32_t weapon, int32_t* out_total) {
@@ -2429,7 +2429,7 @@ int32_t KEROSENE_CALL api_item_give(void* ctx, uint32_t item, int32_t count) {
     return ok ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
-// World API 1.5 (worldtimers.cpp): resets open-world cooldown timers. Errors come back negated (like vehicle_unload):
+// World API (worldtimers.cpp; fork ABI 1.6, minor 6): resets open-world cooldown timers. Errors come back negated (like vehicle_unload):
 // the result is the number of timers/counters reset when it is >= 0.
 int32_t KEROSENE_CALL api_world_timers_reset(void* ctx, uint32_t mask) {
     Addon* a = byContext(ctx);
@@ -2577,7 +2577,7 @@ float KEROSENE_CALL api_entity_height_above_ground(void* ctx, KeroHandle entity)
     return engine::entity::heightAboveGround(e);
 }
 
-// ---- Transport (ABI 1.3 in this fork; fields follow upstream's seven 1.2 fields) ----------------
+// ---- Transport (ABI 1.6 in this fork; fields follow upstream's official 1.2 and 1.3 fields) --------
 
 // Known places, loaded once from data\mapmarkers.txt and data\locations.txt. mapmarkers is
 // group|kind|x|y|type|name (type: Airport, Marina, Helipad, Station); locations is
@@ -4109,7 +4109,7 @@ void fillApi(Addon& a) {
     t.service_info = api_service_info;
     t.has_addon = api_has_addon;
     t.addon_info = api_addon_info;
-    // World API (ABI 1.4 in this fork; fields follow upstream's seven 1.2 fields above)
+    // World API (ABI 1.6 in this fork; fields follow upstream's official 1.2 and 1.3 fields above)
     t.player_pos = api_player_pos;
     t.wanted_get = api_wanted_get;
     t.wanted_clear = api_wanted_clear;

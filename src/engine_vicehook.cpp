@@ -69,6 +69,17 @@ int wantedLevel() {
     const uint64_t id = table().vicehook.getPlayerWantedLevel;
     return id ? vh::invoke<int>(id, game::player()) : 0;  // takes the player index, not the ped
 }
+bool clearWanted() {
+    constexpr uint64_t kClearWanted = 0x6D738559B1B46693ull;
+    if (!nativeUsable(kClearWanted)) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kClearWanted, game::player());  // the player index, as the wanted getter
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kClearWanted, "CLEAR_PLAYER_WANTED_LEVEL");
+        return false;
+    }
+}
 bool playerShooting() { return PED::IS_PED_SHOOTING(game::me()) != FALSE; }
 H aimedEntity() { return Hd(game::aimedEntity()); }
 H aimedPed() { return Hd(game::aimedPed(nullptr, false)); }
@@ -863,7 +874,60 @@ bool inGroup(H p, H g) { return PED::IS_PED_GROUP_MEMBER(E(p), E(g), FALSE) != F
 void joinGroup(H p, H g) { PED::SET_PED_AS_GROUP_MEMBER(E(p), E(g)); }
 void leaveGroup(H p) { PED::REMOVE_PED_FROM_GROUP(E(p)); }
 void setGroupTeleport(H p, H g, bool allowed) { PED::SET_PED_CAN_TELEPORT_TO_GROUP_LEADER(E(p), E(g), allowed ? TRUE : FALSE); }
+
+uint32_t createSide(const char* name) {
+    constexpr uint64_t kAddGroup = 0xD6A6DBC9C781CF9Aull;
+    if (!name || !*name || !nativeUsable(kAddGroup)) return 0;
+    alignas(16) uint32_t cell[4] = {};
+    KEROSENE_TRY {
+        vh::invoke<BOOL>(kAddGroup, name, cell);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kAddGroup, "ADD_RELATIONSHIP_GROUP");
+        return 0;
+    }
+    const uint32_t hash = cell[0] ? cell[0] : util::joaat(name);
+    util::log("engine: side %08X (%s) created", hash, name);
+    return hash;
+}
+bool setSideRelation(uint32_t a, uint32_t b, int level) {
+    constexpr uint64_t kSetRelation = 0xC8A5C85240DA1476ull;
+    if (!a || !b || !nativeUsable(kSetRelation)) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kSetRelation, level, a, b);
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kSetRelation, "SET_RELATIONSHIP_BETWEEN_GROUPS");
+        return false;
+    }
+}
+bool removeSide(uint32_t side) {
+    constexpr uint64_t kRemoveGroup = 0x54C6C25D4945DBBBull;
+    if (!side || !nativeUsable(kRemoveGroup)) return false;
+    KEROSENE_TRY {
+        vh::invoke<void>(kRemoveGroup, side);
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kRemoveGroup, "REMOVE_RELATIONSHIP_GROUP");
+        return false;
+    }
+}
 }  // namespace ped
+
+// ---- ped tags --------------------------------------------------------------------------------
+namespace tags {
+namespace {
+constexpr uint64_t kArmed = 0xF5C1568E3496F097ull;
+}  // namespace
+bool pedArmed(H p, int type) {
+    if (!nativeUsable(kArmed)) return false;
+    KEROSENE_TRY {
+        return WEAPON::IS_PED_ARMED(E(p), type) != FALSE;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kArmed, "IS_PED_ARMED");
+        return false;
+    }
+}
+}  // namespace tags
 
 // ---- vehicle ---------------------------------------------------------------------------------
 // ---- weapon ----------------------------------------------------------------------------------
@@ -1368,6 +1432,18 @@ float value(H p, Float f) {
     return PED::GET_COMBAT_FLOAT(E(p), id);
 }
 int movement(H p) { return PED::GET_PED_COMBAT_MOVEMENT(E(p)); }
+void attribute(H h, int a, bool on) {
+    constexpr uint64_t kAttribute = 0xF86A1FE660886B8Cull;  // SET_PED_COMBAT_ATTRIBUTES
+    if (!nativeUsable(kAttribute)) return;
+    KEROSENE_TRY { vh::invoke<void>(kAttribute, E(h), a, on ? TRUE : FALSE); }
+    KEROSENE_EXCEPT { nativeFaulted(kAttribute, "SET_PED_COMBAT_ATTRIBUTES"); }
+}
+void sphereDefensiveArea(H h, Vec3 at, float radius, bool p3, bool p4, bool p5) {
+    constexpr uint64_t kSphere = 0x8C68B7FB62CEAE5Cull;  // SET_PED_SPHERE_DEFENSIVE_AREA
+    if (!nativeUsable(kSphere)) return;
+    KEROSENE_TRY { vh::invoke<void>(kSphere, E(h), toVector3(at), radius, p3 ? TRUE : FALSE, p4 ? TRUE : FALSE, p5 ? TRUE : FALSE); }
+    KEROSENE_EXCEPT { nativeFaulted(kSphere, "SET_PED_SPHERE_DEFENSIVE_AREA"); }
+}
 }  // namespace combat
 
 }  // namespace engine
