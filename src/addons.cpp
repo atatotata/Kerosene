@@ -155,6 +155,7 @@ struct Addon {
     double logWindow = -1e9;              // start of the current 10 s window of log lines
     double worldPedLimitLogAt = -1e9;     // last generic world-ped limit diagnostic (10 s apart)
     double worldVehicleLimitLogAt = -1e9;  // last generic world-vehicle limit diagnostic
+    double itemGiveLogAt = -1e9;           // last addon item_give line (10 s apart)
     int logCount = 0, logDropped = 0;
     std::vector<std::string> limitsSaid;  // limits already logged for this addon (once each)
     std::vector<std::string> data[4];     // lines added by add_data / add_location: vehicles, peds, scenarios, locations
@@ -1188,7 +1189,7 @@ int32_t KEROSENE_CALL api_get_player_position(void* ctx, float out[4]) {
     return KEROSENE_OK;
 }
 
-// ---- World API (ABI 1.3 in this fork: fields follow upstream's 1.2 fields) --------------------------------------
+// ---- World API (ABI 1.4 in this fork: fields follow upstream's 1.2 fields) --------------------------------------
 static engine::Handle toEngineHandle(const KeroHandle& h) { return engine::Handle{h.a, h.b}; }
 static KeroHandle toKeroHandle(const engine::Handle& h) {
     KeroHandle r = KEROSENE_HANDLE_NONE;
@@ -2410,6 +2411,22 @@ int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapo
         if (!w) return KEROSENE_BAD_ARG;
     }
     return pedammo::set(p, w, total, flags, a);  // OK, or LIMIT when this addon's tracking cap is full
+}
+
+int32_t KEROSENE_CALL api_item_give(void* ctx, uint32_t item, int32_t count) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (count < 1 || count > 99 || !items::known(item)) return KEROSENE_BAD_ARG;
+    // items::giveNow waits on the game (the Item Spawner's own transaction, posted to the worker): worker fiber only.
+    if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;
+    bool ok = false;
+    const std::string msg = items::giveNow(item, count, true, &ok);
+    const double now = util::now();
+    if (now - a->itemGiveLogAt >= 10.0) {  // at most one addon line per 10 s: item_give may be called in a loop
+        a->itemGiveLogAt = now;
+        util::log("addon %s: item_give 0x%08X x%d: %s", a->info.id, item, count, ok ? "given" : msg.c_str());
+    }
+    return ok ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
@@ -4079,7 +4096,7 @@ void fillApi(Addon& a) {
     t.service_info = api_service_info;
     t.has_addon = api_has_addon;
     t.addon_info = api_addon_info;
-    // World API (ABI 1.3 in this fork; fields follow upstream's seven 1.2 fields above)
+    // World API (ABI 1.4 in this fork; fields follow upstream's seven 1.2 fields above)
     t.player_pos = api_player_pos;
     t.wanted_get = api_wanted_get;
     t.wanted_clear = api_wanted_clear;
@@ -4130,6 +4147,7 @@ void fillApi(Addon& a) {
     t.ped_release = api_ped_release;
     t.ped_ammo_get = api_ped_ammo_get;
     t.ped_ammo_set = api_ped_ammo_set;
+    t.item_give = api_item_give;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

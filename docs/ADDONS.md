@@ -1468,12 +1468,12 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.3 in this fork)
+### World API (ABI 1.4 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 upstream's seven official 1.2 fields (`spawn_vehicle`, `spawn_ped`, `spawn_object`, `delete_spawned`, `model_key`,
 `model_kind`, `get_player_position`) in the API table, so a stock 1.2 addon keeps working unchanged on this fork
-(ABI minor 3); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+(ABI minor 4); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1511,6 +1511,7 @@ Kerosene.
 | `ped_release(ped)` | UI | give an adopted ped back: its group and tasks restored, never deleted |
 | `ped_ammo_get(ped, weapon, &total)` | UI | estimated rounds your tracked ped has left for `weapon` (0 = the weapon in hand), worker too; `KEROSENE_UNSUPPORTED` if not tracked |
 | `ped_ammo_set(ped, weapon, total, flags)` | worker | track your ped with `total` rounds for `weapon` (0 = in hand), replacing any earlier entry for it: `KEROSENE_AMMO_FINITE` counts them down, `KEROSENE_AMMO_STRIP_WHEN_EMPTY` removes the gun at 0; without FINITE the ped is untracked, no weapon needed (64 tracked peds per addon) |
+| `item_give(item, count)` | worker | give `count` (1..99) of a game item hash to your inventory through the Item Spawner's transaction and mark it found in the game's collection; `KEROSENE_BAD_ARG` for an unknown item or count out of range, `KEROSENE_ERROR` if the game refused |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1544,8 +1545,15 @@ mission ids are GTA V's, as in `src\autodrive.cpp`; this build has no blades-ful
 spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters to `TASK_RAPPEL_FROM_HELI(ped, 10.0)`.
 `ped_give_weapon` uses the inventory item give (`VI_GIVE_ITEM_TO_PED_ASYNC`), which waits, and returns `KEROSENE_ERROR`
 unless `HAS_PED_GOT_WEAPON` is true afterwards. It also works on a ped the addon spawned with `spawn_ped` (not only
-on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls append to the end of the table; `KEROSENE_API_HAS`
-finds them and the minor stays 3 in this fork.
+on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls were appended to the end of the table; `KEROSENE_API_HAS`
+finds them and the minor is 4 in this fork.
+
+**Item giving.** `item_give(item, count)` (appended after `ped_ammo_set`, ABI minor 4) gives `count` (1..99) of the
+game item hash `item` into the player's inventory (Jason or Lucia) through the same purchase transaction the Item
+Spawner uses, and marks it found in the game's collection. It returns `KEROSENE_OK`, `KEROSENE_BAD_ARG` for a count
+outside 1..99 or an item not in Kerosene's item list, `KEROSENE_NOT_IN_JOB` outside a `post_job` worker, and
+`KEROSENE_ERROR` when the game refused (or keeps no inventory for the current character). It waits on the game, so
+post it; do not call it from the UI fiber or a tick.
 
 **Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
 for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets
@@ -1633,7 +1641,7 @@ released — before your sides are removed — and go back to the world as they 
 
 ### Transport and places
 
-The transport calls append after `entity_height_above_ground`; the World API ABI in this fork is 1.3 (minor 3). As before, an addon finds
+The transport calls append after `entity_height_above_ground`; the World API ABI in this fork is 1.4 (minor 4). As before, an addon finds
 them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker-only calls return
 `KEROSENE_WRONG_FIBER` when called from the UI fiber.
 

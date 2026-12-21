@@ -166,7 +166,8 @@ int anywhere(int invId, const uint64_t root[2], uint32_t h, inv::Found* where = 
     if (where) *where = f;
     return n;
 }
-std::string giveNow(uint32_t h, int amount, bool mark) {
+std::string giveNowImpl(uint32_t h, int amount, bool mark, bool* ok) {
+    if (ok) *ok = false;
     const Ped p = game::me();
     // -1 is "no inventory"; a story character's id can be any other value, negative ones too (Jason's is 0xC0000003).
     const int invId = wardrobe::inventoryOf(p);
@@ -223,6 +224,7 @@ std::string giveNow(uint32_t h, int amount, bool mark) {
               at.parentItem, at.slot);
     if (!anyTaken)
         return util::fmt(i18n::tr("The game didn't take %s (%s)").c_str(), nm.c_str(), why.empty() ? "?" : why.c_str());
+    if (ok) *ok = true;
     std::string msg;
     if (now > had) msg = util::fmt(i18n::tr("%s: in your inventory").c_str(), nm.c_str());
     else if (foundAfter > foundBefore) return util::fmt(i18n::tr("%s: the game counted it as found in its collection (it keeps no item for it)").c_str(), nm.c_str());
@@ -237,7 +239,7 @@ void giveJob(uint32_t h, std::string nm) {
     const int amount = g_amount;
     const bool mark = g_markFound;
     jobs::post(util::fmt("Giving %s", nm.c_str()).c_str(), [h, amount, mark] {
-        util::notify("%s", giveNow(h, amount, mark).c_str());
+        util::notify("%s", giveNowImpl(h, amount, mark, nullptr).c_str());
         ui::refresh();  // Have, and Missing Only's rows
     });
 }
@@ -403,6 +405,8 @@ void buildMain(ui::Menu& m) {
 }
 }  // namespace
 
+std::string giveNow(uint32_t h, int amount, bool mark, bool* ok) { return giveNowImpl(h, amount, mark, ok); }
+
 std::function<bool(uint32_t, int, std::string*)> simGive;
 const int& testAmount() { return g_amount; }
 
@@ -506,5 +510,5 @@ std::string scanLab() {
     return util::fmt("items: %zu in the list; the collection tracks %d (%d found); you have %d (%d records read).%s", kItemCount,
                      tracked, found, mine, nodes, tracked ? (" e.g." + ex).c_str() : "");
 }
-std::string giveLab(uint32_t h, bool mark) { return giveNow(h, 1, mark); }
+std::string giveLab(uint32_t h, bool mark) { return giveNow(h, 1, mark, nullptr); }
 }  // namespace items
