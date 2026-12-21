@@ -161,6 +161,12 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   exact place and layout.
 - **Model Changer > Restore Original Character** now also forgets a remembered non-story takeover (one log line).
 
+### Fixed
+
+- **World API: `wanted_get` reports the player's wanted level again and `wanted_clear` clears it**: both now pass the
+  player ped (the form the game's watch uses), with the player index as fallback, so `wanted_get` no longer reports 0
+  while the player is wanted.
+
 ## 0.14.5-alpha (2026-12-21)
 
 **The game's own armour on any vehicle, names for your saved outfits, a keyboard-only menu, and fixes for controllers,

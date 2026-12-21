@@ -67,18 +67,48 @@ H player() { return Hd(game::me()); }
 H playerVehicle() { return Hd(game::vehicle()); }
 int wantedLevel() {
     const uint64_t id = table().vicehook.getPlayerWantedLevel;
-    return id ? vh::invoke<int>(id, game::player()) : 0;  // takes the player index, not the ped
+    if (!id || !nativeUsable(id)) return 0;
+    // This build's SDK wrapper names an Entity, and the game's own watch (addons.cpp) asks with the player ped;
+    // player.cpp's natives were found to want a ped too, while the index form may be the one a build answers.
+    // Ask the player ped first, then the player index if that gave nothing (they are different forms), and take the
+    // larger answer. A fault switches the native off for the session and answers 0.
+    const Ped ped = game::me();
+    int best = 0;
+    KEROSENE_TRY {
+        best = vh::invoke<int>(id, ped);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(id, "GET_PLAYER_WANTED_LEVEL");
+        return 0;
+    }
+    if (best > 0) return best;
+    KEROSENE_TRY {
+        const int lv = vh::invoke<int>(id, game::player());
+        if (lv > best) best = lv;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(id, "GET_PLAYER_WANTED_LEVEL");
+        return 0;
+    }
+    return best > 0 ? best : 0;
 }
 bool clearWanted() {
     constexpr uint64_t kClearWanted = 0x6D738559B1B46693ull;
     if (!nativeUsable(kClearWanted)) return false;
+    // Both forms, as player::setIgnore sends its two PLAYER natives: the player ped (the form the game's watch
+    // uses) and the player index; the wrong one names no ped or player and does nothing. True if either call ran.
+    bool ok = false;
     KEROSENE_TRY {
-        vh::invoke<void>(kClearWanted, game::player());  // the player index, as the wanted getter
-        return true;
+        vh::invoke<void>(kClearWanted, game::me());
+        ok = true;
     } KEROSENE_EXCEPT {
         nativeFaulted(kClearWanted, "CLEAR_PLAYER_WANTED_LEVEL");
-        return false;
     }
+    KEROSENE_TRY {
+        vh::invoke<void>(kClearWanted, game::player());
+        ok = true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kClearWanted, "CLEAR_PLAYER_WANTED_LEVEL");
+    }
+    return ok;
 }
 bool playerShooting() { return PED::IS_PED_SHOOTING(game::me()) != FALSE; }
 H aimedEntity() { return Hd(game::aimedEntity()); }
