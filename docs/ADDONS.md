@@ -1468,17 +1468,18 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.10 in this fork)
+### World API (ABI 1.11 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 10: the World API tail starts at minor 6 (everything from `player_pos` through
+The current fork ABI is minor 11: the World API tail starts at minor 6 (everything from `player_pos` through
 `world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, the minor-8 exact body copy
 calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
-appended after `takeover_resume_now`, the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`, and the
+appended after `takeover_resume_now`, the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`, the
 minor-10 model-catalog body copy calls (`body_shape_model_count`, `body_shape_model_info`,
-`body_shape_copy_from_model`) are appended after `world_ped_limit`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+`body_shape_copy_from_model`) are appended after `world_ped_limit`, and the minor-11 `wanted_state_get` is appended
+after `body_shape_copy_from_model`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1535,6 +1536,7 @@ Kerosene.
 | `body_shape_model_count(filter, &count)` | UI or worker | how many Model Changer ped catalog entries match `filter` (null/empty: all; rejected and duplicate models excluded) |
 | `body_shape_model_info(filter, index, &info)` | UI or worker | one catalog entry: model key, state, name, label, category, index and filtered total (`KeroBodyModelInfoV1`) |
 | `body_shape_copy_from_model(model, radius, &info)` | UI | copy the absolute body controls of the nearest live NPC of that catalog model within `radius` m (0 = 50 m) onto the story character (`KeroBodyCopyV1`) |
+| `wanted_state_get(&state)` | UI or worker | the player's wanted state: the wanted stars, the law's wanted score and the red heat stars (`KeroWantedStateV1`); keeps a low-priority look for the heat records going while it is called |
 
 `world_ped_limit()` takes no out pointer and never waits (`KEROSENE_OK`-style codes are not used: it returns the
 cap itself, 8..512, default 48, or 0 when `ctx` isn't an active addon). It reports the value set in
@@ -1580,6 +1582,31 @@ copied as seen; an animal or other model without usable body controls fails with
 model) or `KEROSENE_ERROR` (no shared controls). Output buffer contract is the same as the other copy calls:
 `KEROSENE_NOT_ACTIVE` first with `out` untouched, `KEROSENE_BAD_ARG` untouched for a null or short `out`, otherwise
 a valid zeroed `KeroBodyCopyV1` (size set) on every return, filled on `KEROSENE_OK`.
+
+**Wanted state (fork ABI minor 11).** `wanted_state_get(ctx, &state)` (appended after `body_shape_copy_from_model`)
+fills `KeroWantedStateV1`: `size`, `wanted`, `score`, `heat`, `flags`. `wanted` is the wanted stars the game shows
+now (`PLAYER::GET_PLAYER_WANTED_LEVEL`; the player ped is asked first, the player index as a fallback), 0 none:
+this counts the white, flashing, grey and hollow white wanted stars. `score` is the law's wanted score
+(`LAW::GET_WANTED_SCORE`, asked the same way), 0 none: it can be above 0 while `wanted` is still 0 (a crime
+reported, the suspect unknown, police on the way, the stars still hollow white) and while the stars are up, so an
+addon can react to those states before the wanted level counts them. `heat` is the highest red heat tier in
+Kerosene's police records known now, 0..6 (up to 6: the red heat stars under the minimap while the stars are on,
+solid, and while the heat drains, hollow; the same records Clear Heat and the icon switches use), 0 none known, -1
+not known yet or not supported. `flags` is `KEROSENE_WANTED_HEAT_LOOKING` (1: the heat records are not known yet and
+a look for them is under way or comes next; `heat` is -1) and/or `KEROSENE_WANTED_HEAT_UNSUPPORTED` (2: heat is not
+available on this game build, not 1.0.2.1; `heat` is -1 and no look is started). With neither flag set `heat` is
+known (0..6). The call is UI fiber or a worker job, is read-only and never waits. While an addon keeps calling it,
+Kerosene looks for the police records on its own (the same search Clear Heat uses: the game's pages in memory, on a
+low-priority thread of its own, never on the call): a search is started at most every 4 s while `wanted` or `score`
+is above 0 and for 15 s after they drop to 0 (the records appear as the stars turn red); with no known records and
+no heat to look for it stops until the wanted level or score comes back. Automatic searches that find no records
+are logged at most once a minute; Clear Heat and the icon switches and their logs are unchanged. Once records are
+known `heat` is read live on every call and falls back to 0 (dropping the records) when the game ends the heat.
+A worker job gets the last state the UI fiber read (at most a frame or two old) and still stamps the watch. On a
+build other than 1.0.2.1 `heat` is -1 with `KEROSENE_WANTED_HEAT_UNSUPPORTED` and nothing is searched. Out contract
+as the other sized structs: `KEROSENE_NOT_ACTIVE` first with `out` untouched (even null); otherwise a null `out` or
+`out->size` below `sizeof(KeroWantedStateV1)` (and not 0) returns `KEROSENE_BAD_ARG` untouched; otherwise `out` is
+zeroed with `size` set and filled, returning `KEROSENE_OK`.
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1956,4 +1983,5 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.3 + fork minor 8 | 0.14.2-alpha fork | Appended after `takeover_resume_now`: `body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear` (exact body copy onto the story character; `KeroBodyCopyV1`, `KEROSENE_BODYCOPY_*`) |
 | 1.3 + fork minor 9 | 0.14.2-alpha fork | Appended after `body_shape_copy_clear`: `world_ped_limit` (the active per-addon owned-ped cap; default 48, configurable 8..512 in Addon Settings > Limits > Max World Peds; `KEROSENE_WORLD_PEDS_MIN`/`_MAX`/`_DEFAULT`) |
 | 1.3 + fork minor 10 | 0.14.2-alpha fork | Appended after `world_ped_limit`: `body_shape_model_count`, `body_shape_model_info`, `body_shape_copy_from_model` (Model Changer ped catalog with body-copy state and exact body copy from the nearest live NPC of a chosen model; `KeroBodyModelInfoV1`) |
+| 1.3 + fork minor 11 | 0.14.2-alpha fork | Appended after `body_shape_copy_from_model`: `wanted_state_get` with `KeroWantedStateV1` (the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records; `KEROSENE_WANTED_HEAT_*`) |
 

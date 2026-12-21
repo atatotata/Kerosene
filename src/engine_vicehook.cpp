@@ -90,6 +90,31 @@ int wantedLevel() {
     }
     return best > 0 ? best : 0;
 }
+int wantedScore() {
+    constexpr uint64_t kGetWantedScore = 0xB7E09B7422A029FEull;  // LAW::GET_WANTED_SCORE
+    if (!nativeUsable(kGetWantedScore)) return 0;
+    // The law's points against you now. They can be above 0 while GET_PLAYER_WANTED_LEVEL is still 0 (a crime
+    // reported, the suspect unknown, police on the way: the hollow white stars), and while the stars are up. The
+    // SDK wrapper names an Entity like GET_PLAYER_WANTED_LEVEL, so ask the same way: the player ped first, then the
+    // player index if that gave nothing, and take the larger answer. A fault switches it off for the session.
+    const Ped ped = game::me();
+    int best = 0;
+    KEROSENE_TRY {
+        best = vh::invoke<int>(kGetWantedScore, ped);
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kGetWantedScore, "GET_WANTED_SCORE");
+        return 0;
+    }
+    if (best > 0) return best;
+    KEROSENE_TRY {
+        const int sc = vh::invoke<int>(kGetWantedScore, game::player());
+        if (sc > best) best = sc;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kGetWantedScore, "GET_WANTED_SCORE");
+        return 0;
+    }
+    return best > 0 ? best : 0;
+}
 bool clearWanted() {
     constexpr uint64_t kClearWanted = 0x6D738559B1B46693ull;
     if (!nativeUsable(kClearWanted)) return false;

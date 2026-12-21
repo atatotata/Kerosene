@@ -185,6 +185,24 @@ double g_retryAt = 0;                   // when the next of them starts (0: none
 bool g_iconsReq = false;                // the switches, applied when the search ends
 std::vector<std::function<void(int, int, bool)>> g_waiting;  // clearAsync's callers
 
+// The wanted_state_get watch (World API fork ABI 1.11): an addon asking for the wanted state keeps the search for the
+// police records going on its own, so the red heat stars turn up without Clear Heat or the icon switches. The
+// g_want* clock and answer are atomics: a worker job stamps the watch and reads the last answer, the UI fiber does
+// all the reading, searching and publishing.
+constexpr double kWantWatch = 2.5;        // an ask this long ago or less: an addon is watching
+constexpr double kWantSpacing = 4.0;      // between the starts of two automatic searches
+constexpr double kWantTail = 15.0;        // how long after wanted and score drop to 0 the look goes on
+constexpr double kWantQuietLog = 60.0;    // automatic searches that found nothing: one log line this often
+std::atomic<double> g_wantAt{-1e9};       // util::now() of the last wanted_state_get (any fiber)
+std::atomic<bool> g_wantPositive{false};  // that ask had wanted or score above 0
+std::atomic<int> g_wantTier{-1};          // the last answer published for the worker fiber (and a UI-fiber ask)
+std::atomic<uint32_t> g_wantFlags{0};
+double g_wantNextAuto = 0;                // earliest start of the next automatic search
+double g_wantPositiveUntil = 0;           // the tail after wanted and score were last above 0
+double g_wantQuietAt = 0;                 // earliest next log of automatic searches that found nothing
+int g_wantQuietCount = 0;                 // automatic searches that found nothing since that log
+bool g_searchAuto = false;                // the search out now was started by the watch
+
 bool busy() { return g_searching || g_retryAt > 0 || g_clearing; }
 
 // Drops the records that are gone or cleared. When the heat has ended (records known, none left) and it isn't the
@@ -265,7 +283,7 @@ void take(uintptr_t r) {
     if (g_clearing) clear(r);  // kept or not
 }
 
-void startSearch() {
+void startSearch(bool autoSearch = false) {
     if (g_stop) return;
     static const bool s_unloadHandler = util::onPluginUnload(&unloadNow);
     (void)s_unloadHandler;
@@ -277,6 +295,7 @@ void startSearch() {
         g_out.gen = o->gen = ++g_gen;
     }
     g_searching = true;
+    g_searchAuto = autoSearch;
     if (!launch(o)) {
         util::log("heat: the search thread didn't start");
         std::lock_guard<std::mutex> lk(g_mx);
@@ -331,9 +350,24 @@ void pump(double now) {
     for (uintptr_t r : got) take(r);
     if (!done) return;
     g_searching = false;
-    util::log("heat: searched %llu MB in memory in %.2f s (%llu MB not in memory left out): %d candidate(s), %d police record(s)",
-              (unsigned long long)(end.mem.searched >> 20), end.secs, (unsigned long long)(end.mem.left >> 20), end.mem.candidates,
-              end.records);
+    if (g_searchAuto && end.records == 0 && !g_clearing && !g_iconsReq && !g_again) {  // the watch looked and found nothing
+        // The same nothing every few seconds while an addon watches (and after the stars go): one line this often.
+        if (now >= g_wantQuietAt) {
+            if (g_wantQuietCount)
+                util::log("heat: watch: %d more search(es) found no police records", g_wantQuietCount + 1);
+            else
+                util::log("heat: watch: searched %llu MB in memory in %.2f s (%llu MB not in memory left out): 0 police records",
+                          (unsigned long long)(end.mem.searched >> 20), end.secs, (unsigned long long)(end.mem.left >> 20));
+            g_wantQuietCount = 0;
+            g_wantQuietAt = now + kWantQuietLog;
+        } else {
+            ++g_wantQuietCount;
+        }
+    } else {
+        util::log("heat: searched %llu MB in memory in %.2f s (%llu MB not in memory left out): %d candidate(s), %d police record(s)",
+                  (unsigned long long)(end.mem.searched >> 20), end.secs, (unsigned long long)(end.mem.left >> 20), end.mem.candidates,
+                  end.records);
+    }
     if (g_stop) return;
     if (g_again) {  // a request came during it: its records may be where this one had already been
         g_again = false;
@@ -362,6 +396,37 @@ void icons() {
     }
     g_iconsReq = true;
     startSearch();
+}
+
+// UI fiber: the wanted_state_get watch. Drops the records the game has ended, starts an automatic search when one is
+// due, and publishes the answer (the heat tier, or -1 with the looking flag while the records aren't known yet).
+// `asked`: this call is wanted_state_get's on the UI fiber, which stamps the watch with `positive` (wanted or score
+// above 0). tick calls it every frame without asking, which serves a worker job that asks and keeps the look going.
+void wantedTick(double now, bool asked, bool positive) {
+    if (asked) {
+        g_wantAt = now;
+        g_wantPositive = positive;
+    }
+    const bool watched = now - g_wantAt.load() < kWantWatch;
+    if (asked || watched) forgetGone();
+    if (watched && g_wantPositive) g_wantPositiveUntil = now + kWantTail;
+    pump(now);
+    if (watched && g_recs.empty() && !busy() && (g_wantPositive || now < g_wantPositiveUntil) && now >= g_wantNextAuto) {
+        g_wantNextAuto = now + kWantSpacing;
+        startSearch(true);  // on the search thread: the call never waits for it
+    }
+    int t = 0;
+    uint32_t f = 0;
+    if (g_recs.empty()) {
+        if (busy() || (watched && (g_wantPositive || now < g_wantPositiveUntil))) {
+            t = -1;
+            f = kHeatLooking;
+        }
+    } else {
+        for (const Rec& r : g_recs) t = std::max(t, level(r.at));  // live: 0 once the game ends the heat
+    }
+    g_wantTier = t;
+    g_wantFlags = f;
 }
 }  // namespace
 
@@ -413,8 +478,27 @@ bool* faceIcon() { return &g_faceIcon; }
 bool* carIcon() { return &g_carIcon; }
 void iconsChanged() { icons(); }
 
-void tick(double now) {  // UI fiber: the search's answers every frame; once a second, drops the records the game has ended
-    pump(now);
+int wantedHeat(int wanted, int score, uint32_t* flags) {
+    if (getGameVersion() != KEROSENE_GAME_BUILD) {  // no police records to read on this build: no look is started
+        if (flags) *flags = kHeatUnsupported;
+        return -1;
+    }
+    const bool positive = wanted > 0 || score > 0;
+    if (jobs::onWorker()) {  // a worker job: stamp the watch; the UI fiber (tick) does the reading and the searching
+        g_wantAt = util::now();
+        g_wantPositive = positive;
+    } else {
+        wantedTick(util::now(), true, positive);
+    }
+    const int t = g_wantTier.load();
+    uint32_t f = g_wantFlags.load();
+    if (t < 0) f |= kHeatLooking;  // nothing published yet (a worker job before the first tick): a look comes next
+    if (flags) *flags = f;
+    return t;
+}
+
+void tick(double now) {  // UI fiber: the search's answers every frame, the wanted_state_get watch; once a second, drops the records the game has ended
+    wantedTick(now, false, false);  // pumps the search first
     if (now < g_nextCheck || busy() || g_recs.empty()) return;
     g_nextCheck = now + 1.0;
     forgetGone();

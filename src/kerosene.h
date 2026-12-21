@@ -375,6 +375,13 @@ bool* faceIcon();
 bool* carIcon();
 void iconsChanged();
 void tick(double now);
+// World API wanted_state_get (fork ABI 1.11): the highest heat tier in the police records known now (0..6; -1 none
+// known yet or unsupported), *flags: kHeatLooking (a look is under way or scheduled) / kHeatUnsupported (not game
+// build 1.0.2.1). Any fiber, never waits: the UI fiber reads the records live, drops the ones the game ended and
+// keeps the look going while an addon asks (wanted, score: the wanted level and score the addon just read); a worker
+// job only stamps the watch and gets the last answer the UI fiber published (tick, every frame).
+const uint32_t kHeatLooking = 1u, kHeatUnsupported = 2u;
+int wantedHeat(int wanted, int score, uint32_t* flags);
 #if !(defined(_WIN32) && defined(_MSC_VER))
 void setTestMemory(const void* p, size_t n);  // simulator only: the memory the search goes through
 #endif

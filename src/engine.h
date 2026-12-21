@@ -48,6 +48,7 @@ namespace world {
 Handle player();                                    // the ped you control
 Handle playerVehicle();                             // the vehicle you're using, or none
 int wantedLevel();
+int wantedScore();                                 // LAW::GET_WANTED_SCORE (fault-guarded; ped first, index fallback)
 bool clearWanted();                                // CLEAR_PLAYER_WANTED_LEVEL (fault-guarded)
 bool playerShooting();
 Handle aimedEntity();                               // what you're free-aiming at right now (any entity)

@@ -7,12 +7,29 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 10 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 11 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
-**Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
+**Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`wanted_state_get`** (World API fork ABI minor 11; appended after `body_shape_copy_from_model`): `wanted_state_get(ctx, &state)`
+  fills the new `KeroWantedStateV1` (`size`, `wanted`, `score`, `heat`, `flags`): `wanted` is the wanted stars the game
+  shows now (`PLAYER::GET_PLAYER_WANTED_LEVEL`, the player ped asked first and the player index as fallback: white,
+  flashing, grey and hollow white wanted states), `score` is the law's wanted score (`LAW::GET_WANTED_SCORE`, asked the
+  same way: the backup signal while the stars are hollow white and the wanted level still reads 0) and `heat` is the
+  highest red heat tier in Kerosene's police records known now (0..6; 0 none known; -1 not known yet or not
+  supported). `flags` is `KEROSENE_WANTED_HEAT_LOOKING` (1) and `KEROSENE_WANTED_HEAT_UNSUPPORTED` (2). UI fiber or a
+  worker job, read-only, never waits; out contract as the other sized structs (`KEROSENE_NOT_ACTIVE` first with `out`
+  untouched, a null or short `out` returns `KEROSENE_BAD_ARG` untouched, otherwise `out` is zeroed with `size` set and
+  filled on `KEROSENE_OK`). While an addon keeps calling it, the heat subsystem looks for the police records on its
+  own: the existing low-priority resident-pages search on its thread, started at most every 4 s while `wanted` or
+  `score` is above 0 and for 15 s after they drop to 0, never on the caller's fiber, and it stops when nobody asks or
+  there is nothing to find. Once the records are known `heat` is read live on every call and drops to 0 when the game
+  ends the heat. Automatic searches that find no records are logged at most once a minute (Clear Heat, the icon
+  switches and their logs are unchanged). On a game build other than 1.0.2.1 `heat` is -1 with
+  `KEROSENE_WANTED_HEAT_UNSUPPORTED` and nothing is searched. `KEROSENE_ADDON_ABI_MINOR` is 11; existing fields and
+  their layout are untouched.
 - **Model catalog and `body_shape_copy_from_model`** (World API fork ABI minor 10; appended after `world_ped_limit`):
   `body_shape_model_count(ctx, filter, &count)` and `body_shape_model_info(ctx, filter, index, &info)` enumerate the
   Model Changer's ped catalog (`models::list(PEDS)`) deterministically: each model key once, key 0 skipped, rejected

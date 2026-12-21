@@ -1363,6 +1363,27 @@ int32_t KEROSENE_CALL api_wanted_clear(void* ctx) {
     return engine::world::clearWanted() ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
+// World API fork ABI 1.11: the player's wanted state (stars, law score, red heat stars), UI fiber or a worker job.
+// Never waits: the heat records are read live when known, otherwise heat is -1 while the watch looks for them.
+int32_t KEROSENE_CALL api_wanted_state_get(void* ctx, KeroWantedStateV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || (out->size && out->size < sizeof(KeroWantedStateV1))) return KEROSENE_BAD_ARG;
+    const int wanted = engine::world::wantedLevel();
+    const int score = engine::world::wantedScore();
+    uint32_t hf = 0;
+    const int heat = heat::wantedHeat(wanted, score, &hf);
+    KeroWantedStateV1 r{};
+    r.size = sizeof(KeroWantedStateV1);
+    r.wanted = wanted;
+    r.score = score;
+    r.heat = heat;
+    r.flags = (hf & heat::kHeatLooking ? KEROSENE_WANTED_HEAT_LOOKING : 0u) |
+              (hf & heat::kHeatUnsupported ? KEROSENE_WANTED_HEAT_UNSUPPORTED : 0u);
+    *out = r;
+    return KEROSENE_OK;
+}
+
 uint32_t KEROSENE_CALL api_peds_near(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap) {
     Addon* a = byContext(ctx);
     if (!a) return 0;
@@ -4491,6 +4512,7 @@ void fillApi(Addon& a) {
     t.body_shape_model_count = api_body_shape_model_count;
     t.body_shape_model_info = api_body_shape_model_info;
     t.body_shape_copy_from_model = api_body_shape_copy_from_model;
+    t.wanted_state_get = api_wanted_state_get;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

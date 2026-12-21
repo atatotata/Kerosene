@@ -11,11 +11,12 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.10, minor 10) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.11, minor 11) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
- * body_shape_model_info and body_shape_copy_from_model after world_ped_limit). Check KEROSENE_API_HAS(api, field)
+ * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
+ * body_shape_copy_from_model). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -30,7 +31,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 10u
+#define KEROSENE_ADDON_ABI_MINOR 11u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -215,6 +216,25 @@ typedef struct KeroWantedEventV1 {
     int32_t level;       /* stars now, 0 to 6 */
     int32_t was;         /* stars before */
 } KeroWantedEventV1;
+
+/* (fork ABI 1.11, minor 11) The player's wanted state, from wanted_state_get: the wanted stars, the law's wanted
+ * score and the red heat stars (Heat: the police know who you are and keep looking after the stars are gone).
+ *   wanted  PLAYER::GET_PLAYER_WANTED_LEVEL: the stars the game shows now (white, flashing, grey, hollow white
+ *           included), 0 none. The player ped is asked first, the player index as a fallback.
+ *   score   LAW::GET_WANTED_SCORE: the law's points against you now, 0 none. This can be above 0 while wanted is
+ *           still 0 (a crime reported, the suspect unknown, police on the way: hollow white stars, the state the
+ *           wanted level doesn't count yet), and while the stars are up.
+ *   heat    the highest red heat tier in the police records known now, 0..6 (up to 6; the game shows them in red
+ *           while the stars are on, solid, and as the heat drains, hollow); 0 none known; -1 heat is not known:
+ *           see flags.
+ *   flags   KEROSENE_WANTED_* below. */
+typedef struct KeroWantedStateV1 {
+    uint32_t size;
+    int32_t wanted;
+    int32_t score;
+    int32_t heat;
+    uint32_t flags;
+} KeroWantedStateV1;
 
 /* (ABI 1.3) KEROSENE_EVENT_NAMED: every string is UTF-8, NUL-terminated, valid only during the callback (copy what you
  * keep). json_get reads values out of the JSON. */
@@ -1499,6 +1519,23 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_OK no-op; failure log at most once per 2 s; no notification). Calling it again after moving closer to
      * an NPC of the model copies that NPC's current values. */
     int32_t(KEROSENE_CALL* body_shape_copy_from_model)(void* ctx, uint64_t model, float radius, KeroBodyCopyV1* out);
+
+    /* wanted_state_get (fork ABI 1.11, minor 11): appended after body_shape_copy_from_model. UI fiber or a worker job
+     * (no waits, never blocks; a worker job gets the last state the UI fiber read, at most a frame or two old).
+     * Returns the player's wanted state in KeroWantedStateV1: `wanted` (stars, PLAYER::GET_PLAYER_WANTED_LEVEL),
+     * `score` (LAW::GET_WANTED_SCORE), `heat` (the red heat stars from Kerosene's police records) and `flags`.
+     * Out contract as body_shape_copy_*: KEROSENE_NOT_ACTIVE is returned first, before out is read or written (out
+     * left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or at least
+     * sizeof(KeroWantedStateV1); a null or short out returns KEROSENE_BAD_ARG and is left untouched. From then on
+     * out is zeroed, out->size set to sizeof(KeroWantedStateV1) and all fields filled, returning KEROSENE_OK.
+     * Heat look on demand: while an addon keeps calling this, Kerosene looks for the police records on its own (the
+     * same low-priority search of the pages in memory as Clear Heat, on its own thread): every few seconds while
+     * wanted or score is above 0 and for a few seconds after they drop to 0 (the records appear as the stars turn
+     * red), and stops when the addon stops calling or there is nothing to find. The call itself never waits: while
+     * the records are not known yet heat is -1 with KEROSENE_WANTED_HEAT_LOOKING. Once the records are known heat is
+     * read live on every call (0 when the heat has ended). On a game build without heat support (not 1.0.2.1) heat
+     * is -1 with KEROSENE_WANTED_HEAT_UNSUPPORTED and no look is started. */
+    int32_t(KEROSENE_CALL* wanted_state_get)(void* ctx, KeroWantedStateV1* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
@@ -1536,6 +1573,14 @@ enum {
     KEROSENE_BODYCOPY_READY = 2,        /* the player is the story character now and can be copied onto */
     KEROSENE_BODYCOPY_ACTIVE = 4,       /* an exact body copy is stored for the story character */
     KEROSENE_BODYCOPY_EXACT = 8         /* ... and it is stored as exact absolute control targets */
+};
+
+/* Flags for KeroWantedStateV1.flags (fork ABI 1.11, minor 11). With neither set, heat is known (0..6).
+ * KEROSENE_WANTED_HEAT_LOOKING: the heat records are not known yet; a look is under way or comes next (heat -1).
+ * KEROSENE_WANTED_HEAT_UNSUPPORTED: heat is not available on this game build (heat -1; no look is started). */
+enum {
+    KEROSENE_WANTED_HEAT_LOOKING = 1,     /* looking for the police records now (heat is -1 until they're known) */
+    KEROSENE_WANTED_HEAT_UNSUPPORTED = 2  /* game build without heat support (heat is -1) */
 };
 
 
