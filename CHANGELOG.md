@@ -13,6 +13,11 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Added
 
+- **`item_give`** (World API ABI 1.4 in this fork, appended after `ped_ammo_set`): an addon can give `count` (1..99)
+  of a game item hash to your inventory through the same transaction as the Item Spawner, and it is marked found in
+  the game's collection. Worker-fiber only (`KEROSENE_NOT_IN_JOB` outside a `post_job` job); `KEROSENE_BAD_ARG` for
+  a count out of range or an unknown item, `KEROSENE_ERROR` when the game refused. The fork's ABI minor is now 4;
+  existing 1.2 and 1.3 fields keep their place in the table.
 - **`ped_ammo_get` / `ped_ammo_set`** (ABI 1.3, appended after `ped_release`): finite ammo for one of your peds,
   counted by Kerosene. No native on game 1.0.2.1 reads or sets a ped's rounds (the read is stale, the empty-all does
   nothing, the set-by-type ignores lower values, `SET_AMMO_IN_CLIP` crashes, #115), so `ped_ammo_set` with

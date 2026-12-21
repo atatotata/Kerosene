@@ -787,6 +787,7 @@ int heldCount(const Ped& p, uint32_t item);         // how many p holds (-1: not
 std::vector<std::pair<uint32_t, std::string>> findItems(const std::string& text, size_t most);  // by name: every word
 std::string scanLab();                              // lab items: the collection's answer for every item, your records
 std::string giveLab(uint32_t item, bool mark);      // lab igive HASH [mark]: worker fiber
+std::string giveNow(uint32_t item, int count, bool mark, bool* ok = nullptr);  // worker fiber: gives now and marks found; *ok = the game took it
 extern std::function<bool(uint32_t item, int count, std::string* why)> simGive;  // the simulator's give (no game task there)
 const int& testAmount();                            // the simulator: the Amount row's value
 }

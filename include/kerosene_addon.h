@@ -9,7 +9,7 @@
  * between addons, ViceHook plugins and Lua mods (emit_event, subscribe_named, json_get); and an ecosystem: addons that
  * need other addons (KEROSENE_ADDON_REQUIRES: started in order, held back with the reason when something is missing),
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
- * 1.2 in this fork also appends the World API after Kyuhl's fields (ABI minor 3): everything from player_pos down. Check
+ * This fork (ABI 1.4, minor 4) also appends the World API after Kyuhl's seven 1.2 fields: everything from player_pos down. Check
  * KEROSENE_API_HAS(api, field) before using it; upstream 0.12.1+ has a shorter table (minor 2) and the check is false.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
@@ -25,7 +25,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 3u
+#define KEROSENE_ADDON_ABI_MINOR 4u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -975,7 +975,7 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_OK, or KEROSENE_NOT_FOUND when it isn't installed (or Kerosene hasn't found it yet). */
     int32_t(KEROSENE_CALL* has_addon)(void* ctx, const char* requirement);
     int32_t(KEROSENE_CALL* addon_info)(void* ctx, const char* id, KeroAddonStatusV1* out);
-    /* ---- World API (ABI 1.3 in this fork): all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
+    /* ---- World API (ABI 1.4 in this fork): all take api->context first. Feature-detect each one with KEROSENE_API_HAS. ---- */
     /* World API spawn_ped (KeroVec3 form) is NOT here: upstream 1.2's spawn_ped (same name, different
      * signature) sits above; this fork's placement spawn is spawn_ped_placed below (null query = at the
      * query centre / player). Dropped in the 0.13.1 rebase; existing callers use spawn_ped_placed. */
@@ -1150,6 +1150,14 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_LIMIT when this addon already tracks 64 peds (nothing is changed), KEROSENE_WRONG_FIBER from the UI
      * fiber. Worker only. */
     int32_t(KEROSENE_CALL* ped_ammo_set)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags);
+
+    /* ---- Giving items (ABI 1.4) ---- */
+    /* Worker fiber (post_job) only. Gives `count` (1..99) of the game item `item` (its hash) to the player's
+     * inventory through the same transaction as the Item Spawner (items::giveNow) and marks it found in the game's
+     * collection. Returns KEROSENE_OK, KEROSENE_NOT_IN_JOB when called outside a worker job, KEROSENE_BAD_ARG for
+     * a count outside 1..99 or an unknown item, KEROSENE_ERROR if the game refused. Waits: post it, do not call it
+     * from the UI fiber or a tick. */
+    int32_t(KEROSENE_CALL* item_give)(void* ctx, uint32_t item, int32_t count);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
