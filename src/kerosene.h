@@ -1105,6 +1105,10 @@ struct CopyInfo {
 Result copyFromPed(const Ped& source, CopyInfo* out = nullptr, std::string* why = nullptr);
 // Copies the nearest living human ped (not you, your story character or a bodyguard) within radius (1..50 m).
 Result copyNearest(float radius, CopyInfo* out = nullptr, std::string* why = nullptr);
+// Copies the body controls of the nearest live human NPC ped of `model` within radius metres, without spawning
+// anything: radius 0 = default 50 m, else finite 1..100 m. Skips you, your hidden story character, bodyguards,
+// dead, dying and ragdolling peds; matching peds are tried nearest first and one without shared controls is skipped.
+Result copyFromModel(uint64_t model, float radius, CopyInfo* out = nullptr, std::string* why = nullptr);
 // Stored exact-copy state of the story character played now (or, transformed/loading, the base story ped when known).
 CopyInfo copyInfo();
 // Drops the exact-copy state for the story character played now (base restore follows on the next tick).

@@ -2630,6 +2630,10 @@ int storyTarget() {
     }
     return g_lastWho;
 }
+// Copy the body controls of the nearest live NPC ped of `model` within radius metres (fork ABI 1.10).
+// copyModelMax: the largest radius; radius 0 at the API means the default (50 m).
+constexpr float kModelRadiusDefault = 50.f, kModelRadiusMax = 100.f;
+constexpr int kModelScanPeds = 128;  // nearby peds scanned at most per call
 }  // namespace
 
 // Copy another living human ped's exact body-control values onto the story character played now (fork ABI 1.8).
@@ -2794,6 +2798,88 @@ Result copyNearest(float radius, CopyInfo* out, std::string* why) {
     return copyFromPed(best, out, why);
 }
 
+// Copy the exact body controls of the nearest live human NPC ped of `model` within radius metres onto the story
+// character played now (fork ABI 1.10). Nothing is spawned: the source is a live NPC of that model already nearby
+// (not you, your hidden story character or a bodyguard, alive, not ragdolling). radius 0 = default 50 m, else finite
+// 1..100. Matching peds are tried nearest first through copyFromPed; one with no shared controls / no store is
+// skipped for the next matching ped. Error when none is nearby or none has body controls this character has.
+Result copyFromModel(uint64_t model, float radius, CopyInfo* out, std::string* why) {
+    if (out) *out = CopyInfo{};
+    if (why) why->clear();
+    if (radius == 0.f) radius = kModelRadiusDefault;
+    if (!std::isfinite(radius) || radius < 1.f || radius > kModelRadiusMax) {
+        if (why) *why = "radius must be 0 (default 50 m) or between 1 and 100 m";
+        return Result::BadArg;
+    }
+    if (!model) {
+        if (why) *why = "a ped model key is needed";
+        return Result::BadArg;
+    }
+    int who = -1;
+    const Result tr = copyTarget(&who, why);
+    if (tr != Result::Ok) return tr;
+    if (!game::modelIsPed(model)) {
+        if (why) *why = "that model isn't a ped model in this game build";
+        return Result::Unsupported;
+    }
+    if (g_coreFault.load()) {
+        if (why) *why = "a body-shape call faulted (ViceHook.log)";
+        return Result::Error;
+    }
+    const Ped me = game::me(), original = game::basePed();
+    const Vector3 c = game::coords(me);
+    std::vector<std::pair<float, Ped>> cand;
+    for (const Ped& p : game::nearbyPeds(radius, kModelScanPeds)) {
+        if (p == me || p == original) continue;
+        if (!game::exists(p) || !game::isPed(p)) continue;
+        if (bodyguards::isBodyguard(p)) continue;
+        if (game::modelOf(p) != model) continue;
+        if (guardedDead(p) || guardedRagdoll(p) || !guardedHuman(p)) continue;
+        if (g_coreFault.load()) {
+            if (why) *why = "a body-shape call faulted (ViceHook.log)";
+            return Result::Error;
+        }
+        cand.push_back({game::dist(c, game::coords(p)), p});
+    }
+    const std::string label = peds::nameOf(model).substr(0, kCopyLabelMax);
+    if (cand.empty()) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "copy model %s (model %016llX): no live human NPC within %.1f m", label.c_str(),
+                 (unsigned long long)model, double(radius));
+        copyLog(2, msg);
+        if (why) *why = "no live NPC with that model nearby";
+        return Result::Error;
+    }
+    std::sort(cand.begin(), cand.end(), [](const std::pair<float, Ped>& a, const std::pair<float, Ped>& b) { return a.first < b.first; });
+    std::string lastWhy;
+    for (const auto& q : cand) {
+        CopyInfo ci;
+        std::string w;
+        const Result r = copyFromPed(q.second, &ci, &w);
+        if (r == Result::Ok && ci.copied > 0) {
+            if (out) *out = ci;
+            return Result::Ok;
+        }
+        if (r == Result::Unsupported) {  // the target stopped qualifying (copyFromPed rechecks it): stop here
+            if (why) *why = w;
+            return r;
+        }
+        if (g_coreFault.load()) {
+            if (why) *why = "a body-shape call faulted (ViceHook.log)";
+            return Result::Error;
+        }
+        lastWhy = w;
+    }
+    {
+        char msg[320];
+        snprintf(msg, sizeof msg, "copy model %s (model %016llX): %zu nearby, none had body controls to copy (%s)",
+                 label.c_str(), (unsigned long long)model, cand.size(), lastWhy.c_str());
+        copyLog(1, msg);
+    }
+    if (why) *why = "no nearby " + label + " ped had body controls this character has";
+    return Result::Error;
+}
+
 // Stored-copy state for the story character a copy belongs to; needs no live target (works while dead, loading,
 // transformed, faded or switching) and changes nothing.
 CopyInfo copyInfo() {
@@ -2848,6 +2934,13 @@ Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
     return Result::Unsupported;
 }
 Result copyNearest(float radius, CopyInfo* out, std::string* why) {
+    (void)radius;
+    if (out) *out = CopyInfo{};
+    if (why) *why = "needs game build 1.0.2.1";
+    return Result::Unsupported;
+}
+Result copyFromModel(uint64_t model, float radius, CopyInfo* out, std::string* why) {
+    (void)model;
     (void)radius;
     if (out) *out = CopyInfo{};
     if (why) *why = "needs game build 1.0.2.1";

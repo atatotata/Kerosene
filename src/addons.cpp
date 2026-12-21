@@ -19,6 +19,7 @@ extern bool g_unloaded;  // main.cpp: Unload Kerosene was used (nothing new is s
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <string_view>
 
 extern HMODULE g_module;  // main.cpp: Kerosene.asi, for ViceHook's event bus
@@ -2522,6 +2523,8 @@ int32_t KEROSENE_CALL api_body_shape_reset(void* ctx, int32_t all) {
 }
 
 // Exact body copy for the story character (fork ABI 1.8, minor 8): bodyshape.cpp does the work; UI fiber.
+// Also the fork ABI 1.10 (minor 10) model-catalog entry points below (body_shape_model_count, body_shape_model_info,
+// body_shape_copy_from_model) use the same out contract and bodyshape::copyFromModel.
 // Output buffers: KEROSENE_NOT_ACTIVE (addon not running) is returned first, before out is read or written: out
 // is left untouched, even when it is null or stale. Otherwise a copy call that gets a non-null out with out->size
 // 0 or at least sizeof(KeroBodyCopyV1) leaves it a valid, zeroed KeroBodyCopyV1 (size set) on every other return,
@@ -2606,6 +2609,98 @@ int32_t KEROSENE_CALL api_body_shape_copy_clear(void* ctx) {
 int32_t KEROSENE_CALL api_world_ped_limit(void* ctx) {
     if (!byContext(ctx)) return 0;
     return worldPedCapSize();
+}
+
+// ---- Model catalog body copy (World API fork ABI minor 10) -----------------------------------------------------
+// The Model Changer's ped catalog with what each model's body copy state is. Read live from models::list(PEDS):
+// key 0 skipped, duplicate keys listed once (first occurrence wins), rejected models (state < 0) never listed;
+// filter null/empty = all, else case-insensitive substring of internal name, display label (peds::nameOf) or
+// category; order: lowercased internal name, then lowercased label, then key.
+namespace {
+struct BodyModelRow {
+    uint64_t model = 0;
+    int32_t state = 0;
+    std::string name, label, category;
+};
+std::vector<BodyModelRow> bodyModelRows(const char* filter) {
+    const std::string f = filter ? util::lower(std::string(filter)) : std::string();
+    std::vector<BodyModelRow> rows;
+    std::set<uint64_t> seen;
+    for (const models::Model& m : models::list(models::PEDS)) {
+        if (!m.key || m.state < 0) continue;
+        if (!seen.insert(m.key).second) continue;
+        BodyModelRow r;
+        r.model = m.key;
+        r.state = int32_t(m.state);
+        r.name = m.name;
+        r.category = m.category;
+        r.label = peds::nameOf(m.key);
+        if (!f.empty() && util::lower(r.name).find(f) == std::string::npos &&
+            util::lower(r.label).find(f) == std::string::npos && util::lower(r.category).find(f) == std::string::npos)
+            continue;
+        rows.push_back(std::move(r));
+    }
+    std::sort(rows.begin(), rows.end(), [](const BodyModelRow& a, const BodyModelRow& b) {
+        const std::string an = util::lower(a.name), bn = util::lower(b.name);
+        if (an != bn) return an < bn;
+        const std::string al = util::lower(a.label), bl = util::lower(b.label);
+        if (al != bl) return al < bl;
+        return a.model < b.model;
+    });
+    return rows;
+}
+// Copy src into dst (cap bytes, NUL-terminated), cut at a UTF-8 character boundary when it doesn't fit.
+void copyTextUtf8(char* dst, size_t cap, const std::string& src) {
+    if (!cap) return;
+    size_t n = src.size() < cap - 1 ? src.size() : cap - 1;
+    while (n > 0 && n < src.size() && (static_cast<unsigned char>(src[n]) & 0xC0) == 0x80) --n;
+    memcpy(dst, src.data(), n);
+    dst[n] = 0;
+}
+}  // namespace
+
+int32_t KEROSENE_CALL api_body_shape_model_count(void* ctx, const char* filter, uint32_t* out_count) {
+    if (!byContext(ctx)) return KEROSENE_NOT_ACTIVE;  // before out_count is touched
+    if (!out_count) return KEROSENE_BAD_ARG;          // left untouched
+    *out_count = uint32_t(bodyModelRows(filter).size());
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_body_shape_model_info(void* ctx, const char* filter, int32_t index, KeroBodyModelInfoV1* out) {
+    if (!byContext(ctx)) return KEROSENE_NOT_ACTIVE;  // before out is touched
+    if (!out || (out->size && out->size < sizeof(KeroBodyModelInfoV1))) return KEROSENE_BAD_ARG;  // left untouched
+    const std::vector<BodyModelRow> rows = bodyModelRows(filter);
+    KeroBodyModelInfoV1 r{};
+    r.size = sizeof(r);
+    r.index = index >= 0 ? uint32_t(index) : 0u;
+    r.total = uint32_t(rows.size());
+    if (index < 0 || size_t(index) >= rows.size()) {
+        *out = r;  // size / index / total filled, the rest zero
+        return KEROSENE_BAD_ARG;
+    }
+    const BodyModelRow& row = rows[size_t(index)];
+    r.model = row.model;
+    r.state = row.state;
+    copyTextUtf8(r.name, sizeof r.name, row.name);
+    copyTextUtf8(r.label, sizeof r.label, row.label);
+    copyTextUtf8(r.category, sizeof r.category, row.category);
+    *out = r;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_body_shape_copy_from_model(void* ctx, uint64_t model, float radius, KeroBodyCopyV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;  // before out is touched: it is left untouched (it may be stale)
+    if (!copyOutOk(out)) return KEROSENE_BAD_ARG;  // out is left untouched
+    *out = copyProto(bodyshape::CopyInfo{});
+    if (!model) return KEROSENE_BAD_ARG;
+    if (radius != 0.f && (!std::isfinite(radius) || radius < 1.f || radius > 100.f)) return KEROSENE_BAD_ARG;
+    bodyshape::CopyInfo ci;
+    std::string why;
+    const int32_t rc = bodyShapeCode(bodyshape::copyFromModel(model, radius, &ci, &why));
+    if (rc != KEROSENE_OK) copyErrLog(3, *a, "body_shape_copy_from_model", rc, why);
+    *out = copyProto(ci);
+    return rc;
 }
 
 int32_t KEROSENE_CALL api_takeover_info(void* ctx, KeroTakeoverInfoV1* out) {
@@ -4393,6 +4488,9 @@ void fillApi(Addon& a) {
     t.body_shape_copy_info = api_body_shape_copy_info;
     t.body_shape_copy_clear = api_body_shape_copy_clear;
     t.world_ped_limit = api_world_ped_limit;
+    t.body_shape_model_count = api_body_shape_model_count;
+    t.body_shape_model_info = api_body_shape_model_info;
+    t.body_shape_copy_from_model = api_body_shape_copy_from_model;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

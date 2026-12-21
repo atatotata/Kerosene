@@ -7,12 +7,33 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 9 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 10 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
-**Exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
+**Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **Model catalog and `body_shape_copy_from_model`** (World API fork ABI minor 10; appended after `world_ped_limit`):
+  `body_shape_model_count(ctx, filter, &count)` and `body_shape_model_info(ctx, filter, index, &info)` enumerate the
+  Model Changer's ped catalog (`models::list(PEDS)`) deterministically: each model key once, key 0 skipped, rejected
+  models (`state -1`) never listed, ordered by lowercased internal name then label then key; `filter` null/empty is
+  all, otherwise a case-insensitive substring of internal name, display label (`peds::nameOf`) or category. New
+  `KeroBodyModelInfoV1` (`size`, `index`, `total`, `reserved`, `model`, `state` 1 accepted / 0 unchecked, `name[64]`,
+  `label[96]`, `category[64]`, text cut at a UTF-8 boundary). `body_shape_model_count` returns `KEROSENE_NOT_ACTIVE`
+  before touching `out_count`, `KEROSENE_BAD_ARG` untouched for null `out_count`; `body_shape_model_info` returns
+  `KEROSENE_NOT_ACTIVE` before touching `out`, leaves a null/short `out` untouched with `KEROSENE_BAD_ARG`, and
+  otherwise always writes a valid zeroed `KeroBodyModelInfoV1` with `size`, `index` and `total` filled (index out of
+  range: `KEROSENE_BAD_ARG`). `body_shape_copy_from_model(ctx, model, radius, out)` is a UI-fiber call (no waits,
+  nothing spawned) that copies onto the story character played now (Jason/Lucia only) the live absolute
+  body-control values of the **nearest live human NPC of that model already within `radius` metres** (0 = default
+  50 m, else finite 1..100 m; model 0 or bad radius `KEROSENE_BAD_ARG`), skipping the player, hidden story ped,
+  bodyguards, dead, dying, ragdolling and non-human peds; matching peds are tried nearest first through the same
+  core copy as `body_shape_copy_from_ped` and one without shared controls is skipped for the next, returning
+  `KEROSENE_ERROR` when none is nearby or none has controls the character has, `KEROSENE_UNSUPPORTED` when the
+  runtime is unavailable, the model isn't a ped model in this build or the player isn't the story character. The
+  `KeroBodyCopyV1` out contract (NOT_ACTIVE untouched, valid out zeroed on later returns, success filled with
+  `source_model` = model and `source_label` = `peds::nameOf(model)`), throttling, no-op polling and storage match
+  the other copy calls. `KEROSENE_ADDON_ABI_MINOR` is now `10u`; `docs/ADDONS.md` describes the calls.
 - **Configurable per-addon World API ped cap; `world_ped_limit(ctx)` getter** (World API fork ABI minor 9; appended
   after `body_shape_copy_clear`): the hard-coded 48 owned-ped cap is now the setting `addon_max_world_peds` (default
   48, clamped 8..512) in **Settings > Advanced > Addon Settings > Limits > Max World Peds**, saved in `settings.ini`

@@ -1468,15 +1468,17 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.9 in this fork)
+### World API (ABI 1.10 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 9: the World API tail starts at minor 6 (everything from `player_pos` through
+The current fork ABI is minor 10: the World API tail starts at minor 6 (everything from `player_pos` through
 `world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, the minor-8 exact body copy
 calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
-appended after `takeover_resume_now`, and the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+appended after `takeover_resume_now`, the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`, and the
+minor-10 model-catalog body copy calls (`body_shape_model_count`, `body_shape_model_info`,
+`body_shape_copy_from_model`) are appended after `world_ped_limit`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1530,12 +1532,54 @@ Kerosene.
 | `body_shape_copy_info(&info)` | UI | the story character's stored exact body copy (flags, copied count, source model/label): `KeroBodyCopyV1` |
 | `body_shape_copy_clear()` | UI | drop the story character's exact body copy and its source; their own body goes back |
 | `world_ped_limit()` | UI or worker | the active per-addon owned-ped cap (default 48, configurable 8..512); 0 when `ctx` isn't an active addon |
+| `body_shape_model_count(filter, &count)` | UI or worker | how many Model Changer ped catalog entries match `filter` (null/empty: all; rejected and duplicate models excluded) |
+| `body_shape_model_info(filter, index, &info)` | UI or worker | one catalog entry: model key, state, name, label, category, index and filtered total (`KeroBodyModelInfoV1`) |
+| `body_shape_copy_from_model(model, radius, &info)` | UI | copy the absolute body controls of the nearest live NPC of that catalog model within `radius` m (0 = 50 m) onto the story character (`KeroBodyCopyV1`) |
 
 `world_ped_limit()` takes no out pointer and never waits (`KEROSENE_OK`-style codes are not used: it returns the
 cap itself, 8..512, default 48, or 0 when `ctx` isn't an active addon). It reports the value set in
 Settings > Advanced > Addon Settings > Limits > Max World Peds (`addon_max_world_peds`): how many peds one addon
 may own at once through the World API (spawned peds, vehicle, boat and air crews, and adopted peds). Over the cap
 the calls return `KEROSENE_LIMIT`.
+
+**Model catalog body copy (fork ABI minor 10).** `body_shape_model_count`, `body_shape_model_info` and
+`body_shape_copy_from_model` (appended after `world_ped_limit`) let an addon show the Model Changer's ped catalog
+and copy one chosen model's body controls onto the story character. The catalog is `models::list(PEDS)` read live
+(`peds.txt`, its built-in copy and ped lines active addons added): key 0 is skipped, each model key is listed once
+(first occurrence wins), and models the game rejected (`state -1`) are never enumerated; order is deterministic,
+lowercased internal name, then lowercased label, then model key. `filter` is null or empty for every model,
+otherwise a case-insensitive substring matched against the internal model name, its display label (`peds::nameOf`)
+and its category. `KeroBodyModelInfoV1` carries `size`, `index` (0-based place in the filtered list), `total` (how
+many entries the filter matches), `reserved` (0), `model`, `state` (1 the game accepts the model, 0 not checked
+yet), `name[64]` (internal name), `label[96]` (display name, the game language's when one exists) and `category[64]`;
+text that doesn't fit is cut at a UTF-8 character boundary and NUL-terminated. These two calls are UI-fiber (also
+fine from a worker job) and read-only: `body_shape_model_count(filter, &count)` returns `KEROSENE_NOT_ACTIVE` before
+`out_count` is read or written, `KEROSENE_BAD_ARG` (untouched) for a null `out_count`, else `KEROSENE_OK` with the
+count; `body_shape_model_info(filter, index, &out)` returns `KEROSENE_NOT_ACTIVE` before `out` is touched, leaves a
+null or short `out` untouched with `KEROSENE_BAD_ARG`, and otherwise writes a valid zeroed `KeroBodyModelInfoV1`
+with `size`, `index` and `total` filled on every later return: `KEROSENE_BAD_ARG` when `index` is outside
+`0..total-1`, else `KEROSENE_OK` with `model`, `state`, `name`, `label` and `category`.
+
+`body_shape_copy_from_model(model, radius, out)` is a UI-fiber call (like `body_shape_copy_from_ped`, no waits; no
+helper ped is spawned) that copies onto the story character played now (Jason or Lucia only) the absolute
+body-control values of the **nearest live NPC of that catalog model already standing within `radius` metres** of
+the player: `radius` 0 means the default 50 m, otherwise it must be finite and 1..100 m (`KEROSENE_BAD_ARG`), and
+model 0 is `KEROSENE_BAD_ARG`. Candidates come from `game::nearbyPeds` (at most 128 scanned): only peds whose model
+is `model`, excluding you, your hidden story character, bodyguards, dead or dying peds, ragdolling peds and
+non-human peds. Matching peds are tried nearest first through the same core copy as `body_shape_copy_from_ped`; a
+matching ped with no body-control store or no control the character's store also has is skipped and the next
+matching ped is tried; the first success wins and fills `KeroBodyCopyV1` (`copied` > 0, `clamped`, `skipped`,
+`source_model` = the chosen model key, `source_label` = `peds::nameOf(model)`). `KEROSENE_ERROR` when no live human
+NPC of that model is within `radius` ("no live NPC with that model nearby") or none had body controls this
+character also has; `KEROSENE_UNSUPPORTED` when the body-shape runtime isn't available, the model key isn't a ped
+model in this game build, or the player isn't the story character now (transformed, loading, switching,
+cutscene-faded, dead); throttling, identical-copy no-ops, failure log rate limiting and the storage/persistence
+are exactly those of `body_shape_copy_from_ped`. The values copied are that live NPC's current raw control values
+at the moment of the call (not a fresh model's defaults or rest pose), so an animation moving those controls is
+copied as seen; an animal or other model without usable body controls fails with `KEROSENE_UNSUPPORTED` (not a ped
+model) or `KEROSENE_ERROR` (no shared controls). Output buffer contract is the same as the other copy calls:
+`KEROSENE_NOT_ACTIVE` first with `out` untouched, `KEROSENE_BAD_ARG` untouched for a null or short `out`, otherwise
+a valid zeroed `KeroBodyCopyV1` (size set) on every return, filled on `KEROSENE_OK`.
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1911,4 +1955,5 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.3 + fork minor 7 | 0.14.2-alpha fork | Appended after `world_timers_reset`: `body_shape_info`, `body_shape_control`, `body_shape_set`, `body_shape_reset`, `takeover_info`, `takeover_remember`, `takeover_forget`, `takeover_set_auto`, `takeover_resume_now` |
 | 1.3 + fork minor 8 | 0.14.2-alpha fork | Appended after `takeover_resume_now`: `body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear` (exact body copy onto the story character; `KeroBodyCopyV1`, `KEROSENE_BODYCOPY_*`) |
 | 1.3 + fork minor 9 | 0.14.2-alpha fork | Appended after `body_shape_copy_clear`: `world_ped_limit` (the active per-addon owned-ped cap; default 48, configurable 8..512 in Addon Settings > Limits > Max World Peds; `KEROSENE_WORLD_PEDS_MIN`/`_MAX`/`_DEFAULT`) |
+| 1.3 + fork minor 10 | 0.14.2-alpha fork | Appended after `world_ped_limit`: `body_shape_model_count`, `body_shape_model_info`, `body_shape_copy_from_model` (Model Changer ped catalog with body-copy state and exact body copy from the nearest live NPC of a chosen model; `KeroBodyModelInfoV1`) |
 

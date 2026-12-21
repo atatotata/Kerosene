@@ -11,10 +11,11 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.9, minor 9) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.10, minor 10) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
- * body_shape_copy_clear). Check KEROSENE_API_HAS(api, field)
+ * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
+ * body_shape_model_info and body_shape_copy_from_model after world_ped_limit). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -29,7 +30,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 9u
+#define KEROSENE_ADDON_ABI_MINOR 10u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -740,6 +741,27 @@ typedef struct KeroBodyCopyV1 {
     char source_label[64];
 } KeroBodyCopyV1;
 
+/* One Model Changer ped catalog entry and its body-copy state (World API fork ABI 1.10, minor 10): filled by
+ * body_shape_model_info. size is sizeof(KeroBodyModelInfoV1); index is the entry's 0-based place in the filtered
+ * catalog list and total how many entries the filter matches (the same number body_shape_model_count returns; both
+ * are filled on every return once out is valid, even when index is out of range). model is the ped model key (never
+ * 0; each key is listed once). state is 1 when the game accepts the model, 0 when the catalog hasn't checked it yet
+ * (-1 rejected exists in the catalog's own state but rejected models are never enumerated: a listed entry is 0 or 1).
+ * name is the catalog's internal model name (e.g. "a_m_m_beach_00"), label its display name (peds::nameOf: the
+ * game language's name when there is one, else the catalog's), category its Model Changer category (e.g. "Ambient
+ * Male", "Addon: ..."). Text is cut to fit its array (UTF-8 character boundaries kept) and always NUL-terminated. */
+typedef struct KeroBodyModelInfoV1 {
+    uint32_t size;
+    uint32_t index;
+    uint32_t total;
+    uint32_t reserved;
+    uint64_t model;
+    int32_t state;
+    char name[64];
+    char label[96];
+    char category[64];
+} KeroBodyModelInfoV1;
+
 /* True when this Kerosene's table has the field (newer fields are missing on an older Kerosene). */
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
@@ -1421,6 +1443,62 @@ typedef struct KeroseneApiV1 {
      * adopted peds (KEROSENE_LIMIT over it). Callable from the UI fiber or a worker job; no out pointer, never waits,
      * never returns KEROSENE_LIMIT. Check KEROSENE_API_HAS(api, world_ped_limit) first. */
     int32_t(KEROSENE_CALL* world_ped_limit)(void* ctx);
+
+    /* ---- Model catalog body copy (fork ABI 1.10, minor 10): appended after world_ped_limit. ----
+     * The Model Changer's ped catalog (models::list(PEDS): Kerosene\peds.txt, its built-in copy, and active addons'
+     * added ped lines) with a body copy onto the story character from a live nearby NPC of a chosen model.
+     * Catalog semantics for body_shape_model_count and body_shape_model_info: entries are the catalog's ped models in
+     * a deterministic order: lowercased internal name, then lowercased label, then model key. Each model key is
+     * listed once (first occurrence wins), key 0 is skipped and models the game rejected (state -1) are never
+     * enumerated. filter is a null-terminated UTF-8 string: null or empty matches every model; otherwise it matches
+     * (case-insensitive substring, ASCII case folding) against the internal model name, the display label
+     * (peds::nameOf) and the category. The list is read live from the catalog on each call (a model check the game
+     * accepts or rejects while the catalog is validated changes what is listed).
+     *
+     * body_shape_model_count: UI fiber (also fine from a worker job; no waits). KEROSENE_NOT_ACTIVE when the addon is
+     * not running, checked before out_count is read or written (out_count left untouched, even null). A null
+     * out_count is KEROSENE_BAD_ARG and untouched. Otherwise *out_count is set to the number of entries the filter
+     * matches and KEROSENE_OK is returned. */
+    int32_t(KEROSENE_CALL* body_shape_model_count)(void* ctx, const char* filter, uint32_t* out_count);
+
+    /* body_shape_model_info: UI fiber (also fine from a worker job; no waits). Fills out with entry `index`
+     * (0-based, in the filter's order) of the catalog list. KEROSENE_NOT_ACTIVE is returned first, before out is
+     * read or written (out left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or
+     * at least sizeof(KeroBodyModelInfoV1); a null or short out returns KEROSENE_BAD_ARG and is left untouched.
+     * From then on out is always a valid zeroed KeroBodyModelInfoV1 with out->size set and out->total (the filter's
+     * match count) and out->index filled: an index outside 0..total-1 returns KEROSENE_BAD_ARG (model 0, state 0,
+     * empty text). A valid index fills out->model, out->state, out->name, out->label and out->category and returns
+     * KEROSENE_OK. */
+    int32_t(KEROSENE_CALL* body_shape_model_info)(void* ctx, const char* filter, int32_t index, KeroBodyModelInfoV1* out);
+
+    /* body_shape_copy_from_model: UI fiber (like body_shape_copy_from_ped / _nearest; no waits, no hidden ped is
+     * spawned). Copies the absolute body-control values of the nearest live human NPC ped of model `model` within
+     * radius metres onto the story character played now (Jason or Lucia only), exactly as body_shape_copy_from_ped
+     * copies a given ped: a fresh look at that NPC's live body-control store at the moment of the call (not default
+     * or rest-pose values), clamped -0.5..1.5, controls the character's store lacks skipped, the character's own base
+     * and size kept, stored in bodyshape.ini as that character's exact copy (source_model = model, source_label =
+     * peds::nameOf(model)), replacing its body sliders. Only NPCs already standing nearby are used: you, your hidden
+     * story character, bodyguards, dead or dying peds, ragdolling peds and non-human peds are not candidates.
+     * radius 0 means the default 50 m; otherwise it must be finite and 1..100 m.
+     * Output buffer: same contract as the other copy calls: KEROSENE_NOT_ACTIVE is returned first, before out is
+     * read or written (out left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or
+     * at least sizeof(KeroBodyCopyV1) (a null or short out returns KEROSENE_BAD_ARG untouched); from then on out is
+     * a valid zeroed KeroBodyCopyV1 (size = sizeof) on every return, filled on KEROSENE_OK.
+     * Return codes:
+     *  - KEROSENE_OK: copied (out filled: flags, copied > 0, clamped, skipped, source_model, source_label);
+     *  - KEROSENE_NOT_ACTIVE: the addon is not running (checked before out is read or written);
+     *  - KEROSENE_BAD_ARG: a null/short out, model 0, or radius not 0 and not finite 1..100;
+     *  - KEROSENE_UNSUPPORTED: the body-shape runtime isn't available on this game build, the model key isn't a ped
+     *    model in this build, or the player isn't the story character right now (transformed model, loading,
+     *    switching, cutscene-faded, dead);
+     *  - KEROSENE_ERROR: no live human NPC of that model is within radius, no such NPC has body controls this story
+     *    character also has (each matching ped, nearest first, is tried and one without a shared control / store is
+     *    skipped for the next), a body-shape call faulted, or a changed copy arrived within 0.25 s of the last
+     *    changed one (throttled, same as the other copy calls).
+     * Polling and failure logs behave like body_shape_copy_from_ped (an identical copy already stored is a
+     * KEROSENE_OK no-op; failure log at most once per 2 s; no notification). Calling it again after moving closer to
+     * an NPC of the model copies that NPC's current values. */
+    int32_t(KEROSENE_CALL* body_shape_copy_from_model)(void* ctx, uint64_t model, float radius, KeroBodyCopyV1* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
