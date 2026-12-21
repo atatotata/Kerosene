@@ -164,6 +164,10 @@ void restoreOriginal() {
                 if (why.empty()) why = i18n::tr("the game didn't hand control back");
                 return util::notify(i18n::tr("Couldn't switch back yet: %s. Press it again in a moment (ViceHook.log has each step)").c_str(), why.c_str());
             }
+            // 0.14.2 (World API 1.7): the explicit Restore Original Character forgets a remembered takeover (and its
+            // Auto-Resume). The game's own restores (Phone Guard, death, Failsafe) go through game::restoreOriginal
+            // too and do NOT clear it.
+            wardrobe::takeoverOnRestore("Restore Original Character");
         }
         std::string who;
         const int off = look ? wearlook::takeOff(&who) : 0;

@@ -293,6 +293,7 @@ void uiMain() {
             PERF("selftest::tick", selftest::tick(now));
             PERF("lab::tick", lab::tick(now));
             PERF("bodyshape::tick", bodyshape::tick(now));
+            PERF("wardrobe::takeoverTick", wardrobe::takeoverTick(now));  // Remembered takeover: Auto-Resume after a load (World API 1.7)
             PERF("addons::tick", addons::tick(now, dt));
             PERF("npc::drawHud", npc::drawHud());
             PERF("freecam::drawHud", freecam::drawHud());

@@ -1468,12 +1468,14 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.6 in this fork)
+### World API (ABI 1.7 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
-Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork
-(ABI minor 6); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
+The current fork ABI is minor 7: the World API tail starts at minor 6 (everything from `player_pos` through
+`world_timers_reset`) and the minor-7 Body Shape and Remembered Takeover calls are appended at the end of the table
+below. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1513,6 +1515,15 @@ Kerosene.
 | `ped_ammo_set(ped, weapon, total, flags)` | worker | track your ped with `total` rounds for `weapon` (0 = in hand), replacing any earlier entry for it: `KEROSENE_AMMO_FINITE` counts them down, `KEROSENE_AMMO_STRIP_WHEN_EMPTY` removes the gun at 0; without FINITE the ped is untracked, no weapon needed (64 tracked peds per addon) |
 | `item_give(item, count)` | worker | give `count` (1..99) of a game item hash to your inventory through the Item Spawner's transaction and mark it found in the game's collection; `KEROSENE_BAD_ARG` for an unknown item or count out of range, `KEROSENE_ERROR` if the game refused |
 | `world_timers_reset(mask)` | worker | reset open-world cooldown timers: `1` gang hideouts, `2` vehicle fences (sale cooldown + daily cap), `4` vendor restock, `8` all; returns the number reset (0 or more) or a negated `KEROSENE_*` on error; `-KEROSENE_ERROR` until the timer map exists for this build |
+| `body_shape_info(&info)` | UI | the player's non-story model, its Body Shape profile and whether the ped has body controls: `KeroBodyShapeInfoV1` |
+| `body_shape_control(index, &ctl)` | UI | one of the 35 body controls: id, group, kind, label, range, `present`, the profile's percent value (`KeroBodyControlV1`) |
+| `body_shape_set(index, percent)` | UI | set and save the current non-story model's profile value (clamped; all zero drops the profile) |
+| `body_shape_reset(all)` | UI | clear the current model's profile (`all` 0) or every model's (`all` 1); story-body settings are not touched |
+| `takeover_info(&info)` | UI | the remembered Model Changer takeover (model, label, pieces, Auto-Resume): `KeroTakeoverInfoV1` |
+| `takeover_remember()` | worker | remember the player's current non-story model and exact outfit in `takeover.ini` (captures the outfit: post it) |
+| `takeover_forget()` | UI | forget the remembered model and outfit (Auto-Resume setting kept) |
+| `takeover_set_auto(on)` | UI | turn Auto-Resume (0/1) on or off; it applies from the next save load |
+| `takeover_resume_now()` | UI | queue a worker job that brings the remembered model and outfit back now |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1566,6 +1577,54 @@ from the UI fiber or a tick): post it. **Not mapped yet:** no timer address has 
 (`1794606036`), so `src\worldtimers.cpp` has an empty timer table, logs one throttled `worldtimers:` line per second,
 touches nothing and returns `-KEROSENE_ERROR` for every mask. A live-session discovery pass fills the table; the
 addon side (`kerosene-worldtimers`) already calls it and reports "not available" until then.
+
+**Body Shape for non-story models (fork ABI minor 7).** Body Shape (Wardrobe > Body Shape) keeps working on Jason and
+Lucia only; for the other human ped models the player can become through Model Changer > Become Them, `body_shape_*`
+(four calls appended after `world_timers_reset`) keeps a per-model profile of the 35 body controls (`kControls` in
+`src\bodyshape.cpp`: no face, fit, bounce, size or standing, and no pose hooks). Profiles live in `bodyshape.ini`
+under `model.<16-hex model key>.name` and `model.<16-hex model key>.body.<control key>` (a distinct key scheme that
+never collides with `jason.*` / `lucia.*`; zero or absent means no profile and nothing is written). When the player is
+a transformed non-story human ped (`PED::IS_PED_HUMAN`, not an animal model, not a lead model) with a non-zero
+profile, the ped's own body values are read fresh from its body-control store before the first write and only
+controls that ped's store actually has (male/female differences) are changed. The same game-reset handling as Jason
+and Lucia applies (values the game keeps resetting are left to the game after 45 fights in 3 s; a held value is
+written back when it changes), and the ped's own base is restored when the profile is reset or emptied, the model or
+ped changes, the player is unloaded, or `bodyshape::off()` runs at Unload. A profile is not shared with the story
+Shape. All four calls are UI-fiber only (no waits; the setting is applied on the next frame) and return
+`KEROSENE_OK`, `KEROSENE_BAD_ARG`, `KEROSENE_UNSUPPORTED` or `KEROSENE_ERROR`:
+`body_shape_info(out)` fills `KeroBodyShapeInfoV1` (`size`, `flags` `KEROSENE_BODYSHAPE_*`, `model`, `model_name`,
+`controls` 35, `controls_present`, `active`, `body_fat`, `body_muscle`); on the story character `flags` has
+`KEROSENE_BODYSHAPE_STORY` and the setter calls return `KEROSENE_UNSUPPORTED` (tell the player to use Wardrobe >
+Body Shape). `body_shape_control(index, out)` fills `KeroBodyControlV1` (`size`, `index`, `game_id` the control's
+"more" id, `group` 0-5, `kind` 0 shape / 1 fat / 2 muscle, `has_less`, `present`, `value`, `lo`, `hi`, `label`);
+`present` and `value` describe the player's ped and profile now (0 on the story character or with no profile) while
+the descriptor is always filled. `body_shape_set(index, percent)` clamps to `lo..hi` (paired controls -100..150,
+single ones -50..150), remembers and saves it (about a second later, or on Unload); all controls zero drops the
+profile and the ped's own body goes back. `body_shape_reset(all)` clears the current model's profile (`all` 0) or
+every model's (`all` 1). `KEROSENE_UNSUPPORTED` also covers an ineligible model or a ped whose store lacks the
+control; `KEROSENE_ERROR` means no player ped yet or a core fault.
+
+**Remembered Model Changer takeover (fork ABI minor 7).** `takeover_*` (five calls appended after the `body_shape_*`
+four) remembers the non-story model and exact outfit the player became (the Saved NPCs capture and `Outfit` encoding,
+in its own file `Kerosene\takeover.ini`: `remember.model`, `remember.label`, `remember.outfit`, `remember.pieces`,
+`auto`; it never occupies a Saved NPC slot). The player must be a transformed non-story human ped model: on Jason or
+Lucia `takeover_remember` returns `KEROSENE_UNSUPPORTED` and changes nothing. Auto-Resume is off by default
+(`auto=0`). `takeover_remember` is a worker-fiber call only (`KEROSENE_NOT_IN_JOB` outside a `post_job` job: the
+capture may learn the model's looks and takes a few seconds); `takeover_forget`, `takeover_set_auto`,
+`takeover_resume_now` and `takeover_info` may be called from the UI fiber (or a worker job) and do not wait.
+`takeover_info(out)` fills `KeroTakeoverInfoV1` (`size`, `flags` `KEROSENE_TAKEOVER_REMEMBERED`, `_AUTO`,
+`_TRANSFORMED`, `_PLAYING`, `model`, `model_label`, `outfit_pieces`, `auto_resume`). `takeover_forget` clears the
+remembered record and keeps the Auto-Resume setting; `takeover_set_auto(on)` saves `auto` (0/1, anything else is
+`KEROSENE_BAD_ARG`) and applies from the next save load; `takeover_resume_now` queues a worker job that brings the
+remembered model (and outfit through the Model Changer's own `wardrobe::becomeIn` path; model only when the outfit is
+empty) back now, and returns `KEROSENE_ERROR` when nothing is remembered, the model is not a ped model in this build,
+or the job queue is full. **Auto-Resume** runs once per save load: while `remember` and `auto` are on, the story
+character is in control (`!game::transformed()`, `game::lead() >= 0`, a live non-dead player ped), the game has been
+settled for 4 s, no worker job is running, the screen is not faded or switching, no mission/activity is running
+(`weatherfix::missionNow() != 1`), and the Phone Guard phone task is not active, the tick queues the resume once for
+that story ped and does not loop if it fails. **Model Changer > Restore Original Character (explicit)** clears the
+remembered takeover (and exact outfit) so it does not come back on the next load; the game's own restores (Phone
+Guard, death, Failsafe, the story's switches) do not clear it.
 
 **Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
 for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets
@@ -1709,4 +1768,6 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.1 | 0.10.0 | Events (`subscribe`), `menu_clear` for lists that change, headings, text prompts, saved values (`item_set_saved`), your data folder, `get_state`, adding vehicles, peds, scenarios and locations to Kerosene's lists |
 | 1.2 | 0.12.1 | Spawning vehicles, peds and props through Kerosene's spawner (`spawn_*`, `delete_spawned`), `model_key`, `model_kind`, `get_player_position` (Kyuhl, #102) |
 | 1.3 | 0.13.5 | The Workshop (`KEROSENE_ADDON_MANIFEST`, `get_workshop_info`, `open_workshop_page`, `KEROSENE_EVENT_ADDON_UPDATE_READY`). Drawing on the screen: HUD widgets the player places, shapes, panels, text in eight fonts or your own, pictures from files or pixels, clipping, world-to-screen (`hud_*`, `draw_*`, `texture_*`, `font_load`). Hotkeys the player rebinds, reading keys, typed text, the pad and the mouse, and keeping input from the game (`register_hotkey`, `hotkey_*`, `key_state`, `text_typed`, `pad_state`, `mouse_state`, `mouse_in_hud`, `input_capture`, `block_key`). The game's events (player spawned or died, vehicle entered or left, wanted level, missions, saves) and named events with JSON between addons, ViceHook plugins and Lua mods (`emit_event`, `subscribe_named`, `json_get`, `json_quote`, `KEROSENE_EVENT_NAMED`). Services and dependencies: addons that need others, started in order and held back with the reason (`KEROSENE_ADDON_REQUIRES`), functions one addon offers and others call (`publish`, `call`, `call_reply`, `publish_interface`, `get_interface`), finding addons and services (`has_addon`, `addon_info`, `service_info`, `kerosene.addons`), and addons and services coming and going (`KEROSENE_EVENT_ADDON_STARTED`, `_STOPPED`, `_SERVICE_ADDED`, `_REMOVED`) |
+| 1.3 + fork minor 6 | 0.14.2-alpha fork | The World API tail after upstream's 1.3 fields: `player_pos` through `world_timers_reset` (see "World API (ABI 1.7 in this fork)") |
+| 1.3 + fork minor 7 | 0.14.2-alpha fork | Appended after `world_timers_reset`: `body_shape_info`, `body_shape_control`, `body_shape_set`, `body_shape_reset`, `takeover_info`, `takeover_remember`, `takeover_forget`, `takeover_set_auto`, `takeover_resume_now` |
 

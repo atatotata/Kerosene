@@ -2442,6 +2442,133 @@ int32_t KEROSENE_CALL api_world_timers_reset(void* ctx, uint32_t mask) {
     return n;
 }
 
+// Body Shape for the player's non-story model (fork ABI 1.7, minor 7): the runtime lives in bodyshape.cpp. UI-fiber
+// calls (no waits); bodyshape::Result maps to the KEROSENE_* codes.
+namespace {
+int32_t bodyShapeCode(bodyshape::Result r) {
+    switch (r) {
+    case bodyshape::Result::Ok: return KEROSENE_OK;
+    case bodyshape::Result::BadArg: return KEROSENE_BAD_ARG;
+    case bodyshape::Result::Unsupported: return KEROSENE_UNSUPPORTED;
+    default: return KEROSENE_ERROR;
+    }
+}
+int32_t takeoverCode(wardrobe::TakeoverResult r) {
+    switch (r) {
+    case wardrobe::TakeoverResult::Ok: return KEROSENE_OK;
+    case wardrobe::TakeoverResult::Unsupported: return KEROSENE_UNSUPPORTED;
+    default: return KEROSENE_ERROR;
+    }
+}
+}  // namespace
+
+int32_t KEROSENE_CALL api_body_shape_info(void* ctx, KeroBodyShapeInfoV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || (out->size && out->size < sizeof(KeroBodyShapeInfoV1))) return KEROSENE_BAD_ARG;
+    const bodyshape::ModelInfo m = bodyshape::modelInfo();
+    KeroBodyShapeInfoV1 r{};
+    r.size = sizeof(r);
+    r.flags = m.flags;
+    r.model = m.model;
+    const std::string name = m.name.empty() && m.model ? peds::nameOf(m.model) : m.name;
+    snprintf(r.model_name, sizeof r.model_name, "%s", name.c_str());
+    r.controls = m.controls;
+    r.controls_present = m.controlsPresent;
+    r.active = m.active ? 1 : 0;
+    r.body_fat = m.bodyFat;
+    r.body_muscle = m.bodyMuscle;
+    *out = r;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_body_shape_control(void* ctx, int32_t index, KeroBodyControlV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || (out->size && out->size < sizeof(KeroBodyControlV1))) return KEROSENE_BAD_ARG;
+    if (index < 0 || index >= bodyshape::controlCount()) return KEROSENE_BAD_ARG;
+    bodyshape::ControlInfo c;
+    bodyshape::controlInfo(index, &c);
+    KeroBodyControlV1 r{};
+    r.size = sizeof(r);
+    r.index = uint32_t(c.index);
+    r.game_id = c.gameId;
+    r.group = uint32_t(c.group);
+    r.kind = uint32_t(c.kind);
+    r.has_less = c.hasLess ? 1u : 0u;
+    r.present = c.present ? 1u : 0u;
+    r.value = c.value;
+    r.lo = c.lo;
+    r.hi = c.hi;
+    snprintf(r.label, sizeof r.label, "%s", c.label.c_str());
+    *out = r;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_body_shape_set(void* ctx, int32_t index, float percent) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (index < 0 || index >= bodyshape::controlCount() || !std::isfinite(percent)) return KEROSENE_BAD_ARG;
+    return bodyShapeCode(bodyshape::setControl(index, percent));
+}
+
+int32_t KEROSENE_CALL api_body_shape_reset(void* ctx, int32_t all) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    return bodyShapeCode(bodyshape::resetModels(all != 0));
+}
+
+int32_t KEROSENE_CALL api_takeover_info(void* ctx, KeroTakeoverInfoV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || (out->size && out->size < sizeof(KeroTakeoverInfoV1))) return KEROSENE_BAD_ARG;
+    const wardrobe::TakeoverInfo t = wardrobe::takeoverStatus();
+    KeroTakeoverInfoV1 r{};
+    r.size = sizeof(r);
+    if (t.remembered) r.flags |= KEROSENE_TAKEOVER_REMEMBERED;
+    if (t.autoResume) r.flags |= KEROSENE_TAKEOVER_AUTO;
+    if (t.transformed) r.flags |= KEROSENE_TAKEOVER_TRANSFORMED;
+    if (t.playing) r.flags |= KEROSENE_TAKEOVER_PLAYING;
+    r.model = t.model;
+    snprintf(r.model_label, sizeof r.model_label, "%s", t.label.c_str());
+    r.outfit_pieces = t.pieces;
+    r.auto_resume = t.autoResume ? 1 : 0;
+    *out = r;
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_takeover_remember(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;  // captures the outfit (may learn looks, waits): worker fiber only
+    std::string why;
+    const int32_t rc = takeoverCode(wardrobe::takeoverRemember(&why));
+    util::log("addon %s: takeover_remember: %d %s", a->info.id, rc, why.c_str());
+    return rc;
+}
+
+int32_t KEROSENE_CALL api_takeover_forget(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    return wardrobe::takeoverForget("addon takeover_forget") ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_takeover_set_auto(void* ctx, int32_t on) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (on != 0 && on != 1) return KEROSENE_BAD_ARG;
+    return wardrobe::takeoverSetAuto(on != 0) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_takeover_resume_now(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    std::string why;
+    const bool ok = wardrobe::takeoverResumeNow(&why);
+    if (!ok) util::log("addon %s: takeover_resume_now: %s", a->info.id, why.c_str());
+    return ok ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
 int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
                                          int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
                                          int32_t peds_cap) {
@@ -4162,6 +4289,15 @@ void fillApi(Addon& a) {
     t.ped_ammo_set = api_ped_ammo_set;
     t.item_give = api_item_give;
     t.world_timers_reset = api_world_timers_reset;
+    t.body_shape_info = api_body_shape_info;
+    t.body_shape_control = api_body_shape_control;
+    t.body_shape_set = api_body_shape_set;
+    t.body_shape_reset = api_body_shape_reset;
+    t.takeover_info = api_takeover_info;
+    t.takeover_remember = api_takeover_remember;
+    t.takeover_forget = api_takeover_forget;
+    t.takeover_set_auto = api_takeover_set_auto;
+    t.takeover_resume_now = api_takeover_resume_now;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

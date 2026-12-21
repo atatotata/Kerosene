@@ -6241,6 +6241,259 @@ void dressSavedNpc(const Ped& p, int slot) {
     dressPedIn(p, pedLabel(p), s.o, util::fmt(i18n::tr("saved NPC %d").c_str(), slot));
 }
 
+// ---- Remembered takeover (Model Changer > Become Them; World API 1.7) -----------------------------------------
+// One remembered model and its exact outfit, in Kerosene\takeover.ini (never a Saved NPC slot). Auto-Resume (default
+// off) brings it back once after a save load, when the story character is in control and the game is settled; or on
+// takeoverResumeNow. Model Changer > Restore Original Character (explicit) forgets it; the game's own restores
+// (Phone Guard, death, Failsafe) do not. The model switch itself is the Saved NPCs' path: game::setPlayerModel /
+// becomeIn, so the story ped stays hidden and Restore Original Character brings the player back.
+namespace {
+struct Takeover {
+    bool remembered = false, autoResume = false;
+    uint64_t model = 0;
+    std::string label;              // pretty model name
+    Outfit o;
+    int pieces = 0;
+};
+Takeover g_tk;
+bool g_tkLoaded = false;
+Ped g_tkFiredMe{};                  // the story ped Auto-Resume was already tried for on this load (once per load)
+double g_tkControlSince = 0;        // the story character has been in control continuously since then
+double g_tkBossyLogAt = -1e9;
+const char* kTakeoverHeader = "# Kerosene remembered takeover (Model Changer > Become Them): the non-story model and outfit Auto-Resume brings back.\n"
+                              "# Private to Kerosene (not a Saved NPC slot). Forget it with Model Changer > Restore Original Character.\n";
+std::wstring takeoverPath() { return util::dataDir() + L"takeover.ini"; }
+void loadTakeover() {
+    if (g_tkLoaded) return;
+    g_tkLoaded = true;
+    util::Ini ini;
+    if (!ini.load(takeoverPath())) return;
+    g_tk.autoResume = ini.geti("auto", 0) != 0;
+    const std::string m = ini.get("remember.model", "");
+    const uint64_t model = uint64_t(strtoull(m.c_str(), nullptr, 16));
+    if (!model) return;
+    g_tk.model = model;
+    g_tk.label = ini.get("remember.label", "");
+    g_tk.o = decode(ini.get("remember.outfit", ""));
+    g_tk.pieces = std::max(0, std::min(9999, ini.geti("remember.pieces", g_tk.o.pieces())));
+    g_tk.remembered = true;
+}
+bool saveTakeover(const char* why) {
+    util::Ini ini;
+    if (g_tk.remembered) {
+        char b[32];
+        snprintf(b, sizeof b, "%016llX", (unsigned long long)g_tk.model);
+        ini.set("remember.model", b);
+        ini.set("remember.label", g_tk.label);
+        ini.set("remember.outfit", encode(g_tk.o));
+        ini.seti("remember.pieces", g_tk.pieces);
+    }
+    ini.seti("auto", g_tk.autoResume ? 1 : 0);
+    if (!ini.save(takeoverPath(), kTakeoverHeader)) {
+        util::log("takeover: could not write takeover.ini (%s)", why);
+        return false;
+    }
+    return true;
+}
+void forgetRemembered(const char* why, bool notifyPlayer) {
+    if (!g_tk.remembered) return;
+    const std::string label = g_tk.label;
+    g_tk.remembered = false;
+    g_tk.model = 0;
+    g_tk.label.clear();
+    g_tk.o = Outfit{};
+    g_tk.pieces = 0;
+    if (!saveTakeover(why)) util::notify("Couldn't write takeover.ini (ViceHook.log)");
+    util::log("takeover: remembered character cleared: %s (%s)", label.c_str(), why);
+    if (notifyPlayer) util::notify("Remembered character forgotten: %s", label.c_str());
+}
+void takeoverResumeJob(bool autoResume) {
+    loadTakeover();
+    if (!g_tk.remembered) return;
+    const uint64_t model = g_tk.model;
+    const Outfit o = g_tk.o;
+    const std::string label = g_tk.label.empty() ? models::prettyName(peds::nameOf(model)) : g_tk.label;
+    if (!game::modelIsPed(model)) {
+        util::log("takeover: %s can't be resumed: not a ped model in this game build", label.c_str());
+        util::notify("%s is not a ped model in this game build", label.c_str());
+        return;
+    }
+    for (int i = 0; i < 100; ++i) {  // up to 10 s for a load/switch to finish
+        const Ped me = game::me();
+        if (game::exists(me) && !CAM::IS_SCREEN_FADED_OUT() && !STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) break;
+        if (i == 99) {
+            util::log("takeover: %s not resumed: the game is still loading (%s)", label.c_str(), autoResume ? "auto-resume" : "manual");
+            return;
+        }
+        WAIT(100);
+    }
+    const Ped me = game::me();
+    if (game::transformed()) {
+        if (game::modelOf(me) == model) {
+            util::log("takeover: already %s: nothing to resume", label.c_str());
+            return;
+        }
+        util::log("takeover: %s not resumed: the player is another model now (%s)", label.c_str(), autoResume ? "auto-resume" : "manual");
+        if (!autoResume) util::notify("You're another model now: Restore Original Character first, then resume");
+        return;
+    }
+    keepOff("you resumed your remembered character");
+    if (!o.empty()) {
+        util::log("takeover: resuming %s in its remembered outfit (%d pieces, %s)", label.c_str(), o.pieces(), autoResume ? "auto-resume" : "manual");
+        becomeIn(model, o, label);
+        return;
+    }
+    if (!game::setPlayerModel(model)) {
+        util::log("takeover: the game didn't switch to %s", label.c_str());
+        util::notify("The game didn't switch to %s (ViceHook.log)", label.c_str());
+        return;
+    }
+    for (int i = 0; i < 20 && !alive(game::me()); ++i) WAIT(100);
+    if (animals::controlling()) animals::becameAnimal(game::me());
+    util::log("takeover: resumed %s (model only, %s)", label.c_str(), autoResume ? "auto-resume" : "manual");
+    util::notify("You are now %s", label.c_str());
+}
+}  // namespace
+
+void takeoverTick(double now) {
+    loadTakeover();
+    if (!g_tk.remembered || !g_tk.autoResume) {
+        g_tkControlSince = 0;
+        return;
+    }
+    const Ped me = game::me();
+    const bool control = !game::transformed() && game::lead() >= 0 && game::exists(me) && game::isPed(me) &&
+                         !PED::IS_PED_DEAD_OR_DYING(me, TRUE);
+    if (!control) {
+        g_tkControlSince = 0;
+        return;
+    }
+    if (g_tkFiredMe.a == me.a && g_tkFiredMe.b == me.b) return;  // once per load (the story ped changes on a reload)
+    if (g_tkControlSince == 0) g_tkControlSince = now;
+    if (now - g_tkControlSince < 4.0) return;  // let the load settle before touching anything
+    if (jobs::busy()) return;
+    if (CAM::IS_SCREEN_FADED_OUT() || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS()) {
+        g_tkControlSince = now;  // still switching: wait from here
+        return;
+    }
+    if (weatherfix::missionNow() == 1) return;  // a mission or activity is running: not now (tried again when it ends)
+    if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(me, FALSE)) return;  // Phone Guard's restore is due: no ping-pong
+    g_tkControlSince = 0;
+    g_tkFiredMe = me;  // this load is handled: one try only
+    if (!game::modelIsPed(g_tk.model)) {
+        util::log("takeover: auto-resume skipped: %s is not a ped model in this game build", g_tk.label.c_str());
+        return;
+    }
+    const std::string label = g_tk.label.empty() ? models::prettyName(peds::nameOf(g_tk.model)) : g_tk.label;
+    if (!jobs::post("Auto-resume remembered character", [] { takeoverResumeJob(true); })) {
+        util::log("takeover: auto-resume of %s skipped: the job queue is full", label.c_str());
+        return;
+    }
+    util::log("takeover: auto-resume after load: queued %s", label.c_str());
+}
+
+TakeoverInfo takeoverStatus() {
+    loadTakeover();
+    TakeoverInfo info;
+    info.remembered = g_tk.remembered;
+    info.autoResume = g_tk.autoResume;
+    info.model = g_tk.model;
+    info.label = g_tk.label;
+    info.pieces = g_tk.pieces;
+    const Ped me = game::me();
+    info.transformed = game::transformed();
+    info.playing = info.transformed && info.remembered && game::exists(me) && game::modelOf(me) == g_tk.model;
+    return info;
+}
+
+TakeoverResult takeoverRemember(std::string* why) {
+    loadTakeover();
+    auto fail = [&](TakeoverResult r, const char* text) {
+        if (why) *why = text;
+        util::log("takeover: remember refused: %s", text);
+        util::notify("%s", text);
+        return r;
+    };
+    if (!game::transformed())
+        return fail(TakeoverResult::Unsupported, "Your story character (Jason/Lucia) isn't remembered: use Wardrobe > Body Shape");
+    const Ped me = game::me();
+    if (!game::exists(me)) return fail(TakeoverResult::Error, "The game isn't ready yet");
+    const uint64_t model = game::modelOf(me);
+    if (!model || !game::modelIsPed(model) || animals::controlling() || !PED::IS_PED_HUMAN(me) || game::leadOfModel(model) >= 0)
+        return fail(TakeoverResult::Unsupported, "Only another human ped model can be remembered");
+    const std::string label = models::prettyName(peds::nameOf(model));
+    util::notify("Remembering %s...", label.c_str());
+    std::string items;
+    for (const Piece& q : piecesOn(me)) items += util::fmt(" %08X", q.item);
+    util::log("takeover: remembering %s (%s), ped %llX:%llX wears%s", label.c_str(), modelId(me).c_str(),
+              (unsigned long long)me.a, (unsigned long long)me.b, items.c_str());
+    Outfit o = npcOutfit(me, "takeover", nullptr, nullptr);  // may learn the model's looks (a few seconds)
+    o.exact = everyPiece(me);  // 1:1, as Saved NPCs
+    util::log("takeover: 1:1: %s", pieceList(o.exact).c_str());
+    g_tk.remembered = true;
+    g_tk.model = model;
+    g_tk.label = label;
+    g_tk.o = o;
+    g_tk.pieces = o.pieces();
+    g_tkFiredMe = Ped{};
+    if (!saveTakeover("remember")) {
+        util::notify("Couldn't write takeover.ini (ViceHook.log)");
+        if (why) *why = "takeover.ini couldn't be written";
+        return TakeoverResult::Error;
+    }
+    util::log("takeover: remembered %s: look %d, %zu keys, %zu exact pieces, %d pieces", label.c_str(), o.look, o.keys.size(), o.exact.size(), o.pieces());
+    util::notify("Remembered %s (%d pieces): Restore Original Character forgets it", label.c_str(), o.pieces());
+    if (why) why->clear();
+    return TakeoverResult::Ok;
+}
+
+bool takeoverForget(const char* why) {
+    loadTakeover();
+    const bool had = g_tk.remembered;
+    if (had) forgetRemembered(why ? why : "forgotten", true);
+    else if (!saveTakeover(why ? why : "forgotten")) return false;
+    g_tkFiredMe = Ped{};
+    return true;
+}
+
+bool takeoverSetAuto(bool on) {
+    loadTakeover();
+    if (g_tk.autoResume == on) return true;
+    g_tk.autoResume = on;
+    if (!saveTakeover("auto-resume")) {
+        util::notify("Couldn't write takeover.ini (ViceHook.log)");
+        return false;
+    }
+    util::log("takeover: auto-resume %s", on ? "on" : "off");
+    return true;
+}
+
+bool takeoverResumeNow(std::string* why) {
+    loadTakeover();
+    if (!g_tk.remembered) {
+        if (why) *why = "no character is remembered";
+        util::notify("No character is remembered: use Model Changer > Become Them, then Remember");
+        return false;
+    }
+    if (!game::modelIsPed(g_tk.model)) {
+        if (why) *why = "the remembered model is not a ped model in this game build";
+        util::notify("%s is not a ped model in this game build", g_tk.label.c_str());
+        return false;
+    }
+    if (!jobs::post("Resume remembered character", [] { takeoverResumeJob(false); })) {
+        if (why) *why = "the job queue is full";
+        return false;
+    }
+    util::log("takeover: manual resume queued: %s", g_tk.label.c_str());
+    if (why) why->clear();
+    return true;
+}
+
+void takeoverOnRestore(const char* why) {
+    loadTakeover();
+    forgetRemembered(why ? why : "Restore Original Character", false);
+}
+
 // ---- Spawn by Hash (0.12.0): any piece by its item hash ----------------------------------------------------------
 // 1 a catalog piece, 2 a piece outside the catalog (Extra Pieces), 0 unknown to Kerosene (the game may still have it).
 int itemKind(uint32_t id) { return catalog(id) ? 1 : extra(id) ? 2 : 0; }

@@ -927,6 +927,23 @@ void becomeSavedNpc(int slot);                             // worker fiber: you 
 bool clearSavedNpc(int slot);                              // empties the slot (false: saved_npcs.ini couldn't be written)
 void wearCharacterLook(const Ped& p, int index);  // worker fiber: look `index` of p's model on p (Character Looks)
 void becomeInLook(uint64_t model, int index);     // worker fiber: you become `model`, in its look `index`
+// Remembered Model Changer takeover (World API 1.7): Kerosene\takeover.ini keeps the non-story model and its exact outfit
+// the player became (Become Them). Auto-Resume (default off) brings it back once after a save load. Restore Original
+// Character (explicit) and takeoverForget clear the record; Auto-Resume stays a setting. The story ped stays hidden.
+enum class TakeoverResult { Ok, Unsupported, Error };
+struct TakeoverInfo {
+    bool remembered = false, autoResume = false, transformed = false, playing = false;
+    uint64_t model = 0;
+    std::string label;             // pretty model name
+    int pieces = 0;                // outfit pieces remembered
+};
+void takeoverTick(double now);                      // UI fiber, every frame: Auto-Resume once after a load
+TakeoverInfo takeoverStatus();                      // UI fiber: the remembered takeover and the player's state now
+TakeoverResult takeoverRemember(std::string* why);  // worker fiber: remember the current non-story model and its exact outfit
+bool takeoverForget(const char* why);               // clears the remembered record (Auto-Resume kept); false: file not written
+bool takeoverSetAuto(bool on);                      // saves Auto-Resume (applies from the next load)
+bool takeoverResumeNow(std::string* why);           // UI fiber: queues the worker job that resumes the remembered takeover now
+void takeoverOnRestore(const char* why);            // explicit Restore Original Character: forgets the remembered takeover
 void becomeCopyOf(const Ped p);                            // worker fiber: you become a copy of p (its model and outfit); p stays
 int testPedLastLook(const Ped& p);          // the look Kerosene last put on it (-1 none since)
 std::string testStoryOutfit();                         // what Save Current As Outfit saves for Jason / Lucia
@@ -1034,6 +1051,32 @@ void off();                            // Unload Kerosene: the character's own b
 void resetAll();                       // Reset Kerosene: both characters' own body, size, face, fit and bounce (saved)
 void shutdown(bool processExit);       // DllMain detach: our pose callbacks off (no game calls; waits unless the game is exiting)
 void simSet(bool on, int who);         // the simulator only: the menu acts as if the game were there (who 0 Jason, 1 Lucia)
+// Body Shape for the player's non-story model (0.14.2 fork, World API 1.7): per-model profiles of the body controls only
+// (kControls; no face, fit, bounce, size or standing), bodyshape.ini model.<key>.body.<control>. The story character keeps
+// Wardrobe > Body Shape. UI fiber; the ped's own base is read fresh before the first write.
+enum class Result { Ok, BadArg, Unsupported, Error };
+struct ModelInfo {
+    uint32_t flags = 0;            // KEROSENE_BODYSHAPE_* (kerosene_addon.h)
+    uint64_t model = 0;
+    std::string name;              // the model's own name (peds::nameOf)
+    int controls = 0;              // controlCount()
+    int controlsPresent = 0;       // how many of them the player's ped body store has now
+    bool active = false;           // a non-zero profile is on the player's ped now
+    float bodyFat = 0.f, bodyMuscle = 0.f;  // profile averages, percent
+};
+struct ControlInfo {
+    int index = 0;
+    uint32_t gameId = 0;           // the control's "more" game id
+    int group = 0, kind = 0;       // group 0..5; kind 0 shape, 1 fat, 2 muscle
+    bool hasLess = false, present = false;
+    float value = 0.f, lo = 0.f, hi = 0.f;  // profile percent now, clamp range
+    std::string label;
+};
+int controlCount();                             // body controls: 0 .. count-1 for controlInfo / setControl
+ModelInfo modelInfo();                          // the player, the current model, its profile and ped presence
+void controlInfo(int index, ControlInfo* out);  // index in 0..controlCount()-1
+Result setControl(int index, float percent);    // clamp and set the current non-story model's profile value (UI fiber)
+Result resetModels(bool all);                   // clear the current model's profile (all false) or every model's (UI fiber)
 }  // namespace bodyshape
 // Character looks (looks.cpp, 0.10.0, pull request #26 by dschmidt10): any ped in one of its own model's looks
 // (outfit:<model>#look=N), including looks the game never picks at random (cs_mandy's look 1). Build 1.0.2.1 only:

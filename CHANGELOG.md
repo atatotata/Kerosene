@@ -7,12 +7,30 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 6 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail); `ped_ammo_get` / `ped_ammo_set` (finite ammo for your peds, counted by Kerosene as an estimate), `item_give`, `world_timers_reset`, and a "Riot: Finite Ammo" option.**
+**World API ABI minor 7 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`), appended after `world_timers_reset`.**
 
-**`ped_give_weapon` now also works on peds an addon spawned with `spawn_ped`.**
+**Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`body_shape_info` / `body_shape_control` / `body_shape_set` / `body_shape_reset`** (World API fork ABI 1.7, minor
+  7; appended after `world_timers_reset`): a per-model Body Shape profile of the 35 body controls (`kControls`, no face,
+  fit, bounce, size, standing or pose hooks) for each non-story human model the player becomes. Stored in `bodyshape.ini`
+  as `model.<16-hex key>.name` / `model.<16-hex key>.body.<control key>`, never colliding with `jason.*`/`lucia.*`;
+  zero or absent is no profile. The ped's own body is read fresh from its body-control store before the first write,
+  only controls that ped's store has are changed, the game's resets are handled like Jason and Lucia, and the base is
+  restored on reset, model/ped change, unload or `bodyshape::off()`. UI-fiber calls; on the story character the info
+  flags `KEROSENE_BODYSHAPE_STORY` and the setters return `KEROSENE_UNSUPPORTED`. `resetAll()` (Reset Kerosene)
+  clears the model profiles too.
+- **`takeover_info` / `takeover_remember` / `takeover_forget` / `takeover_set_auto` / `takeover_resume_now`** (fork ABI
+  1.7; appended after the `body_shape_*` calls): remembers the non-story model and exact outfit the player became in
+  its own `Kerosene\takeover.ini` (not a Saved NPC slot; model, label, encoded outfit, pieces, `auto=0` default).
+  `takeover_remember` is worker-fiber only (captures the outfit, may learn looks); the others work on the UI fiber.
+  Auto-Resume runs once per save load after the story character has been in control for 4 s with no fade/switch,
+  mission, phone task or busy job, and brings the model (and outfit through the Model Changer's `becomeIn` path) back;
+  it does not loop on failure. Explicit Model Changer > Restore Original Character clears the remembered takeover;
+  the Phone Guard, death, Failsafe and the story's own restores do not. `takeover.ini` format:
+  `remember.model`, `remember.label`, `remember.outfit`, `remember.pieces`, `auto`.
 - **`world_timers_reset`** (World API fork ABI 1.6, minor 6; appended after `item_give`): an addon can ask Kerosene
   to reset open-world cooldown timers with a `mask` of `1` gang hideouts, `2` vehicle fences (sale cooldown and
   daily cap), `4` vendor restock timers and `8` all groups (any non-zero combination of those bits is accepted;
@@ -52,6 +70,10 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 - **`ped_give_weapon` accepts a ped the addon itself spawned with `spawn_ped`**: besides the World API peds and
   adopted peds it already accepted, a living ped from the addon's own `spawned` list is accepted too, so an addon
   can arm peds it created with the simple spawn calls. Every other ownership check is unchanged.
+- **`Kerosene.asi` addon API table grew by nine World API fields** (`body_shape_*` four, `takeover_*` five);
+  `KEROSENE_ADDON_ABI_MINOR` is now `7u`. Everything before them (stock 1.3 and the fork's 1.6 tail) keeps its
+  exact place and layout.
+- **Model Changer > Restore Original Character** now also forgets a remembered non-story takeover (one log line).
 
 ## 0.14.5-alpha (2026-12-21)
 
