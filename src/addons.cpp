@@ -2429,6 +2429,19 @@ int32_t KEROSENE_CALL api_item_give(void* ctx, uint32_t item, int32_t count) {
     return ok ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
+// World API 1.5 (worldtimers.cpp): resets open-world cooldown timers. Errors come back negated (like vehicle_unload):
+// the result is the number of timers/counters reset when it is >= 0.
+int32_t KEROSENE_CALL api_world_timers_reset(void* ctx, uint32_t mask) {
+    Addon* a = byContext(ctx);
+    if (!a) return -KEROSENE_NOT_ACTIVE;
+    if (mask == 0 || (mask & ~worldtimers::kMask) != 0) return -KEROSENE_BAD_ARG;
+    if (!jobs::onWorker()) return -KEROSENE_NOT_IN_JOB;  // the backend may wait on the game, so worker fiber only
+    worldtimers::Report report;
+    const int n = worldtimers::reset(mask, &report);
+    if (n < 0 || !report.mapped) return -KEROSENE_ERROR;  // timer map not mapped for this build, or the reset failed
+    return n;
+}
+
 int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
                                          int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
                                          int32_t peds_cap) {
@@ -4148,6 +4161,7 @@ void fillApi(Addon& a) {
     t.ped_ammo_get = api_ped_ammo_get;
     t.ped_ammo_set = api_ped_ammo_set;
     t.item_give = api_item_give;
+    t.world_timers_reset = api_world_timers_reset;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

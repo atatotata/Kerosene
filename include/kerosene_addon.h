@@ -9,7 +9,7 @@
  * between addons, ViceHook plugins and Lua mods (emit_event, subscribe_named, json_get); and an ecosystem: addons that
  * need other addons (KEROSENE_ADDON_REQUIRES: started in order, held back with the reason when something is missing),
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
- * This fork (ABI 1.4, minor 4) also appends the World API after Kyuhl's seven 1.2 fields: everything from player_pos down. Check
+ * This fork (ABI 1.5, minor 5) also appends the World API after Kyuhl's seven 1.2 fields: everything from player_pos down. Check
  * KEROSENE_API_HAS(api, field) before using it; upstream 0.12.1+ has a shorter table (minor 2) and the check is false.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
@@ -25,7 +25,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 4u
+#define KEROSENE_ADDON_ABI_MINOR 5u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1158,6 +1158,23 @@ typedef struct KeroseneApiV1 {
      * a count outside 1..99 or an unknown item, KEROSENE_ERROR if the game refused. Waits: post it, do not call it
      * from the UI fiber or a tick. */
     int32_t(KEROSENE_CALL* item_give)(void* ctx, uint32_t item, int32_t count);
+
+    /* ---- World timers (ABI 1.5) ---- */
+    /* Resets open-world cooldown timers. `mask` is a non-zero combination of these bits (only 1, 2, 4 and 8 are
+     * accepted; anything else is KEROSENE_BAD_ARG):
+     *   1  gang hideouts        (hideout respawn timers)
+     *   2  vehicle fences       (the vehicle-fence sale cooldown and the daily cap)
+     *   4  vendor restock       (vendor restock timers)
+     *   8  all groups           (1 | 2 | 4; any mask that includes 8 resets every group)
+     * Bits may be combined (3 = hideouts + fences). A mask of 0 or one with any other bit set is KEROSENE_BAD_ARG.
+     * Returns the number of timers/counters reset (>= 0; 0 when nothing needed resetting or nothing was touched), or a
+     * negative KEROSENE_* code: -KEROSENE_NOT_ACTIVE (bad ctx or addon off), -KEROSENE_BAD_ARG (bad mask),
+     * -KEROSENE_NOT_IN_JOB (called outside a post_job worker job), -KEROSENE_ERROR when the timer map is not
+     * available for this game build or the reset could not be done. Like vehicle_unload, errors are negated: test for
+     * a negative value. Worker fiber only; post it. The fork that carries this call (ABI minor 5) ships it with an
+     * inert backend (no timer addresses mapped yet): it logs one line, touches nothing and returns -KEROSENE_ERROR
+     * for every mask until a discovery pass fills the timer tables in. */
+    int32_t(KEROSENE_CALL* world_timers_reset)(void* ctx, uint32_t mask);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

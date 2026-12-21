@@ -13,6 +13,17 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Added
 
+- **`world_timers_reset`** (World API ABI 1.5 in this fork, appended after `item_give`): an addon can ask Kerosene
+  to reset open-world cooldown timers with a `mask` of `1` gang hideouts, `2` vehicle fences (sale cooldown and
+  daily cap), `4` vendor restock timers and `8` all groups (any non-zero combination of those bits is accepted;
+  anything else is `KEROSENE_BAD_ARG`). It returns the number of timers/counters reset (0 or more) or a negated
+  `KEROSENE_*` code on error (`-KEROSENE_NOT_ACTIVE`, `-KEROSENE_BAD_ARG`, `-KEROSENE_NOT_IN_JOB`,
+  `-KEROSENE_ERROR`), like `vehicle_unload`. Worker-fiber only. **The backend behind it (`src/worldtimers.cpp`) is
+  inert for now:** no timer address, offset or signature is mapped for game build 1.0.2.1 (`1794606036`), so it
+  checks the build and the worker fiber, logs one throttled `worldtimers:` line per second, reads and writes
+  nothing and answers `-KEROSENE_ERROR` until a live-session discovery pass fills in the table (slots are cleared
+  under SEH, this build's table only). The fork's ABI minor is now 5; existing 1.2, 1.3 and 1.4 fields keep their
+  place in the table.
 - **`item_give`** (World API ABI 1.4 in this fork, appended after `ped_ammo_set`): an addon can give `count` (1..99)
   of a game item hash to your inventory through the same transaction as the Item Spawner, and it is marked found in
   the game's collection. Worker-fiber only (`KEROSENE_NOT_IN_JOB` outside a `post_job` job); `KEROSENE_BAD_ARG` for

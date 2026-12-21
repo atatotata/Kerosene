@@ -1258,3 +1258,17 @@ void writeSettings(util::Ini& ini);
 }  // namespace input
 
 #include "workshop.h"  // the Workshop (0.13.5): wcrypto, json, net and workshop
+
+// World timers (worldtimers.cpp, World API 1.5): resets open-world cooldown timers on request. Inert for now: no timer
+// address has been found for game build 1.0.2.1 yet, so reset() checks the build and reports mapped = false without
+// touching the game. Worker fiber only (api_world_timers_reset enforces it).
+namespace worldtimers {
+enum : uint32_t { kHideouts = 1u, kFences = 2u, kVendors = 4u, kAll = 8u, kMask = 1u | 2u | 4u | 8u };
+struct Report {
+    int hideouts = 0;  // timers/counters reset
+    int fences = 0;
+    int vendors = 0;
+    bool mapped = false;  // false: this build's timer map is not available, nothing was read or written
+};
+int reset(uint32_t mask, Report* report);  // count reset (>= 0), or negative KEROSENE_*; `mask` already validated
+}  // namespace worldtimers
