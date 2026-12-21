@@ -1468,12 +1468,12 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.5 in this fork)
+### World API (ABI 1.6 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
-upstream's seven official 1.2 fields (`spawn_vehicle`, `spawn_ped`, `spawn_object`, `delete_spawned`, `model_key`,
-`model_kind`, `get_player_position`) in the API table, so a stock 1.2 addon keeps working unchanged on this fork
-(ABI minor 5); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
+Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork
+(ABI minor 6); this fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1547,16 +1547,16 @@ spins the rotor. `ped_rappel` tasks one of your peds in one of your helicopters 
 `ped_give_weapon` uses the inventory item give (`VI_GIVE_ITEM_TO_PED_ASYNC`), which waits, and returns `KEROSENE_ERROR`
 unless `HAS_PED_GOT_WEAPON` is true afterwards. It also works on a ped the addon spawned with `spawn_ped` (not only
 on the World API `world.peds` / adopted peds), as long as that ped is alive and yours. These five calls were appended to the end of the table; `KEROSENE_API_HAS`
-finds them and the minor is 4 in this fork.
+finds them and the fork's ABI minor is 6.
 
-**Item giving.** `item_give(item, count)` (appended after `ped_ammo_set`, ABI minor 4) gives `count` (1..99) of the
+**Item giving.** `item_give(item, count)` (appended after `ped_ammo_set`; fork ABI minor 6) gives `count` (1..99) of the
 game item hash `item` into the player's inventory (Jason or Lucia) through the same purchase transaction the Item
 Spawner uses, and marks it found in the game's collection. It returns `KEROSENE_OK`, `KEROSENE_BAD_ARG` for a count
 outside 1..99 or an item not in Kerosene's item list, `KEROSENE_NOT_IN_JOB` outside a `post_job` worker, and
 `KEROSENE_ERROR` when the game refused (or keeps no inventory for the current character). It waits on the game, so
 post it; do not call it from the UI fiber or a tick.
 
-**World timers.** `world_timers_reset(mask)` (appended after `item_give`, ABI minor 5) resets open-world cooldown
+**World timers.** `world_timers_reset(mask)` (appended after `item_give`; fork ABI minor 6) resets open-world cooldown
 timers. `mask` is a non-zero combination of `1` (gang hideout respawn timers), `2` (the vehicle-fence sale cooldown
 and its daily cap), `4` (vendor restock timers) and `8` (all groups, the same as `1|2|4`); a mask of 0 or with any
 other bit set is `KEROSENE_BAD_ARG`. It returns the number of timers and counters reset (0 or more); on an error it
@@ -1576,7 +1576,7 @@ with `total` rounds for one weapon hash (0 = the gun in hand at set time, or the
 that ped every ~0.1 s, reads two guarded things (IS_PED_SHOOTING and the weapon in hand), and takes off one round per
 shot edge plus a typical fire rate while the ped keeps shooting (handgun 3/s, SMG/rifle/MG 8/s, shotgun 1.2/s, sniper
 0.7/s, launcher one per shot, anything else 4/s). `ped_ammo_get` returns that estimate while the ped/weapon is tracked
-and `KEROSENE_UNSUPPORTED` (new return code 10) when it is not. The ped also gets `SET_PED_INFINITE_AMMO_CLIP FALSE`
+and `KEROSENE_UNSUPPORTED` (return code 11 in this fork) when it is not. The ped also gets `SET_PED_INFINITE_AMMO_CLIP FALSE`
 (a ped's normal setting). With `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the ped's carry class for that gun is removed
 once the estimate reaches 0, so it falls back to its other guns, melee or unarmed; without the flag the count just
 sits at 0. The tracker keeps one entry per ped: a new `ped_ammo_set` for the same ped replaces its earlier entry,
@@ -1653,7 +1653,7 @@ released — before your sides are removed — and go back to the world as they 
 
 ### Transport and places
 
-The transport calls append after `entity_height_above_ground`; the World API ABI in this fork is 1.5 (minor 5). As before, an addon finds
+The transport calls append after `entity_height_above_ground`; the World API ABI in this fork is 1.6 (minor 6). As before, an addon finds
 them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker-only calls return
 `KEROSENE_WRONG_FIBER` when called from the UI fiber.
 

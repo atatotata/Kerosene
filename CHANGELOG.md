@@ -7,13 +7,13 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**`ped_ammo_get` and `ped_ammo_set` (ABI 1.3): finite ammo for your peds, counted by Kerosene as an estimate, and a "Riot: Finite Ammo" option.**
+**World API ABI minor 6 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail); `ped_ammo_get` / `ped_ammo_set` (finite ammo for your peds, counted by Kerosene as an estimate), `item_give`, `world_timers_reset`, and a "Riot: Finite Ammo" option.**
 
 **`ped_give_weapon` now also works on peds an addon spawned with `spawn_ped`.**
 
 ### Added
 
-- **`world_timers_reset`** (World API ABI 1.5 in this fork, appended after `item_give`): an addon can ask Kerosene
+- **`world_timers_reset`** (World API fork ABI 1.6, minor 6; appended after `item_give`): an addon can ask Kerosene
   to reset open-world cooldown timers with a `mask` of `1` gang hideouts, `2` vehicle fences (sale cooldown and
   daily cap), `4` vendor restock timers and `8` all groups (any non-zero combination of those bits is accepted;
   anything else is `KEROSENE_BAD_ARG`). It returns the number of timers/counters reset (0 or more) or a negated
@@ -22,19 +22,19 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   inert for now:** no timer address, offset or signature is mapped for game build 1.0.2.1 (`1794606036`), so it
   checks the build and the worker fiber, logs one throttled `worldtimers:` line per second, reads and writes
   nothing and answers `-KEROSENE_ERROR` until a live-session discovery pass fills in the table (slots are cleared
-  under SEH, this build's table only). The fork's ABI minor is now 5; existing 1.2, 1.3 and 1.4 fields keep their
-  place in the table.
-- **`item_give`** (World API ABI 1.4 in this fork, appended after `ped_ammo_set`): an addon can give `count` (1..99)
+  under SEH, this build's table only). The fork's ABI minor is 6; upstream's official 1.2 and 1.3 fields come first
+  and every fork field keeps its relative order after them in the table.
+- **`item_give`** (World API in this fork, appended after `ped_ammo_set`; fork ABI minor 6): an addon can give `count` (1..99)
   of a game item hash to your inventory through the same transaction as the Item Spawner, and it is marked found in
   the game's collection. Worker-fiber only (`KEROSENE_NOT_IN_JOB` outside a `post_job` job); `KEROSENE_BAD_ARG` for
-  a count out of range or an unknown item, `KEROSENE_ERROR` when the game refused. The fork's ABI minor is now 4;
-  existing 1.2 and 1.3 fields keep their place in the table.
-- **`ped_ammo_get` / `ped_ammo_set`** (ABI 1.3, appended after `ped_release`): finite ammo for one of your peds,
+  a count out of range or an unknown item, `KEROSENE_ERROR` when the game refused. The fork's ABI minor is 6;
+  upstream's official 1.2 and 1.3 fields keep their place before the fork tail in the table.
+- **`ped_ammo_get` / `ped_ammo_set`** (fork ABI 1.6, minor 6; appended after `ped_release`): finite ammo for one of your peds,
   counted by Kerosene. No native on game 1.0.2.1 reads or sets a ped's rounds (the read is stale, the empty-all does
   nothing, the set-by-type ignores lower values, `SET_AMMO_IN_CLIP` crashes, #115), so `ped_ammo_set` with
   `KEROSENE_AMMO_FINITE` tracks the ped with `total` rounds for a weapon (0 = the gun in hand) and Kerosene takes a
   round off per shot it sees, at a typical fire rate per weapon class. The count is an **estimate**, and `ped_ammo_get`
-  returns it for a tracked ped and `KEROSENE_UNSUPPORTED` (new code 10) for an untracked one. The ped's infinite clip
+  returns it for a tracked ped and `KEROSENE_UNSUPPORTED` (return code 11 in this fork) for an untracked one. The ped's infinite clip
   is switched off; with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the gun's carry class is removed from the ped at 0
   rounds so it falls back to its other guns, melee or unarmed, and without the flag the count just sits at 0. The
   tracker keeps one entry per ped: a new set replaces the ped's earlier one, and a spent (stripped) entry is not

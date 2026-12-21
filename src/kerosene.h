@@ -1259,7 +1259,7 @@ void writeSettings(util::Ini& ini);
 
 #include "workshop.h"  // the Workshop (0.13.5): wcrypto, json, net and workshop
 
-// World timers (worldtimers.cpp, World API 1.5): resets open-world cooldown timers on request. Inert for now: no timer
+// World timers (worldtimers.cpp, fork ABI 1.6, minor 6): resets open-world cooldown timers on request. Inert for now: no timer
 // address has been found for game build 1.0.2.1 yet, so reset() checks the build and reports mapped = false without
 // touching the game. Worker fiber only (api_world_timers_reset enforces it).
 namespace worldtimers {
