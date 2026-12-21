@@ -1081,6 +1081,34 @@ ModelInfo modelInfo();                          // the player, the current model
 void controlInfo(int index, ControlInfo* out);  // index in 0..controlCount()-1
 Result setControl(int index, float percent);    // clamp and set the current non-story model's profile value (UI fiber)
 Result resetModels(bool all);                   // clear the current model's profile (all false) or every model's (UI fiber)
+// Exact body copy onto the story character played now (World API 1.8, bodyshape.ini <who>.abs.<id> / copy_source /
+// copy_model): absolute raw body-control targets (control ids in kControls, clamped -0.5..1.5) copied from another
+// living human ped's body-control store, replacing the story character's body sliders for the controls they hold
+// (base and own are kept for Reset/Unload). UI fiber, guarded; skipping serialization.
+enum CopyFlag : uint32_t {
+    kCopySupported = 1u,  // the Body Shape game runtime is usable
+    kCopyReady = 2u,      // the player is the story character now and can be copied onto
+    kCopyActive = 4u,     // an exact copy is stored for the story character
+    kCopyExact = 8u,      // stored as exact absolute control targets (not percent sliders)
+};
+struct CopyInfo {
+    uint32_t flags = 0;             // CopyFlag bits
+    uint64_t sourceModel = 0;       // model key of the ped copied from (0 when none)
+    std::string sourceLabel;        // its display name (at most 63 chars)
+    int copied = 0;                 // copy result: controls set; copyInfo: controls stored now
+    int clamped = 0;                // copy result: source values clamped into -0.5..1.5
+    int skipped = 0;                // copy result: source controls the target store lacks (or non-finite)
+};
+// Copies source's body controls onto the story character played now. Error when source is you / the hidden story ped,
+// dead, not human, no ped object, not a living human within radius, or nothing shared to copy; BadArg when source
+// isn't a ped now. Source stays untouched. out / why may be null.
+Result copyFromPed(const Ped& source, CopyInfo* out = nullptr, std::string* why = nullptr);
+// Copies the nearest living human ped (not you, your story character or a bodyguard) within radius (1..50 m).
+Result copyNearest(float radius, CopyInfo* out = nullptr, std::string* why = nullptr);
+// Stored exact-copy state of the story character played now (or, transformed/loading, the base story ped when known).
+CopyInfo copyInfo();
+// Drops the exact-copy state for the story character played now (base restore follows on the next tick).
+Result copyClear();
 }  // namespace bodyshape
 // Character looks (looks.cpp, 0.10.0, pull request #26 by dschmidt10): any ped in one of its own model's looks
 // (outfit:<model>#look=N), including looks the game never picks at random (cs_mandy's look 1). Build 1.0.2.1 only:

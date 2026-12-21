@@ -11,9 +11,10 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.7, minor 7) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.8, minor 8) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
- * world_timers_reset). Check KEROSENE_API_HAS(api, field) before using it; an upstream
+ * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now). Check KEROSENE_API_HAS(api, field)
+ * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
 #define KEROSENE_ADDON_H
@@ -27,7 +28,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 7u
+#define KEROSENE_ADDON_ABI_MINOR 8u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -715,6 +716,23 @@ typedef struct KeroTakeoverInfoV1 {
     int32_t auto_resume;
 } KeroTakeoverInfoV1;
 
+/* Exact body copy onto the story character (World API fork ABI 1.8, minor 8): filled by body_shape_copy_from_ped,
+ * body_shape_copy_nearest and body_shape_copy_info. flags are KEROSENE_BODYCOPY_*. copied is how many body controls
+ * the story character's copy holds (for the copy calls: how many were set now), clamped how many source values were
+ * clamped into -0.5..1.5 and skipped how many source controls the story character's body store lacks (both only
+ * from the copy calls; 0 in copy_info). source_model is the copied ped's model key (game::modelOf; 0 when none) and
+ * source_label its display name (peds::nameOf, at most 63 chars). */
+typedef struct KeroBodyCopyV1 {
+    uint32_t size;
+    uint32_t flags;
+    uint32_t copied;
+    uint32_t clamped;
+    uint32_t skipped;
+    uint32_t reserved;
+    uint64_t source_model;
+    char source_label[64];
+} KeroBodyCopyV1;
+
 /* True when this Kerosene's table has the field (newer fields are missing on an older Kerosene). */
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
@@ -1322,6 +1340,38 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_OK once queued (the job does nothing if the player is already that model), or KEROSENE_ERROR when
      * nothing is remembered, the model is not a ped model in this game build, or the job queue is full. */
     int32_t(KEROSENE_CALL* takeover_resume_now)(void* ctx);
+
+    /* ---- Exact body copy for the story character (fork ABI 1.8, minor 8) ---- */
+    /* Copies the absolute raw body-control values of another living human ped (the source) onto the story
+     * character the player is now (Jason or Lucia only): what the character's body sliders set on the controls the
+     * source store carries is replaced by the source's own control values (clamped -0.5..1.5); source controls
+     * the character's body store lacks are skipped. The character's own body values (base) and own size are kept,
+     * so Reset Body / Reset Everything / Reset Kerosene / Unload restore the character's own body. The copy is
+     * saved in bodyshape.ini (<who>.abs.<control id>, copy_source, copy_model) with the usual debounce and is
+     * dropped when the character switches, the ped changes (death/respawn/rebuild) or Kerosene unloads. Moving a
+     * body slider on a control (or a macro / random body) drops the copied targets for the controls moved.
+     * All four are UI-fiber calls (like the other body_shape_* calls; no waits); KEROSENE_NOT_ACTIVE when the
+     * addon is not running. out must be non-null with out->size 0 or at least sizeof(KeroBodyCopyV1), else
+     * KEROSENE_BAD_ARG. On success out is filled and KEROSENE_OK returned. Other codes:
+     *  - KEROSENE_BAD_HANDLE: source (from_ped) isn't a live ped now;
+     *  - KEROSENE_BAD_ARG: bad radius (copy_nearest; must be finite, 1..50 m) or a short out;
+     *  - KEROSENE_UNSUPPORTED: the body-shape runtime isn't available on this game build, or the player isn't the
+     *    story character right now (transformed model, loading, switching, cutscene-faded, dead);
+     *  - KEROSENE_ERROR: the source is you / your hidden story character, dead or dying, not human, or has no
+     *    body controls the story character also has (nothing to copy), or a body-shape call faulted.
+     * copy_from_ped: copy the given ped's body controls (source is left untouched).
+     * copy_nearest: copy the nearest living human ped (not you, your hidden story character or a bodyguard) within
+     * radius metres; KEROSENE_ERROR when there is none.
+     * copy_info: fills out with the stored copy for the story character played now (while transformed or loading:
+     * KEROSENE_BODYCOPY_READY clear and, when the story ped is known, its stored copy: copied, source_model,
+     * source_label). flags: KEROSENE_BODYCOPY_*; returns KEROSENE_OK or KEROSENE_BAD_ARG.
+     * copy_clear: drops the stored exact copy (and its source) for the story character played now; the character's
+     * own body goes back on the next frame. KEROSENE_OK also when nothing was stored; KEROSENE_UNSUPPORTED when
+     * not playing Jason or Lucia now. */
+    int32_t(KEROSENE_CALL* body_shape_copy_from_ped)(void* ctx, KeroHandle source, KeroBodyCopyV1* out);
+    int32_t(KEROSENE_CALL* body_shape_copy_nearest)(void* ctx, float radius, KeroBodyCopyV1* out);
+    int32_t(KEROSENE_CALL* body_shape_copy_info)(void* ctx, KeroBodyCopyV1* out);
+    int32_t(KEROSENE_CALL* body_shape_copy_clear)(void* ctx);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
@@ -1351,6 +1401,14 @@ enum {
     KEROSENE_TAKEOVER_AUTO = 2,          /* Auto-Resume is on */
     KEROSENE_TAKEOVER_TRANSFORMED = 4,   /* the player is in a non-story model now */
     KEROSENE_TAKEOVER_PLAYING = 8        /* ... and it is the remembered model */
+};
+
+/* Flags for KeroBodyCopyV1.flags. */
+enum {
+    KEROSENE_BODYCOPY_SUPPORTED = 1,    /* the Body Shape game runtime is usable */
+    KEROSENE_BODYCOPY_READY = 2,        /* the player is the story character now and can be copied onto */
+    KEROSENE_BODYCOPY_ACTIVE = 4,       /* an exact body copy is stored for the story character */
+    KEROSENE_BODYCOPY_EXACT = 8         /* ... and it is stored as exact absolute control targets */
 };
 
 

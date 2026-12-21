@@ -249,7 +249,15 @@ struct Shape {
     bool stand = true;         // a taller body stands on straight legs
     std::map<uint32_t, float> base;  // the character's own control values, read before anything was written
     float own = 0.f;           // the character's own size factor (0: not read yet)
+    // Exact copy (0.14.2 fork, World API 1.8): absolute raw targets of the body controls copied from another living
+    // human ped's body-control store (control id -> value, clamped to kCtlMin..kCtlMax). While these exist they take
+    // the place of body[] percent sliders for the controls they hold; base and own are never touched (base is the
+    // restore target). Saved as <who>.abs.<8HEX id>=<value>, with <who>.copy_source / <who>.copy_model naming the ped.
+    std::map<uint32_t, float> abs;
+    std::string copySource;    // display label of the ped copied from ("" when none)
+    uint64_t copyModel = 0;    // model key of the ped copied from (0 when unknown / none)
 };
+constexpr size_t kCopyLabelMax = 63;  // copy_source characters kept (KeroBodyCopyV1.source_label holds 63 + NUL)
 Shape g_s[2];
 struct ModelProfile { Shape s; std::string name; };  // another human ped model: body controls only (no face/fit/bounce/size)
 constexpr size_t kMaxModels = 256;                    // remembered model profiles at most (a new one beyond: setControl errors)
@@ -266,6 +274,11 @@ bool g_faceDirty = true, g_fitDirty = true, g_bounceDirty = true, g_bodyDirty = 
 
 std::wstring iniPath() { return util::dataDir() + L"bodyshape.ini"; }
 bool anyBody(const Shape& s);
+bool isBodyId(uint32_t id) {
+    for (const Control& c : kControls)
+        if (c.more == id || (c.less && c.less == id)) return true;
+    return false;
+}
 
 void load() {
     if (g_loaded) return;
@@ -289,6 +302,33 @@ void load() {
             const uint32_t id = uint32_t(strtoul(kv.first.c_str() + bp.size(), nullptr, 16));
             const float v = strtof(kv.second.c_str(), nullptr);
             if (id && std::isfinite(v) && s.base.size() < 4096) s.base[id] = std::min(kCtlMax, std::max(kCtlMin, v));
+        }
+        // Exact copy state: <who>.abs.<8 hex control id>=<raw value>, and the source ped's label and model key.
+        // Empty / malformed state is dropped; values are clamped and non-finite ones skipped.
+        const std::string ap = p + "abs.";
+        for (const auto& kv : ini.kv) {
+            if (kv.first.compare(0, ap.size(), ap) != 0) continue;
+            if (kv.first.size() != ap.size() + 8) continue;
+            char* end = nullptr;
+            const unsigned long id = strtoul(kv.first.c_str() + ap.size(), &end, 16);
+            if (!end || *end || !id || !isBodyId(uint32_t(id))) continue;
+            const float v = strtof(kv.second.c_str(), nullptr);
+            if (!std::isfinite(v) || s.abs.size() >= 128) continue;
+            s.abs[uint32_t(id)] = std::min(kCtlMax, std::max(kCtlMin, v));
+        }
+        if (!s.abs.empty()) {
+            auto getStr = [&](const std::string& k) {
+                for (const auto& q : ini.kv)
+                    if (q.first == k) return q.second;
+                return std::string();
+            };
+            s.copySource = getStr(p + "copy_source").substr(0, kCopyLabelMax);
+            const std::string cm = getStr(p + "copy_model");
+            s.copyModel = cm.empty() ? 0 : strtoull(cm.c_str(), nullptr, 16);
+        } else {
+            s.abs.clear();
+            s.copySource.clear();
+            s.copyModel = 0;
         }
     }
     // Non-story model profiles: model.<16 hex model key>.name / .body.<control key>. Never collides with jason./lucia.
@@ -336,6 +376,11 @@ void save() {
         if (!s.stand) ini.seti(p + "stand", 0);
         if (s.own > 0) ini.set(p + "own_size", num(s.own));
         for (const auto& b : s.base) { char k[16]; snprintf(k, sizeof k, "%08X", b.first); ini.set(p + "base." + k, num(b.second)); }
+        for (const auto& a : s.abs) { char k[16]; snprintf(k, sizeof k, "%08X", a.first); ini.set(p + "abs." + k, num(a.second)); }
+        if (!s.abs.empty()) {
+            if (!s.copySource.empty()) ini.set(p + "copy_source", s.copySource);
+            if (s.copyModel) { char k[32]; snprintf(k, sizeof k, "%016llX", (unsigned long long)s.copyModel); ini.set(p + "copy_model", k); }
+        }
     }
     for (const auto& m : g_models) {
         if (!anyBody(m.second.s)) continue;  // zero = no profile (written until its ped's own body is put back)
@@ -363,7 +408,17 @@ bool anyBody(const Shape& s) { for (float v : s.body) if (v != 0) return true; r
 bool anyFace(const Shape& s) { for (float v : s.face) if (v != 0) return true; return false; }
 bool anyFit(const Shape& s) { for (float v : s.fit) if (v != 0) return true; return false; }
 bool anyBounce(const Shape& s) { return s.bounce[0] > 0 || s.bounce[1] > 0; }
-bool anyActive(const Shape& s) { return anyBody(s) || s.size > 100.f || anyFace(s) || anyFit(s) || anyBounce(s); }
+bool anyAbs(const Shape& s) { return !s.abs.empty(); }
+bool anyActive(const Shape& s) { return anyBody(s) || anyAbs(s) || s.size > 100.f || anyFace(s) || anyFit(s) || anyBounce(s); }
+// A percent slider for control i was moved: the exact-copy targets for that control's ids (more and less) give way
+// to the percent value; the source label stays while other copied controls remain (dropped with the last one).
+void dropAbs(Shape& s, int i) {
+    const Control& c = kControls[i];
+    s.abs.erase(c.more);
+    if (c.less) s.abs.erase(c.less);
+    if (s.abs.empty()) { s.copySource.clear(); s.copyModel = 0; }
+}
+void dropAllAbs(Shape& s) { s.abs.clear(); s.copySource.clear(); s.copyModel = 0; }
 float faceValue(int i, float pct) { return pct >= 0 ? pct / 100.f * kFace[i].hi : -pct / 100.f * kFace[i].lo; }
 
 // ============================================================================================
@@ -1511,6 +1566,8 @@ bool g_baseRead = false;        // this character's own body was read on this pe
 
 // The values each control should have for this character: base + the slider (more / less), clamped.
 // Every control in kControls (0 .. NC-1) for wanted() and applyBodyState(). IDs are compared, not tables.
+// Exact-copy targets (shape.abs: control id -> absolute raw value) win over the slider for the ids they hold; the
+// controls they don't hold (or after a slider for that control moves, dropAbs) are percent/base as before.
 void wanted(const Shape& sh, const std::vector<std::pair<uint32_t, bool>>& present, int count, std::map<uint32_t, float>& out) {
     out.clear();
     auto has = [&](uint32_t id) {
@@ -1518,13 +1575,17 @@ void wanted(const Shape& sh, const std::vector<std::pair<uint32_t, bool>>& prese
         return false;
     };
     auto baseOf = [&](uint32_t id) { auto it = sh.base.find(id); return it != sh.base.end() ? it->second : 0.f; };
+    auto absOf = [&](uint32_t id) { auto it = sh.abs.find(id); return it != sh.abs.end(); };
     for (int i = 0; i < count; ++i) {
         const Control& c = kControls[i];
-        if (!has(c.more) || sh.body[i] == 0) continue;
-        const float s = sh.body[i] / 100.f;
-        const bool pair = c.less && has(c.less);
-        out[c.more] = std::min(kCtlMax, std::max(kCtlMin, baseOf(c.more) + (pair ? std::max(s, 0.f) : s)));
-        if (pair) out[c.less] = std::min(kCtlMax, std::max(kCtlMin, baseOf(c.less) + std::max(-s, 0.f)));
+        if (has(c.more) && sh.body[i] != 0) {
+            const float s = sh.body[i] / 100.f;
+            const bool pair = c.less && has(c.less);
+            if (!absOf(c.more)) out[c.more] = std::min(kCtlMax, std::max(kCtlMin, baseOf(c.more) + (pair ? std::max(s, 0.f) : s)));
+            if (pair && !absOf(c.less)) out[c.less] = std::min(kCtlMax, std::max(kCtlMin, baseOf(c.less) + std::max(-s, 0.f)));
+        }
+        if (has(c.more)) { auto a = sh.abs.find(c.more); if (a != sh.abs.end()) out[c.more] = std::min(kCtlMax, std::max(kCtlMin, a->second)); }
+        if (c.less && has(c.less)) { auto a = sh.abs.find(c.less); if (a != sh.abs.end()) out[c.less] = std::min(kCtlMax, std::max(kCtlMin, a->second)); }
     }
 }
 
@@ -1905,14 +1966,23 @@ void tick(double now) {
     if (!ped) return;
     if (ped != g_ped || who != g_pedWho) {
         // Jason and Lucia can share one ped: what was written for the one played before goes back to that one's own
-        if (ped == g_ped && g_pedWho >= 0 && !g_written.empty()) {
+        const int oldWho = g_pedWho;
+        if (ped == g_ped && oldWho >= 0 && !g_written.empty()) {
             const uintptr_t store = storeOf(ped);
             for (const auto& w : g_written) {
-                auto b = g_s[g_pedWho].base.find(w.first);
-                if (store && b != g_s[g_pedWho].base.end()) guardedSet(store, w.first, b->second);
+                auto b = g_s[oldWho].base.find(w.first);
+                if (store && b != g_s[oldWho].base.end()) guardedSet(store, w.first, b->second);
             }
         }
-        if (ped == g_ped && g_pedWho >= 0 && g_sizeWritten && g_s[g_pedWho].own > 0) sizeSet(ped, g_s[g_pedWho].own - 1.f);
+        if (ped == g_ped && oldWho >= 0 && g_sizeWritten && g_s[oldWho].own > 0) sizeSet(ped, g_s[oldWho].own - 1.f);
+        // A lead switch, a rebuilt/dead respawn or a changed ped: an exact body copy for the character left is tied
+        // to the ped it was applied to; it is dropped (saved) and the ped's own body is what goes back above.
+        if (oldWho >= 0 && (!g_s[oldWho].abs.empty() || !g_s[oldWho].copySource.empty() || g_s[oldWho].copyModel)) {
+            util::log("bodyshape: %s's exact body copy cleared (%s)", whoName(oldWho),
+                      ped != g_ped ? "the ped changed" : "the story character switched");
+            dropAllAbs(g_s[oldWho]);
+            touch();
+        }
         g_written.clear();
         g_fights.clear();
         g_letGo.clear();
@@ -1932,7 +2002,7 @@ void tick(double now) {
             touch();
         }
     }
-    if (!g_baseRead && anyBody(sh)) {
+    if (!g_baseRead && (anyBody(sh) || anyAbs(sh))) {
         if (const uintptr_t store = storeOf(ped)) {
             readBase(store, sh, who);
             g_baseRead = true;
@@ -1942,7 +2012,7 @@ void tick(double now) {
         g_letGo.clear();
         g_fights.clear();
     }
-    if ((anyBody(sh) && g_baseRead) || !g_written.empty()) applyBody(ped, sh, now);
+    if (((anyBody(sh) || anyAbs(sh)) && g_baseRead) || !g_written.empty()) applyBody(ped, sh, now);
     // size: held every frame (the game puts its own back); back to the character's own once. Not before the
     // character's own size is known (it's the floor).
     const float own = sh.own > 0 ? sh.own : 1.f;
@@ -1971,6 +2041,12 @@ void off() {
                 if (b != g_s[g_pedWho].base.end()) guardedSet(store, w.first, b->second);
             }
         if (g_sizeWritten && g_s[g_pedWho].own > 0) sizeSet(g_ped, g_s[g_pedWho].own - 1.f);
+        // Unload: an exact body copy is dropped for the character it was on (the ped's own body went back above).
+        if (!g_s[g_pedWho].abs.empty() || !g_s[g_pedWho].copySource.empty() || g_s[g_pedWho].copyModel) {
+            dropAllAbs(g_s[g_pedWho]);
+            g_dirtySave = true;
+            util::log("bodyshape: %s's exact body copy cleared (unload)", whoName(g_pedWho));
+        }
         util::log("bodyshape: the character's own body put back");
     }
     // The non-story model profile (on g_mped, if any): the ped's own body goes back.
@@ -2052,7 +2128,18 @@ float avgOf(const Shape& s, int kind) {
 }
 void setAll(Shape& s, int kind, float v) {
     for (int i = 0; i < NC; ++i)
-        if (kControls[i].kind == kind) s.body[i] = v;
+        if (kControls[i].kind == kind) {
+            s.body[i] = v;
+            dropAbs(s, i);  // the macro moved these controls: an exact copy's targets for them give way
+        }
+}
+
+// The body sliders on the page are drawn from the character (g_who); a moved slider replaces an exact copy target.
+void sliderMoved(int i) {
+    Shape& s = cur();
+    dropAbs(s, i);
+    g_bodyDirty = true;
+    touch();
 }
 // The body controls the character's body has (a man's body has no breast controls, say).
 std::set<uint32_t> presentControls() {
@@ -2077,6 +2164,7 @@ void randomBody(Shape& s) {
         else if (c.kind == 2) s.body[i] = snap(mus + rnd(-12.f, 12.f), 5.f);
         else s.body[i] = snap(c.less ? rnd(-40.f, 45.f) : rnd(-15.f, 50.f), 5.f);
     }
+    dropAllAbs(s);  // every control moved: the random body is percent sliders, not a copy
 }
 void randomFace(Shape& s) {
     for (int i = 0; i < NF; ++i) s.face[i] = kFace[i].random ? snap(rnd(-60.f, 60.f), 5.f) : 0.f;
@@ -2095,12 +2183,12 @@ void groupPage(ui::Menu& m, int g) {
                          : c.kind == 2 ? "Muscle here: right is more. Body Muscle moves it with the rest."
                          : pair ? "Right is more, left is less than the character's own."
                                 : "Right is more than the character's own.";
-        m.real(c.label, &s.body[i], pair ? -100.f : -50.f, 150.f, 5.f, "%+.0f%%", desc, [] { g_bodyDirty = true; touch(); }).exp();
+        m.real(c.label, &s.body[i], pair ? -100.f : -50.f, 150.f, 5.f, "%+.0f%%", desc, [i] { sliderMoved(i); }).exp();
     }
     m.action("Reset This Page", "Every slider on this page back to the character's own.", [g] {
         Shape& s = cur();
         for (int i = 0; i < NC; ++i)
-            if (kControls[i].group == g) s.body[i] = 0;
+            if (kControls[i].group == g) { s.body[i] = 0; dropAbs(s, i); }
         g_bodyDirty = true;
         touch();
         ui::refresh();
@@ -2203,9 +2291,10 @@ int buildMenu() {
             touch();
             ui::refresh();
         }).exp();
-        m.action("Reset Body", "Every body slider and the size back to the character's own (face, fit and bounce stay).", [] {
+        m.action("Reset Body", "Every body slider, any copied body and the size back to the character's own (face, fit and bounce stay).", [] {
             Shape& s = cur();
             for (float& v : s.body) v = 0;
+            dropAllAbs(s);
             s.size = 100.f;
             g_bodyDirty = true;
             touch();
@@ -2215,7 +2304,7 @@ int buildMenu() {
             Shape& s = cur();
             const auto base = s.base;
             const float own = s.own;
-            s = Shape{};
+            s = Shape{};  // clears any exact body copy and its source too
             s.base = base, s.own = own;
             g_bodyDirty = g_faceDirty = g_fitDirty = g_bounceDirty = true;
             touch();
@@ -2407,6 +2496,244 @@ void controlInfo(int index, ControlInfo* out) {
 }
 Result setControl(int index, float percent) { (void)index; (void)percent; return Result::Unsupported; }
 Result resetModels(bool all) { (void)all; return Result::Unsupported; }
+#endif
+
+#if defined(_WIN32) && defined(_MSC_VER)
+namespace {
+// SEH-guarded ped checks for the copy path (a fault sets g_coreFault, like the other core calls).
+bool guardedDead(const Ped& p) {
+    __try { return PED::IS_PED_DEAD_OR_DYING(p, TRUE) != 0 || ENTITY::IS_ENTITY_DEAD(p) != 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_coreFault.store(true); return true; }
+}
+bool guardedHuman(const Ped& p) {
+    __try { return PED::IS_PED_HUMAN(p) != 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_coreFault.store(true); return false; }
+}
+bool guardedBusy() {
+    __try { return STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS() || CAM::IS_SCREEN_FADED_OUT(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_coreFault.store(true); return true; }
+}
+// Body Shape can run and the player is the story character being coated/shaped now (not loading, switching,
+// transformed or dead). *Who gets JASON/LUCIA when it can.
+Result copyTarget(int* who, std::string* why) {
+    if (who) *who = -1;
+    if (!check()) {
+        if (why) *why = g_why.empty() ? "Body Shape isn't available on this game build" : g_why;
+        return Result::Unsupported;
+    }
+    if (g_coreFault.load()) {
+        if (why) *why = "a body-shape call faulted earlier this session";
+        return Result::Error;
+    }
+    if (game::transformed()) {
+        if (why) *why = "only on Jason or Lucia, the story character you play";
+        return Result::Unsupported;
+    }
+    const Ped me = game::me();
+    if (!game::exists(me) || !game::isPed(me)) {
+        if (why) *why = "the player ped isn't ready yet (loading?)";
+        return Result::Unsupported;
+    }
+    if (guardedDead(me)) {
+        if (why) *why = "the story character is dead or dying";
+        return Result::Unsupported;
+    }
+    if (guardedBusy()) {
+        if (why) *why = "the game is loading or switching characters";
+        return Result::Unsupported;
+    }
+    const int w = playedWho();
+    if (w < 0) {
+        if (why) *why = "only on Jason or Lucia, the story character you play";
+        return Result::Unsupported;
+    }
+    if (who) *who = w;
+    return Result::Ok;
+}
+}  // namespace
+
+// Copy another living human ped's exact body-control values onto the story character played now (fork ABI 1.8).
+// What the story character itself has on the controls is replaced (body percent sliders cleared; base and own kept
+// for Reset/Unload); source controls the target's store lacks are skipped and counted.
+Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
+    if (out) *out = CopyInfo{};
+    if (why) why->clear();
+    int who = -1;
+    const Result tr = copyTarget(&who, why);
+    if (tr != Result::Ok) return tr;
+    const Ped me = game::me();
+    if (source == me || source == game::basePed()) {
+        if (why) *why = "that ped is you or your own story character";
+        return Result::Error;
+    }
+    if (!game::exists(source) || !game::isPed(source)) {
+        if (why) *why = "that ped isn't there now";
+        return Result::BadArg;
+    }
+    if (guardedDead(source)) {
+        if (why) *why = "that ped is dead or dying";
+        return Result::Error;
+    }
+    if (!guardedHuman(source)) {
+        if (why) *why = "only a living human ped has a body to copy";
+        return Result::Error;
+    }
+    if (g_coreFault.load()) {
+        if (why) *why = "a body-shape call faulted (ViceHook.log)";
+        return Result::Error;
+    }
+    const uint64_t model = game::modelOf(source);
+    const std::string label = peds::nameOf(model).substr(0, kCopyLabelMax);
+    const uintptr_t srcPed = uintptr_t(metaped::pedObject(source));
+    const uintptr_t dstPed = uintptr_t(pedObject());
+    if (!srcPed || !dstPed) {
+        if (why) *why = "a ped's body isn't available now";
+        return Result::Error;
+    }
+    const uintptr_t srcStore = storeOf(srcPed), dstStore = storeOf(dstPed);
+    if (g_coreFault.load()) {
+        if (why) *why = "a body-shape call faulted (ViceHook.log)";
+        return Result::Error;
+    }
+    if (!srcStore || !dstStore) {
+        util::log("bodyshape: copy from %s (model %016llX): no body-control store to copy", label.c_str(),
+                  (unsigned long long)model);
+        if (why) *why = "that ped has no body controls to copy";
+        return Result::Error;
+    }
+    std::vector<Dof> src, dst;
+    dofsOf(srcStore, src);
+    dofsOf(dstStore, dst);
+    if (g_coreFault.load()) {
+        if (why) *why = "a body-shape call faulted (ViceHook.log)";
+        return Result::Error;
+    }
+    std::map<uint32_t, float> next;
+    int clamped = 0, skipped = 0;
+    for (const Dof& d : src) {
+        if (!d.has || !ours(d.id) || !std::isfinite(d.value)) continue;
+        bool present = false;
+        for (const Dof& t : dst)
+            if (t.has && t.id == d.id) { present = true; break; }
+        if (!present) { ++skipped; continue; }
+        const float v = std::min(kCtlMax, std::max(kCtlMin, d.value));
+        if (v != d.value) ++clamped;
+        next[d.id] = v;
+    }
+    if (next.empty()) {
+        util::log("bodyshape: copy from %s (model %016llX) -> %s: nothing to copy (%d controls skipped)",
+                  label.c_str(), (unsigned long long)model, whoName(who), skipped);
+        if (why) *why = "that ped has no body controls to copy that this story character also has";
+        return Result::Error;
+    }
+    Shape& sh = g_s[who];
+    sh.abs = next;
+    for (float& v : sh.body) v = 0.f;  // the exact copy replaces the story character's body sliders (base/own kept)
+    sh.copySource = label;
+    sh.copyModel = model;
+    g_bodyDirty = true;
+    g_letGo.clear();
+    g_fights.clear();
+    touch();
+    util::log("bodyshape: copy %s (model %016llX) -> %s: %d controls copied, %d clamped, %d skipped",
+              label.c_str(), (unsigned long long)model, whoName(who), int(next.size()), clamped, skipped);
+    CopyInfo r;
+    r.flags = kCopySupported | kCopyReady | kCopyActive | kCopyExact;
+    r.sourceModel = model;
+    r.sourceLabel = label;
+    r.copied = int(next.size());
+    r.clamped = clamped;
+    r.skipped = skipped;
+    if (out) *out = r;
+    return Result::Ok;
+}
+
+Result copyNearest(float radius, CopyInfo* out, std::string* why) {
+    if (out) *out = CopyInfo{};
+    if (why) why->clear();
+    if (!std::isfinite(radius) || radius < 1.f || radius > 50.f) {
+        if (why) *why = "radius must be between 1 and 50 m";
+        return Result::BadArg;
+    }
+    int who = -1;
+    const Result tr = copyTarget(&who, why);
+    if (tr != Result::Ok) return tr;
+    const Ped me = game::me(), original = game::basePed();
+    const Vector3 c = game::coords(me);
+    Ped best;
+    float bestD = 0.f;
+    for (const Ped& p : game::nearbyPeds(radius, 64)) {
+        if (p == me || p == original) continue;
+        if (!game::exists(p) || !game::isPed(p)) continue;
+        if (bodyguards::isBodyguard(p)) continue;
+        if (guardedDead(p) || !guardedHuman(p)) continue;
+        if (g_coreFault.load()) {
+            if (why) *why = "a body-shape call faulted (ViceHook.log)";
+            return Result::Error;
+        }
+        const float d = game::dist(c, game::coords(p));
+        if (!best.valid() || d < bestD) best = p, bestD = d;
+    }
+    if (!best.valid()) {
+        util::log("bodyshape: copy nearest: no living human ped within %.1f m", double(radius));
+        if (why) *why = "no living human ped nearby to copy a body from";
+        return Result::Error;
+    }
+    return copyFromPed(best, out, why);
+}
+
+CopyInfo copyInfo() {
+    CopyInfo r;
+    if (!check() || g_coreFault.load()) return r;
+    r.flags |= kCopySupported;
+    int who = -1;
+    const bool ready = copyTarget(&who, nullptr) == Result::Ok;
+    if (ready) r.flags |= kCopyReady;
+    if (who < 0) {  // transformed or loading: name the story character the stored copy belongs to, when known
+        const Ped b = game::basePed();
+        if (game::exists(b) && game::isPed(b)) who = whoOf(b);
+    }
+    if (who >= 0) {
+        const Shape& sh = g_s[who];
+        if (!sh.abs.empty()) {
+            r.flags |= kCopyActive | kCopyExact;
+            r.copied = int(sh.abs.size());
+            r.sourceModel = sh.copyModel;
+            r.sourceLabel = sh.copySource;
+        }
+    }
+    return r;
+}
+
+Result copyClear() {
+    int who = -1;
+    const Result tr = copyTarget(&who, nullptr);
+    if (tr != Result::Ok) return tr;
+    Shape& sh = g_s[who];
+    if (sh.abs.empty() && sh.copySource.empty() && !sh.copyModel) return Result::Ok;
+    dropAllAbs(sh);
+    g_bodyDirty = true;
+    g_letGo.clear();
+    g_fights.clear();
+    touch();
+    util::log("bodyshape: %s's exact body copy cleared", whoName(who));
+    return Result::Ok;
+}
+#else
+Result copyFromPed(const Ped& source, CopyInfo* out, std::string* why) {
+    (void)source;
+    if (out) *out = CopyInfo{};
+    if (why) *why = "needs game build 1.0.2.1";
+    return Result::Unsupported;
+}
+Result copyNearest(float radius, CopyInfo* out, std::string* why) {
+    (void)radius;
+    if (out) *out = CopyInfo{};
+    if (why) *why = "needs game build 1.0.2.1";
+    return Result::Unsupported;
+}
+CopyInfo copyInfo() { return CopyInfo{}; }
+Result copyClear() { return Result::Unsupported; }
 #endif
 
 // Reset Kerosene (0.12.0, #101): both characters' body, size, face, fit and bounce back to their own, saved at once.

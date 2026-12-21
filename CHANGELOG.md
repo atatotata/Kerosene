@@ -7,11 +7,32 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 7 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`), appended after `world_timers_reset`.**
+**World API ABI minor 8 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
-**Body Shape for non-story models; remembered takeover and Auto-Resume.**
+**Exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
+
+- **`body_shape_copy_from_ped` / `body_shape_copy_nearest` / `body_shape_copy_info` / `body_shape_copy_clear`** (World
+  API fork ABI minor 8; appended after `takeover_resume_now`): copy another living human ped's absolute body-control
+  values (`kControls`, the 35 body controls only) onto the story character played now (Jason or Lucia only;
+  `KEROSENE_UNSUPPORTED` when transformed, loading, switching, screen faded or dead). Source peds are validated
+  (own `KeroHandle`, living human, not the player, the hidden story ped or a bodyguard for `_nearest`, has a body store
+  and at least one control the character's store also has; otherwise nothing is written and `KEROSENE_ERROR` /
+  `KEROSENE_BAD_ARG` is returned). `_nearest(radius, out)` scans 1-50 m (`KEROSENE_BAD_ARG` outside). The copy stores
+  exact raw targets clamped to -0.5..1.5 per control id in the character's `Shape::abs` map, zeroes all body percent
+  sliders so it replaces them, keeps `base`/`own` (restore target), records the source model key and display label,
+  and is saved under the existing `jason.*`/`lucia.*` keys: `jason.abs.<8-hex id>=<float>`, `jason.copy_source`,
+  `jason.copy_model` (same for `lucia`, 128-entry cap, validated/clamped on load, no keys written when empty). Applied
+  every tick as absolute targets for the controls present on the ped; unchanged controls keep the percent/base
+  behavior, and the same fight/let-go/restore handling applies. Moving a slider for a control (or a Body macro, Reset
+  This Page, Random Body, Reset Body) drops the exact targets for its ids, and the source label/model go when none
+  remain; Reset Everything, `bodyshape::resetAll()` (Reset Kerosene), `bodyshape::off()` (Unload) and ped/character
+  changes clear the copy and restore the character's own base. `_info` fills `KeroBodyCopyV1` (`size`, `flags`
+  `KEROSENE_BODYCOPY_*` SUPPORTED/READY/ACTIVE/EXACT, `copied`, `clamped`, `skipped`, `source_model`,
+  `source_label[64]`); `_clear` drops the copy for the character played now (`KEROSENE_OK`; `KEROSENE_UNSUPPORTED`
+  when not on Jason/Lucia). UI-fiber calls, guarded SEH core (`g_coreFault`), no waits; return codes `KEROSENE_OK`,
+  `KEROSENE_BAD_ARG`, `KEROSENE_BAD_HANDLE`, `KEROSENE_NOT_ACTIVE`, `KEROSENE_UNSUPPORTED`, `KEROSENE_ERROR`.
 
 - **`body_shape_info` / `body_shape_control` / `body_shape_set` / `body_shape_reset`** (World API fork ABI 1.7, minor
   7; appended after `world_timers_reset`): a per-model Body Shape profile of the 35 body controls (`kControls`, no face,

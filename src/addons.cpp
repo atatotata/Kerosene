@@ -2518,6 +2518,68 @@ int32_t KEROSENE_CALL api_body_shape_reset(void* ctx, int32_t all) {
     return bodyShapeCode(bodyshape::resetModels(all != 0));
 }
 
+// Exact body copy for the story character (fork ABI 1.8, minor 8): bodyshape.cpp does the work; UI fiber.
+namespace {
+KeroBodyCopyV1 copyProto(const bodyshape::CopyInfo& c) {
+    KeroBodyCopyV1 r{};
+    r.size = sizeof(r);
+    if (c.flags & bodyshape::kCopySupported) r.flags |= KEROSENE_BODYCOPY_SUPPORTED;
+    if (c.flags & bodyshape::kCopyReady) r.flags |= KEROSENE_BODYCOPY_READY;
+    if (c.flags & bodyshape::kCopyActive) r.flags |= KEROSENE_BODYCOPY_ACTIVE;
+    if (c.flags & bodyshape::kCopyExact) r.flags |= KEROSENE_BODYCOPY_EXACT;
+    r.copied = uint32_t(std::max(0, c.copied));
+    r.clamped = uint32_t(std::max(0, c.clamped));
+    r.skipped = uint32_t(std::max(0, c.skipped));
+    r.source_model = c.sourceModel;
+    snprintf(r.source_label, sizeof r.source_label, "%s", c.sourceLabel.c_str());
+    return r;
+}
+bool copyOutOk(const KeroBodyCopyV1* out) { return out && (!out->size || out->size >= sizeof(KeroBodyCopyV1)); }
+}  // namespace
+
+int32_t KEROSENE_CALL api_body_shape_copy_from_ped(void* ctx, KeroHandle source, KeroBodyCopyV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!copyOutOk(out)) return KEROSENE_BAD_ARG;
+    const engine::Handle h = toEngineHandle(source);
+    if (!engine::entity::exists(h) || !engine::entity::isPed(h)) return KEROSENE_BAD_HANDLE;
+    bodyshape::CopyInfo ci;
+    std::string why;
+    const int32_t rc = bodyShapeCode(bodyshape::copyFromPed(toEntity(h), &ci, &why));
+    if (rc != KEROSENE_OK) util::log("addon %s: body_shape_copy_from_ped: %d %s", a->info.id, rc, why.c_str());
+    *out = copyProto(ci);
+    return rc;
+}
+
+int32_t KEROSENE_CALL api_body_shape_copy_nearest(void* ctx, float radius, KeroBodyCopyV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!copyOutOk(out)) return KEROSENE_BAD_ARG;
+    if (!std::isfinite(radius) || radius < 1.f || radius > 50.f) return KEROSENE_BAD_ARG;
+    bodyshape::CopyInfo ci;
+    std::string why;
+    const int32_t rc = bodyShapeCode(bodyshape::copyNearest(radius, &ci, &why));
+    if (rc != KEROSENE_OK) util::log("addon %s: body_shape_copy_nearest: %d %s", a->info.id, rc, why.c_str());
+    *out = copyProto(ci);
+    return rc;
+}
+
+int32_t KEROSENE_CALL api_body_shape_copy_info(void* ctx, KeroBodyCopyV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!copyOutOk(out)) return KEROSENE_BAD_ARG;
+    *out = copyProto(bodyshape::copyInfo());
+    return KEROSENE_OK;
+}
+
+int32_t KEROSENE_CALL api_body_shape_copy_clear(void* ctx) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const int32_t rc = bodyShapeCode(bodyshape::copyClear());
+    if (rc != KEROSENE_OK) util::log("addon %s: body_shape_copy_clear: %d", a->info.id, rc);
+    return rc;
+}
+
 int32_t KEROSENE_CALL api_takeover_info(void* ctx, KeroTakeoverInfoV1* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4298,6 +4360,10 @@ void fillApi(Addon& a) {
     t.takeover_forget = api_takeover_forget;
     t.takeover_set_auto = api_takeover_set_auto;
     t.takeover_resume_now = api_takeover_resume_now;
+    t.body_shape_copy_from_ped = api_body_shape_copy_from_ped;
+    t.body_shape_copy_nearest = api_body_shape_copy_nearest;
+    t.body_shape_copy_info = api_body_shape_copy_info;
+    t.body_shape_copy_clear = api_body_shape_copy_clear;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

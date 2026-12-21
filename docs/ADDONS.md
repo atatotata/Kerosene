@@ -1468,14 +1468,15 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.7 in this fork)
+### World API (ABI 1.8 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 7: the World API tail starts at minor 6 (everything from `player_pos` through
-`world_timers_reset`) and the minor-7 Body Shape and Remembered Takeover calls are appended at the end of the table
-below. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+The current fork ABI is minor 8: the World API tail starts at minor 6 (everything from `player_pos` through
+`world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, and the minor-8 exact body copy
+calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
+appended after `takeover_resume_now`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1524,6 +1525,10 @@ Kerosene.
 | `takeover_forget()` | UI | forget the remembered model and outfit (Auto-Resume setting kept) |
 | `takeover_set_auto(on)` | UI | turn Auto-Resume (0/1) on or off; it applies from the next save load |
 | `takeover_resume_now()` | UI | queue a worker job that brings the remembered model and outfit back now |
+| `body_shape_copy_from_ped(source, &info)` | UI | copy another living human ped's absolute body controls onto the story character played now (`KeroBodyCopyV1`) |
+| `body_shape_copy_nearest(radius, &info)` | UI | copy the nearest living human ped within 1-50 m (not you, your story character or a bodyguard) |
+| `body_shape_copy_info(&info)` | UI | the story character's stored exact body copy (flags, copied count, source model/label): `KeroBodyCopyV1` |
+| `body_shape_copy_clear()` | UI | drop the story character's exact body copy and its source; their own body goes back |
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
@@ -1660,6 +1665,53 @@ skipped (not-now) tries don't count. **Explicit Restore Original Character** cle
 exact outfit) so it does not come back on the next load; the game's own restores (Phone Guard, death, Failsafe, the
 story's switches) do not clear it. **Reset Kerosene** (Reset Settings to Defaults / Reset Everything) moves
 `takeover.ini` aside with the other settings files, clearing the remembered record and Auto-Resume.
+
+**Exact body copy onto the story character (fork ABI minor 8).** `body_shape_copy_from_ped`,
+`body_shape_copy_nearest`, `body_shape_copy_info` and `body_shape_copy_clear` (appended after
+`takeover_resume_now`) copy another living human ped's absolute body-control values onto the story character the
+player is playing now (Jason or Lucia only; `KEROSENE_UNSUPPORTED` when transformed, loading, switching, a
+cutscene-faded screen, or dead). They are UI-fiber calls (no waits; `KEROSENE_NOT_ACTIVE` when the addon is not
+running) and all memory reads go through the Body Shape core's SEH-guarded paths (`g_coreFault`, same as the other
+`body_shape_*` calls). `out` must be non-null with `out->size` 0 or at least `sizeof(KeroBodyCopyV1)`
+(`KEROSENE_BAD_ARG` otherwise). `KeroBodyCopyV1`: `size`, `flags` `KEROSENE_BODYCOPY_*` (`SUPPORTED` 1 runtime
+works, `READY` 2 the player is the story character and can be copied onto now, `ACTIVE` 4 an exact copy is stored
+for the story character, `EXACT` 8 stored as absolute control targets), `copied` (stored controls in
+`copy_info`; controls set now in the copy calls), `clamped` (source values clamped into -0.5..1.5; copy calls
+only), `skipped` (source controls the character's body store lacks; copy calls only), `reserved` (0),
+`source_model`, `source_label[64]` (display name, at most 63 chars).
+
+`body_shape_copy_from_ped(source, out)` validates `source` through its `KeroHandle` (`KEROSENE_BAD_HANDLE` when it
+is not a live ped now) and refuses (`KEROSENE_ERROR`) the player ped, the hidden story ped, a dead or dying ped, a
+non-human ped, or a ped with no body-control store / no controls the story character's store also has ("nothing to
+copy"); the source is left untouched. It reads both ped body stores (raw control values, only the 35 `kControls`
+ids), copies every source control the character's store has and is finite, clamps values to -0.5..1.5, counts the
+rest as `skipped`. On success the character's stored exact copy (`Shape::abs` + source) is replaced, every body
+percent slider (`body[]`) is zeroed so the copy replaces them, the character's `base` and `own` size are kept (they
+are the restore target), and the settings are saved to `bodyshape.ini` with the usual debounce and marked dirty
+(`failsafe::beforeChange("Body Shape")`). `body_shape_copy_nearest(radius, out)` does the same with the nearest
+living human ped within `radius` metres (`KEROSENE_BAD_ARG` unless finite 1..50), skipping the player, the hidden
+story character and bodyguards (`KEROSENE_ERROR` when nobody qualifies); it then calls the same core copy.
+
+Storage: `<who>.abs.<8-hex control id>=<float>` per copied control id (both `more` and `less` ids of the 35
+controls), `<who>.copy_source>=<label>` and `<who>.copy_model>=<16-hex model key>`, under the same
+`jason.*`/`lucia.*` scheme as body/face/fit/bounce/base in `bodyshape.ini`. On load only
+known control ids are accepted, values are clamped to -0.5..1.5 and non-finite ones skipped (128 entries cap); an
+empty `abs` drops the source fields, and saving writes no copy keys when none is stored. `body_shape_copy_info(out)`
+returns `KEROSENE_OK` and the stored state of the story character played now; while transformed or loading it
+reports `KEROSENE_BODYCOPY_READY` clear and, when the story ped is known (`game::basePed()`), that character's
+stored copy (`copied`, `source_model`, `source_label`). `body_shape_copy_clear()` drops the stored copy and source
+for the story character played now (`KEROSENE_OK` also when nothing was stored; `KEROSENE_UNSUPPORTED` when not
+playing Jason or Lucia now); the character's own body returns on the next tick.
+
+Applying: the copy values are absolute raw targets (`[-0.5, 1.5]`) written to the ped's body-control store every
+tick through the existing apply path (same fight counter, 45-in-3 s let-go and dirty reset, base restore and
+failsafe handling); controls not in the copy keep the existing percent/base behavior. Moving a body slider for a
+control (Wardrobe > Body Shape), a Body Fat/Muscle macro or Random Body drops the copy targets for the controls
+moved (both their `more` and `less` ids) and the slider applies as percent; the source label/model are cleared
+when no copied controls remain. Reset Body, Reset Everything, `bodyshape::resetAll()` (Reset Kerosene),
+`bodyshape::off()` (Unload) and a character switch or ped change (death/respawn/rebuild) clear the exact copy and
+restore the character's own base values through the existing restore logic. While transformed the copy stays
+stored (not applied on the hidden ped) and comes back when the same story ped is played again.
 
 **Ped ammo (emulated).** `ped_ammo_get` and `ped_ammo_set` (appended after `ped_release`) are the finite-ammo pair
 for an owned ped (World API, adopted, or one spawned with `spawn_ped`). No native on game build 1.0.2.1 reads or sets
@@ -1803,6 +1855,7 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.1 | 0.10.0 | Events (`subscribe`), `menu_clear` for lists that change, headings, text prompts, saved values (`item_set_saved`), your data folder, `get_state`, adding vehicles, peds, scenarios and locations to Kerosene's lists |
 | 1.2 | 0.12.1 | Spawning vehicles, peds and props through Kerosene's spawner (`spawn_*`, `delete_spawned`), `model_key`, `model_kind`, `get_player_position` (Kyuhl, #102) |
 | 1.3 | 0.13.5 | The Workshop (`KEROSENE_ADDON_MANIFEST`, `get_workshop_info`, `open_workshop_page`, `KEROSENE_EVENT_ADDON_UPDATE_READY`). Drawing on the screen: HUD widgets the player places, shapes, panels, text in eight fonts or your own, pictures from files or pixels, clipping, world-to-screen (`hud_*`, `draw_*`, `texture_*`, `font_load`). Hotkeys the player rebinds, reading keys, typed text, the pad and the mouse, and keeping input from the game (`register_hotkey`, `hotkey_*`, `key_state`, `text_typed`, `pad_state`, `mouse_state`, `mouse_in_hud`, `input_capture`, `block_key`). The game's events (player spawned or died, vehicle entered or left, wanted level, missions, saves) and named events with JSON between addons, ViceHook plugins and Lua mods (`emit_event`, `subscribe_named`, `json_get`, `json_quote`, `KEROSENE_EVENT_NAMED`). Services and dependencies: addons that need others, started in order and held back with the reason (`KEROSENE_ADDON_REQUIRES`), functions one addon offers and others call (`publish`, `call`, `call_reply`, `publish_interface`, `get_interface`), finding addons and services (`has_addon`, `addon_info`, `service_info`, `kerosene.addons`), and addons and services coming and going (`KEROSENE_EVENT_ADDON_STARTED`, `_STOPPED`, `_SERVICE_ADDED`, `_REMOVED`) |
-| 1.3 + fork minor 6 | 0.14.2-alpha fork | The World API tail after upstream's 1.3 fields: `player_pos` through `world_timers_reset` (see "World API (ABI 1.7 in this fork)") |
+| 1.3 + fork minor 6 | 0.14.2-alpha fork | The World API tail after upstream's 1.3 fields: `player_pos` through `world_timers_reset` (see "World API (ABI 1.8 in this fork)") |
 | 1.3 + fork minor 7 | 0.14.2-alpha fork | Appended after `world_timers_reset`: `body_shape_info`, `body_shape_control`, `body_shape_set`, `body_shape_reset`, `takeover_info`, `takeover_remember`, `takeover_forget`, `takeover_set_auto`, `takeover_resume_now` |
+| 1.3 + fork minor 8 | 0.14.2-alpha fork | Appended after `takeover_resume_now`: `body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear` (exact body copy onto the story character; `KeroBodyCopyV1`, `KEROSENE_BODYCOPY_*`) |
 
