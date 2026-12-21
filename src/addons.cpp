@@ -1578,6 +1578,25 @@ int32_t KEROSENE_CALL api_ped_accuracy(void* ctx, KeroHandle ped, int32_t accura
     return engine::ped::setAccuracyGuarded(p, int(accuracy)) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
+// The crew loop shared by spawn_vehicle_crew / spawn_air_crew / spawn_boat_crew and their *_crew_model forms:
+// makes up to `crew` peds of `crewKey` (already resolved) beside `base`, seats them in `vh` (first in the driver
+// seat) and hands them to the addon. Returns the ped count made.
+static int32_t seatCrew(Addon& a, const engine::Handle& vh, engine::Vec3 base, float heading, int32_t crew,
+                        uint32_t pedsCap, uint64_t crewKey, KeroHandle* outPeds) {
+    int32_t made = 0;
+    for (int32_t i = 0; i < crew && uint32_t(i) < pedsCap; ++i) {
+        engine::Handle ph;
+        engine::Vec3 spot = base;
+        spot.x += 0.5f * float(i + 1);
+        if (!engine::assets::createPed(crewKey, spot, heading, &ph) || !ph.valid()) break;
+        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : i - 1);
+        a.world.peds.push_back(ph);
+        outPeds[i] = toKeroHandle(ph);
+        ++made;
+    }
+    return made;
+}
+
 static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float heading, KeroHandle* out) {  // (not in the table: upstream spawn_ped owns the name; see spawn_ped_placed)
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -1596,9 +1615,12 @@ static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float
     return KEROSENE_OK;
 }
 
-int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
-                                             uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
-                                             uint32_t peds_cap) {
+// Shared body of spawn_vehicle_crew and spawn_vehicle_crew_model. explicitCrew false: crewArg is a
+// KEROSENE_CATEGORY_* resolved to its model after the vehicle is made (the original behaviour). true: crewArg is a
+// model key that must resolve and load before anything is spawned, and every crew ped uses it.
+static int32_t spawnVehicleCrew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew, uint64_t crewArg,
+                                bool explicitCrew, KeroHandle* out_vehicle, KeroHandle* out_peds, uint32_t peds_cap,
+                                const char* op) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
@@ -1608,6 +1630,8 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
     if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
+    uint64_t crewKey = explicitCrew ? resolveModel(crewArg) : 0;
+    if (explicitCrew && !crewKey) return KEROSENE_BAD_ARG;
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
         worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
@@ -1620,8 +1644,17 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
     // vehicle on the ground and mark it a mission entity so it does not despawn under the addon.
     static double lastSpawnLog = 0;
     const double spawnStarted = util::now();
+    bool crewLoaded = false;
+    if (explicitCrew && crew > 0) {
+        if (!game::loadModel(crewKey, 5000)) {
+            util::log("world: %s: crew model 0x%016llX did not load in 5 s", op, (unsigned long long)crewKey);
+            return KEROSENE_ERROR;
+        }
+        crewLoaded = true;
+    }
     if (!game::loadModel(key, 5000)) {
-        util::log("world: spawn_vehicle_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        util::log("world: %s: model 0x%016llX did not load in 5 s", op, (unsigned long long)key);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     engine::Vec3 spawnAt = toVec(at);
@@ -1635,8 +1668,9 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
     const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
     game::releaseModel(key);
     if (!spawned) {
-        util::log("world: spawn_vehicle_crew: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f",
-                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        util::log("world: %s: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f", op, (unsigned long long)key,
+                  spawnAt.x, spawnAt.y, spawnAt.z);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     const engine::Handle vh = toHandle(v);
@@ -1645,24 +1679,34 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
     const double nowSpawn = util::now();
     if (nowSpawn - lastSpawnLog >= 2.0) {
         lastSpawnLog = nowSpawn;
-        util::log("world: spawn_vehicle_crew 0x%016llX at %.1f %.1f %.1f (heading %.1f) in %.0f ms", (unsigned long long)key,
+        util::log("world: %s 0x%016llX at %.1f %.1f %.1f (heading %.1f) in %.0f ms", op, (unsigned long long)key,
                   spawnAt.x, spawnAt.y, spawnAt.z, double(heading), (nowSpawn - spawnStarted) * 1000.0);
     }
     a->world.vehicles.push_back(vh);
     if (out_vehicle) *out_vehicle = toKeroHandle(vh);
-    const uint64_t crewModel = resolveModel(category);
-    int32_t made = 0;
-    for (int32_t i = 0; i < crew && uint32_t(i) < peds_cap; ++i) {
-        engine::Handle ph;
-        engine::Vec3 spot = toVec(at);
-        spot.x += 0.5f * float(i + 1);
-        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : i - 1);
-        a->world.peds.push_back(ph);
-        out_peds[i] = toKeroHandle(ph);
-        ++made;
-    }
+    if (!explicitCrew) crewKey = resolveModel(crewArg);
+    const int32_t made = seatCrew(*a, vh, toVec(at), heading, crew, peds_cap, crewKey, out_peds);
+    if (crewLoaded) game::releaseModel(crewKey);
     return made;
+}
+
+int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                             uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                             uint32_t peds_cap) {
+    return spawnVehicleCrew(ctx, model, at, heading, crew, category, false, out_vehicle, out_peds, peds_cap,
+                            "spawn_vehicle_crew");
+}
+
+int32_t KEROSENE_CALL api_spawn_vehicle_crew_model(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                                   uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                   int32_t peds_cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
+    if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;
+    if (peds_cap < 0) return KEROSENE_BAD_ARG;  // the signed cap of the newer calls: a negative one is an argument error
+    return spawnVehicleCrew(ctx, model, at, heading, crew, crew_model, true, out_vehicle, out_peds, uint32_t(peds_cap),
+                            "spawn_vehicle_crew_model");
 }
 
 int32_t KEROSENE_CALL api_despawn(void* ctx, KeroHandle entity) {
@@ -2775,9 +2819,10 @@ int32_t KEROSENE_CALL api_takeover_resume_now(void* ctx) {
     return ok ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
-int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
-                                         int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
-                                         int32_t peds_cap) {
+// Shared body of spawn_air_crew and spawn_air_crew_model (see spawnVehicleCrew for explicitCrew).
+static int32_t spawnAirCrew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew, uint64_t crewArg,
+                            bool explicitCrew, KeroHandle* out_vehicle, KeroHandle* out_peds, int32_t peds_cap,
+                            const char* op) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
@@ -2787,9 +2832,11 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
     if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
+    uint64_t crewKey = explicitCrew ? resolveModel(crewArg) : 0;
+    if (explicitCrew && !crewKey) return KEROSENE_BAD_ARG;
     const engine::vehicle::AirKind air = engine::vehicle::airKind(key);
     if (air == engine::vehicle::AirKind::None) {
-        util::log("world: spawn_air_crew: 0x%016llX is not a helicopter or plane", (unsigned long long)key);
+        util::log("world: %s: 0x%016llX is not a helicopter or plane", op, (unsigned long long)key);
         return KEROSENE_BAD_ARG;
     }
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
@@ -2800,8 +2847,17 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
+    bool crewLoaded = false;
+    if (explicitCrew && crew > 0) {
+        if (!game::loadModel(crewKey, 5000)) {
+            util::log("world: %s: crew model 0x%016llX did not load in 5 s", op, (unsigned long long)crewKey);
+            return KEROSENE_ERROR;
+        }
+        crewLoaded = true;
+    }
     if (!game::loadModel(key, 5000)) {
-        util::log("world: spawn_air_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        util::log("world: %s: model 0x%016llX did not load in 5 s", op, (unsigned long long)key);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     // at.z is the altitude above the ground; no collision wait or ground snap (the aircraft starts in the air).
@@ -2813,8 +2869,9 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
     const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
     game::releaseModel(key);
     if (!spawned) {
-        util::log("world: spawn_air_crew: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f",
-                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        util::log("world: %s: the game made no vehicle for 0x%016llX at %.1f %.1f %.1f", op, (unsigned long long)key,
+                  spawnAt.x, spawnAt.y, spawnAt.z);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     const engine::Handle vh = toHandle(v);
@@ -2827,22 +2884,27 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
     }
     a->world.vehicles.push_back(vh);
     if (out_vehicle) *out_vehicle = toKeroHandle(vh);
-    util::log("world: spawn_air_crew 0x%016llX (%s) at %.1f %.1f %.1f (heading %.1f)", (unsigned long long)key,
+    util::log("world: %s 0x%016llX (%s) at %.1f %.1f %.1f (heading %.1f)", op, (unsigned long long)key,
               air == engine::vehicle::AirKind::Plane ? "plane" : "heli", spawnAt.x, spawnAt.y, spawnAt.z,
               double(heading));
-    const uint64_t crewModel = resolveModel(uint64_t(category));
-    int32_t made = 0;
-    for (int32_t i = 0; i < crew && i < peds_cap; ++i) {
-        engine::Handle ph;
-        engine::Vec3 spot = spawnAt;
-        spot.x += 0.5f * float(i + 1);
-        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : i - 1);
-        a->world.peds.push_back(ph);
-        out_peds[i] = toKeroHandle(ph);
-        ++made;
-    }
+    if (!explicitCrew) crewKey = resolveModel(crewArg);
+    const int32_t made = seatCrew(*a, vh, spawnAt, heading, crew, uint32_t(peds_cap), crewKey, out_peds);
+    if (crewLoaded) game::releaseModel(crewKey);
     return made;
+}
+
+int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                         int32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                         int32_t peds_cap) {
+    return spawnAirCrew(ctx, model, at, heading, crew, uint64_t(category), false, out_vehicle, out_peds, peds_cap,
+                        "spawn_air_crew");
+}
+
+int32_t KEROSENE_CALL api_spawn_air_crew_model(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                               uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                               int32_t peds_cap) {
+    return spawnAirCrew(ctx, model, at, heading, crew, crew_model, true, out_vehicle, out_peds, peds_cap,
+                        "spawn_air_crew_model");
 }
 
 int32_t KEROSENE_CALL api_air_task(void* ctx, KeroHandle vehicle, int32_t mode, KeroVec3 at, KeroHandle target,
@@ -3143,9 +3205,10 @@ int32_t KEROSENE_CALL api_find_shore(void* ctx, KeroVec3 from, KeroVec3 toward, 
     return KEROSENE_OK;
 }
 
-int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
-                                          uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
-                                          uint32_t peds_cap) {
+// Shared body of spawn_boat_crew and spawn_boat_crew_model (see spawnVehicleCrew for explicitCrew).
+static int32_t spawnBoatCrew(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew, uint64_t crewArg,
+                             bool explicitCrew, KeroHandle* out_vehicle, KeroHandle* out_peds, uint32_t peds_cap,
+                             const char* op) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (out_vehicle) *out_vehicle = KEROSENE_HANDLE_NONE;
@@ -3154,8 +3217,10 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
     if (crew > 0 && !out_peds) return KEROSENE_BAD_ARG;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
+    uint64_t crewKey = explicitCrew ? resolveModel(crewArg) : 0;
+    if (explicitCrew && !crewKey) return KEROSENE_BAD_ARG;
     if (!engine::vehicle::isBoat(key)) {
-        util::log("world: spawn_boat_crew: 0x%016llX is not a boat", (unsigned long long)key);
+        util::log("world: %s: 0x%016llX is not a boat", op, (unsigned long long)key);
         return KEROSENE_BAD_ARG;
     }
     if (a->world.vehicles.size() >= size_t(KEROSENE_MAX_WORLD_VEHICLES)) {
@@ -3166,8 +3231,17 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
+    bool crewLoaded = false;
+    if (explicitCrew && crew > 0) {
+        if (!game::loadModel(crewKey, 5000)) {
+            util::log("world: %s: crew model 0x%016llX did not load in 5 s", op, (unsigned long long)crewKey);
+            return KEROSENE_ERROR;
+        }
+        crewLoaded = true;
+    }
     if (!game::loadModel(key, 5000)) {
-        util::log("world: spawn_boat_crew: model 0x%016llX did not load in 5 s", (unsigned long long)key);
+        util::log("world: %s: model 0x%016llX did not load in 5 s", op, (unsigned long long)key);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     // No collision wait and no ground snap: a boat sits on the water surface, 0.3 m above it.
@@ -3178,8 +3252,9 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
     const bool spawned = game::createVehicle(key, toVector3(spawnAt), heading, &v) && v.valid();
     game::releaseModel(key);
     if (!spawned) {
-        util::log("world: spawn_boat_crew: the game made no boat for 0x%016llX at %.1f %.1f %.1f",
-                  (unsigned long long)key, spawnAt.x, spawnAt.y, spawnAt.z);
+        util::log("world: %s: the game made no boat for 0x%016llX at %.1f %.1f %.1f", op, (unsigned long long)key,
+                  spawnAt.x, spawnAt.y, spawnAt.z);
+        if (crewLoaded) game::releaseModel(crewKey);
         return KEROSENE_ERROR;
     }
     const engine::Handle vh = toHandle(v);
@@ -3187,21 +3262,27 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
     engine::vehicle::engineOn(vh);
     a->world.vehicles.push_back(vh);
     if (out_vehicle) *out_vehicle = toKeroHandle(vh);
-    util::log("world: spawn_boat_crew 0x%016llX at %.1f %.1f %.1f (heading %.1f)", (unsigned long long)key,
-              spawnAt.x, spawnAt.y, spawnAt.z, double(heading));
-    const uint64_t crewModel = resolveModel(category);
-    int32_t made = 0;
-    for (uint32_t i = 0; i < crew && i < peds_cap; ++i) {
-        engine::Handle ph;
-        engine::Vec3 spot = spawnAt;
-        spot.x += 0.5f * float(i + 1);
-        if (!engine::assets::createPed(crewModel, spot, heading, &ph) || !ph.valid()) break;
-        engine::ped::putInVehicleGuarded(ph, vh, i == 0 ? -1 : int(i) - 1);
-        a->world.peds.push_back(ph);
-        out_peds[i] = toKeroHandle(ph);
-        ++made;
-    }
+    util::log("world: %s 0x%016llX at %.1f %.1f %.1f (heading %.1f)", op, (unsigned long long)key, spawnAt.x, spawnAt.y,
+              spawnAt.z, double(heading));
+    if (!explicitCrew) crewKey = resolveModel(crewArg);
+    // crew is at most the world ped cap here (the check above), so it fits the shared crew loop's int32_t.
+    const int32_t made = seatCrew(*a, vh, spawnAt, heading, int32_t(crew), peds_cap, crewKey, out_peds);
+    if (crewLoaded) game::releaseModel(crewKey);
     return made;
+}
+
+int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                          uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                          uint32_t peds_cap) {
+    return spawnBoatCrew(ctx, model, at, heading, crew, uint64_t(category), false, out_vehicle, out_peds, peds_cap,
+                         "spawn_boat_crew");
+}
+
+int32_t KEROSENE_CALL api_spawn_boat_crew_model(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                                uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                uint32_t peds_cap) {
+    return spawnBoatCrew(ctx, model, at, heading, crew, crew_model, true, out_vehicle, out_peds, peds_cap,
+                         "spawn_boat_crew_model");
 }
 
 int32_t KEROSENE_CALL api_boat_drive_to(void* ctx, KeroHandle boat, KeroVec3 at, float speed, int32_t beach) {
@@ -4513,6 +4594,9 @@ void fillApi(Addon& a) {
     t.body_shape_model_info = api_body_shape_model_info;
     t.body_shape_copy_from_model = api_body_shape_copy_from_model;
     t.wanted_state_get = api_wanted_state_get;
+    t.spawn_vehicle_crew_model = api_spawn_vehicle_crew_model;
+    t.spawn_air_crew_model = api_spawn_air_crew_model;
+    t.spawn_boat_crew_model = api_spawn_boat_crew_model;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

@@ -11,12 +11,13 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.11, minor 11) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.12, minor 12) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
- * body_shape_copy_from_model). Check KEROSENE_API_HAS(api, field)
+ * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
+ * after wanted_state_get). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -31,7 +32,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 11u
+#define KEROSENE_ADDON_ABI_MINOR 12u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1536,6 +1537,23 @@ typedef struct KeroseneApiV1 {
      * read live on every call (0 when the heat has ended). On a game build without heat support (not 1.0.2.1) heat
      * is -1 with KEROSENE_WANTED_HEAT_UNSUPPORTED and no look is started. */
     int32_t(KEROSENE_CALL* wanted_state_get)(void* ctx, KeroWantedStateV1* out);
+
+    /* spawn_vehicle_crew_model (fork ABI 1.12, minor 12): appended after wanted_state_get. Worker: like
+     * spawn_vehicle_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_vehicle_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading,
+                                                     int32_t crew, uint64_t crew_model, KeroHandle* out_vehicle,
+                                                     KeroHandle* out_peds, int32_t peds_cap);
+    /* Worker: like spawn_air_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_air_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                                 uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                 int32_t peds_cap);
+    /* Worker: like spawn_boat_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_boat_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                                  uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                  uint32_t peds_cap);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

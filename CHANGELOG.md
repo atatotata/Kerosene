@@ -7,12 +7,22 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 11 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 12 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
-**Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
+**Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`** (World API fork ABI minor 12;
+  appended after `wanted_state_get`): worker-only forms of `spawn_vehicle_crew`, `spawn_air_crew` and
+  `spawn_boat_crew` that take `crew_model` (a model key, not a category) instead of the crew category, and make
+  every crew ped of the call with that one model. `crew_model` is resolved like the vehicle/aircraft/boat `model`
+  argument; a 0 or unknown `crew_model` is `KEROSENE_BAD_ARG` and a crew model that does not load in 5 s is
+  `KEROSENE_ERROR`, both before anything is spawned (the crew model is loaded first and released after the crew is
+  seated). In every other respect identical to the category calls: same checks, return codes, vehicle/ped caps
+  (`KEROSENE_LIMIT`), out pointers, `peds_cap`, placement, mission entity / engine / velocity setup, ownership in
+  the addon's world peds and vehicles, and post-spawn behaviour. The category calls are unchanged.
+  `KEROSENE_ADDON_ABI_MINOR` is 12; existing fields and their layout are untouched.
 - **`wanted_state_get`** (World API fork ABI minor 11; appended after `body_shape_copy_from_model`): `wanted_state_get(ctx, &state)`
   fills the new `KeroWantedStateV1` (`size`, `wanted`, `score`, `heat`, `flags`): `wanted` is the wanted stars the game
   shows now (`PLAYER::GET_PLAYER_WANTED_LEVEL`, the player ped asked first and the player index as fallback: white,
@@ -28,7 +38,7 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   there is nothing to find. Once the records are known `heat` is read live on every call and drops to 0 when the game
   ends the heat. Automatic searches that find no records are logged at most once a minute (Clear Heat, the icon
   switches and their logs are unchanged). On a game build other than 1.0.2.1 `heat` is -1 with
-  `KEROSENE_WANTED_HEAT_UNSUPPORTED` and nothing is searched. `KEROSENE_ADDON_ABI_MINOR` is 11; existing fields and
+  `KEROSENE_WANTED_HEAT_UNSUPPORTED` and nothing is searched. `KEROSENE_ADDON_ABI_MINOR` is 12; existing fields and
   their layout are untouched.
 - **Model catalog and `body_shape_copy_from_model`** (World API fork ABI minor 10; appended after `world_ped_limit`):
   `body_shape_model_count(ctx, filter, &count)` and `body_shape_model_info(ctx, filter, index, &info)` enumerate the
