@@ -37,9 +37,10 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   controls present on the ped with the same fight/let-go/restore handling (a control the game keeps resetting is
   let go, remains stored and counted in `copied`). Repeating the identical copy is a no-op (`KEROSENE_OK`, no
   save/touch/guard reset/log); a changed copy is stored at most once per 0.25 s (`KEROSENE_ERROR` inside the gap);
-  failure logs are throttled to one per 2 s per call. Buffers: any valid `out` (non-null, size 0 or >= struct) is
-  left a zeroed `KeroBodyCopyV1` with size set on every return including NOT_ACTIVE / BAD_ARG / BAD_HANDLE; a null
-  or short `out` is `KEROSENE_BAD_ARG` and unwritten. `_info` and `_clear` are state-only (no live target: they
+  failure logs are throttled to one per 2 s per call. Buffers: `KEROSENE_NOT_ACTIVE` is returned first, before
+  `out` is read or written (`out` left untouched, even a null or stale one); on every other return any valid `out`
+  (non-null, size 0 or >= struct) is left a zeroed `KeroBodyCopyV1` with size set, including BAD_ARG / BAD_HANDLE;
+  a null or short `out` is `KEROSENE_BAD_ARG` and unwritten. `_info` and `_clear` are state-only (no live target: they
   work while dead, loading, transformed, faded or switching) and name the character played now, else the known
   story ped (`game::basePed`), else the last story character identified this session (`_clear` clears both when
   none can be named). `_info` fills `KeroBodyCopyV1` (`size`, `flags` `KEROSENE_BODYCOPY_*`

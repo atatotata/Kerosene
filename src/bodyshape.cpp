@@ -2027,12 +2027,12 @@ void tick(double now) {
     Shape& sh = g_s[who];
     const uintptr_t ped = uintptr_t(pedObject());
     if (!ped) return;
-    if (ped != g_ped || who != g_pedWho) {
-        // A lead switch, a respawn/rebuild or another ped. The ped tracked before gets its own body back when it
-        // is still the same live ped (the shared ped now, or the hidden lead reached through its handle); the
-        // tracking then starts clean for this ped. Stored copies, sliders and profiles are settings per character
-        // (bodyshape.ini) and stay: below, this tick reads the new ped's own base and applies its character's
-        // stored copy and sliders.
+    if (ped != g_ped || who != g_pedWho || ecsOf(ped) != g_pedEcs) {
+        // A lead switch, a respawn/rebuild or another ped (also the same pointer reused by a new ped: another
+        // Entity Component Store id). The ped tracked before gets its own body back when it is still the same
+        // live ped (the shared ped now, or the hidden lead reached through its handle); the tracking then starts
+        // clean for this ped. Stored copies, sliders and profiles are settings per character (bodyshape.ini) and
+        // stay: below, this tick reads the new ped's own base and applies its character's stored copy and sliders.
         trackPed(ped, game::me(), ecsOf(ped), who);
     }
     // the character's own size and body, read the first time something is set, before anything of ours is on them
@@ -2078,16 +2078,25 @@ void tick(double now) {
 void off() {
 #if defined(_WIN32) && defined(_MSC_VER)
     if (g_state > 0 && g_ped && g_pedWho >= 0) {
-        if (const uintptr_t store = storeOf(g_ped))
-            for (const auto& w : g_written) {
-                auto b = g_s[g_pedWho].base.find(w.first);
-                if (b != g_s[g_pedWho].base.end()) guardedSet(store, w.first, b->second);
-            }
-        if (g_sizeWritten && g_s[g_pedWho].own > 0) sizeSet(g_ped, g_s[g_pedWho].own - 1.f);
-        // Unload: the character's own body goes back, but stored settings (sliders, exact body copies, model
-        // profiles) stay in bodyshape.ini like the rest, saved below when changed. Reset Kerosene moves the file
-        // aside and resetAll clears them explicitly.
-        util::log("bodyshape: the character's own body put back");
+        // Put the character's own body back only when the tracked ped is still that same live ped: same pointer,
+        // same non-zero Entity Component Store id and the saved game ped handle still resolving to it (the same
+        // identity trackPed uses). A pooled pointer reused by a new ped, or a deleted ped, is left untouched.
+        const bool live = g_pedEcs && ecsOf(g_ped) == g_pedEcs && g_pedHandle.valid() && game::exists(g_pedHandle) &&
+                          game::isPed(g_pedHandle) && uintptr_t(metaped::pedObject(g_pedHandle)) == g_ped;
+        if (live) {
+            if (const uintptr_t store = storeOf(g_ped))
+                for (const auto& w : g_written) {
+                    auto b = g_s[g_pedWho].base.find(w.first);
+                    if (b != g_s[g_pedWho].base.end()) guardedSet(store, w.first, b->second);
+                }
+            if (g_sizeWritten && g_s[g_pedWho].own > 0) sizeSet(g_ped, g_s[g_pedWho].own - 1.f);
+            // Unload: the character's own body goes back, but stored settings (sliders, exact body copies, model
+            // profiles) stay in bodyshape.ini like the rest, saved below when changed. Reset Kerosene moves the file
+            // aside and resetAll clears them explicitly.
+            util::log("bodyshape: the character's own body put back");
+        } else {
+            util::log("bodyshape: the tracked ped is gone or was replaced: its own body was not written");
+        }
     }
     // The non-story model profile (on g_mped, if any): the ped's own body goes back.
     if (!g_mwritten.empty() || g_mped) {

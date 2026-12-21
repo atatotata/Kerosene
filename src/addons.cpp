@@ -2519,10 +2519,12 @@ int32_t KEROSENE_CALL api_body_shape_reset(void* ctx, int32_t all) {
 }
 
 // Exact body copy for the story character (fork ABI 1.8, minor 8): bodyshape.cpp does the work; UI fiber.
-// Output buffers: every copy call that gets a non-null out with out->size 0 or at least sizeof(KeroBodyCopyV1)
-// leaves it a valid, zeroed KeroBodyCopyV1 (size set) on every return, including KEROSENE_NOT_ACTIVE,
-// KEROSENE_BAD_ARG and KEROSENE_BAD_HANDLE; calls that fill it overwrite it with the result. A null out or a
-// smaller out->size returns KEROSENE_BAD_ARG without writing it (in copy_from_ped before the source is checked).
+// Output buffers: KEROSENE_NOT_ACTIVE (addon not running) is returned first, before out is read or written: out
+// is left untouched, even when it is null or stale. Otherwise a copy call that gets a non-null out with out->size
+// 0 or at least sizeof(KeroBodyCopyV1) leaves it a valid, zeroed KeroBodyCopyV1 (size set) on every other return,
+// including KEROSENE_BAD_ARG and KEROSENE_BAD_HANDLE; calls that fill it overwrite it with the result. A null out
+// or a smaller out->size returns KEROSENE_BAD_ARG without writing it (in copy_from_ped before the source is
+// checked).
 namespace {
 KeroBodyCopyV1 copyProto(const bodyshape::CopyInfo& c) {
     KeroBodyCopyV1 r{};
@@ -2551,11 +2553,11 @@ void copyErrLog(int site, Addon& a, const char* fn, int32_t rc, const std::strin
 }  // namespace
 
 int32_t KEROSENE_CALL api_body_shape_copy_from_ped(void* ctx, KeroHandle source, KeroBodyCopyV1* out) {
-    const bool ok = copyOutOk(out);
-    if (ok) *out = copyProto(bodyshape::CopyInfo{});
     Addon* a = byContext(ctx);
-    if (!a) return KEROSENE_NOT_ACTIVE;
-    if (!ok) return KEROSENE_BAD_ARG;
+    if (!a) return KEROSENE_NOT_ACTIVE;  // before out is touched: it is left untouched (it may be stale)
+    const bool ok = copyOutOk(out);
+    if (!ok) return KEROSENE_BAD_ARG;    // out is left untouched
+    *out = copyProto(bodyshape::CopyInfo{});
     const engine::Handle h = toEngineHandle(source);
     if (!engine::entity::exists(h) || !engine::entity::isPed(h)) return KEROSENE_BAD_HANDLE;
     bodyshape::CopyInfo ci;
@@ -2567,11 +2569,11 @@ int32_t KEROSENE_CALL api_body_shape_copy_from_ped(void* ctx, KeroHandle source,
 }
 
 int32_t KEROSENE_CALL api_body_shape_copy_nearest(void* ctx, float radius, KeroBodyCopyV1* out) {
-    const bool ok = copyOutOk(out);
-    if (ok) *out = copyProto(bodyshape::CopyInfo{});
     Addon* a = byContext(ctx);
-    if (!a) return KEROSENE_NOT_ACTIVE;
-    if (!ok) return KEROSENE_BAD_ARG;
+    if (!a) return KEROSENE_NOT_ACTIVE;  // before out is touched: it is left untouched (it may be stale)
+    const bool ok = copyOutOk(out);
+    if (!ok) return KEROSENE_BAD_ARG;    // out is left untouched
+    *out = copyProto(bodyshape::CopyInfo{});
     if (!std::isfinite(radius) || radius < 1.f || radius > 50.f) return KEROSENE_BAD_ARG;
     bodyshape::CopyInfo ci;
     std::string why;
@@ -2582,11 +2584,9 @@ int32_t KEROSENE_CALL api_body_shape_copy_nearest(void* ctx, float radius, KeroB
 }
 
 int32_t KEROSENE_CALL api_body_shape_copy_info(void* ctx, KeroBodyCopyV1* out) {
-    const bool ok = copyOutOk(out);
-    if (ok) *out = copyProto(bodyshape::CopyInfo{});
     Addon* a = byContext(ctx);
-    if (!a) return KEROSENE_NOT_ACTIVE;
-    if (!ok) return KEROSENE_BAD_ARG;
+    if (!a) return KEROSENE_NOT_ACTIVE;  // before out is touched: it is left untouched (it may be stale)
+    if (!copyOutOk(out)) return KEROSENE_BAD_ARG;  // out is left untouched
     *out = copyProto(bodyshape::copyInfo());
     return KEROSENE_OK;
 }

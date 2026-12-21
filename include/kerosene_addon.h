@@ -1359,17 +1359,22 @@ typedef struct KeroseneApiV1 {
      * clears the controls it sets); bodyshape::off() (Unload) restores the ped's own body but keeps the stored
      * copy. All are UI-fiber calls (like the other body_shape_* calls; no waits); KEROSENE_NOT_ACTIVE when the
      * addon is not running.
-     * Output buffers: whenever out is non-null with out->size 0 or at least sizeof(KeroBodyCopyV1), it is left a
-     * valid zeroed KeroBodyCopyV1 (size = sizeof) on every return (NOT_ACTIVE, BAD_ARG, BAD_HANDLE included);
-     * the success paths fill it as described. A null out, or out->size not 0 and smaller, returns KEROSENE_BAD_ARG
-     * without writing it (in copy_from_ped before the source is looked at). Return codes:
-     *  - KEROSENE_OK: done; the out fields are filled (copy_info: the stored state, the call changes nothing);
-     *  - KEROSENE_NOT_ACTIVE: the addon is not running (checked before out contents and arguments);
+     * Output buffers: KEROSENE_NOT_ACTIVE is returned first, before out is read or written: out is left
+     * untouched (even a null or stale out). Otherwise, whenever out is non-null with out->size 0 or at least
+     * sizeof(KeroBodyCopyV1), it is left a valid zeroed KeroBodyCopyV1 (size = sizeof) on every other return
+     * (BAD_ARG, BAD_HANDLE included); the success paths fill it as described. A null out, or out->size not 0
+     * and smaller, returns KEROSENE_BAD_ARG without writing it (in copy_from_ped before the source is looked at).
+     * Return codes:
+     *  - KEROSENE_OK: done; the out fields are filled (copy_info: the stored state, the call changes nothing;
+     *    it returns only KEROSENE_OK or KEROSENE_BAD_ARG);
+     *  - KEROSENE_NOT_ACTIVE: the addon is not running (checked before out is read or written, and before
+     *    arguments are looked at);
      *  - KEROSENE_BAD_HANDLE (copy_from_ped): source isn't a live ped now;
      *  - KEROSENE_BAD_ARG: a null/short out, or a bad radius (copy_nearest: finite, 1..50 m);
-     *  - KEROSENE_UNSUPPORTED: the body-shape runtime isn't available on this game build, or (copy_from_ped,
-     *    copy_nearest, copy_info READY) the player isn't the story character right now (transformed model,
-     *    loading, switching, cutscene-faded, dead);
+     *  - KEROSENE_UNSUPPORTED: the body-shape runtime isn't available on this game build (copy_from_ped,
+     *    copy_nearest, copy_clear), or (copy_from_ped, copy_nearest) the player isn't the story character right
+     *    now (transformed model, loading, switching, cutscene-faded, dead); copy_info never returns it (its
+     *    SUPPORTED and READY flags are clear instead);
      *  - KEROSENE_ERROR: the source is you / your hidden story character, dead or dying, ragdolling, not human,
      *    or has no body controls the story character also has (nothing to copy), a body-shape call faulted, or a
      *    changed copy arrived within 0.25 s of the last changed one (throttled).
@@ -1384,15 +1389,18 @@ typedef struct KeroseneApiV1 {
      * copy_from_ped: copy the given ped's body controls (source is left untouched).
      * copy_nearest: copy the nearest living, non-ragdolling human ped (not you, your hidden story character or a
      * bodyguard) within radius metres; KEROSENE_ERROR when there is none.
-     * copy_info: fills out with the stored copy of the story character played now (SUPPORTED, READY); while
-     * transformed, loading, dead or switching READY is clear and the stored copy reported is the one of the story
-     * ped known (game::basePed), else of the last story character identified this session (ACTIVE/EXACT and
-     * copied/source_model/source_label when one is stored, none otherwise; after a fault only the last known).
+     * copy_info: fills out with the stored copy of the story character played now and returns KEROSENE_OK (or
+     * KEROSENE_BAD_ARG for a null/short out; never KEROSENE_UNSUPPORTED or KEROSENE_ERROR). SUPPORTED is set
+     * while the body-shape runtime is available (clear when it isn't or after a fault); READY is set when the
+     * player is the story character and can be copied onto now, else clear. While transformed, loading, dead or
+     * switching READY is clear and the stored copy reported is the one of the story ped known (game::basePed),
+     * else of the last story character identified this session (ACTIVE/EXACT and copied/source_model/
+     * source_label when one is stored, none otherwise; after a fault only the last known).
      * copy_clear: state-only, needs no live target (works while dead, loading, transformed, faded or switching):
      * drops the stored exact copy and source of the same story character copy_info names; when no story
      * character can be named at all (never identified this session) both characters' stored copies are dropped.
-     * The character's own body goes back on the next frame. KEROSENE_OK also when nothing was stored, or when
-     * the body-shape runtime isn't available on this build (KEROSENE_UNSUPPORTED).
+     * The character's own body goes back on the next frame. KEROSENE_UNSUPPORTED when the body-shape runtime
+     * isn't available on this build; otherwise KEROSENE_OK, also when nothing was stored.
      * Menu note: while a copy is active the Body Shape percent sliders for the copied controls have no effect on
      * the body (they are zeroed and the copy's exact values win); the open menu is not refreshed and may show
      * those sliders at 0 or their previous position until reopened, while body_shape_copy_info reports

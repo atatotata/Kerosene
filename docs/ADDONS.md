@@ -1669,10 +1669,10 @@ story's switches) do not clear it. **Reset Kerosene** (Reset Settings to Default
 **Exact body copy onto the story character (fork ABI minor 8).** `body_shape_copy_from_ped`,
 `body_shape_copy_nearest`, `body_shape_copy_info` and `body_shape_copy_clear` (appended after
 `takeover_resume_now`) copy another living human ped's absolute body-control values onto the story character the
-player is playing now (Jason or Lucia only; `KEROSENE_UNSUPPORTED` when transformed, loading, switching, a
-cutscene-faded screen, or dead). They are UI-fiber calls (no waits; `KEROSENE_NOT_ACTIVE` when the addon is not
-running) and all memory reads go through the Body Shape core's SEH-guarded paths (`g_coreFault`, same as the other
-`body_shape_*` calls).
+player is playing now (Jason or Lucia only; `copy_from_ped` and `copy_nearest`: `KEROSENE_UNSUPPORTED` when
+transformed, loading, switching, a cutscene-faded screen, or dead; `copy_info` and `copy_clear` work then). They
+are UI-fiber calls (no waits; `KEROSENE_NOT_ACTIVE` when the addon is not running) and all memory reads go through
+the Body Shape core's SEH-guarded paths (`g_coreFault`, same as the other `body_shape_*` calls).
 
 Output buffers: `out` must be non-null with `out->size` 0 or at least `sizeof(KeroBodyCopyV1)`; otherwise the call
 returns `KEROSENE_BAD_ARG` and does not write `out` (`copy_from_ped` checks this before the source).
@@ -1681,9 +1681,10 @@ story character and can be copied onto now, `ACTIVE` 4 an exact copy is stored f
 stored as absolute control targets), `copied` (stored controls in `copy_info`; controls set by this call in the
 copy calls), `clamped` (source values clamped into -0.5..1.5; copy calls only), `skipped` (source controls the
 character's body store lacks; copy calls only), `reserved` (0), `source_model`, `source_label[64]` (display name, at
-most 63 chars). Whenever `out` is valid (non-null, `out->size` 0 or large enough) it is left a valid zeroed
-`KeroBodyCopyV1` with `size = sizeof` on every other return, `KEROSENE_NOT_ACTIVE`, `KEROSENE_BAD_ARG` (bad radius)
-and `KEROSENE_BAD_HANDLE` included; only the success paths fill the fields above.
+most 63 chars). `KEROSENE_NOT_ACTIVE` is returned first, before `out` is read or written (a null or stale `out`
+is left untouched). Otherwise, whenever `out` is valid (non-null, `out->size` 0 or large enough) it is left a
+valid zeroed `KeroBodyCopyV1` with `size = sizeof` on every other return, `KEROSENE_BAD_ARG` (bad radius) and
+`KEROSENE_BAD_HANDLE` included; only the success paths fill the fields above.
 
 `body_shape_copy_from_ped(source, out)` validates `source` through its `KeroHandle` (`KEROSENE_BAD_HANDLE` when it
 is not a live ped now) and refuses (`KEROSENE_ERROR`) the player ped, the hidden story ped, a dead or dying ped, a
