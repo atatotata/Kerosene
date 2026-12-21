@@ -1468,15 +1468,15 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.8 in this fork)
+### World API (ABI 1.9 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 8: the World API tail starts at minor 6 (everything from `player_pos` through
-`world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, and the minor-8 exact body copy
+The current fork ABI is minor 9: the World API tail starts at minor 6 (everything from `player_pos` through
+`world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, the minor-8 exact body copy
 calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
-appended after `takeover_resume_now`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
+appended after `takeover_resume_now`, and the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`. This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
 Kerosene.
@@ -1529,12 +1529,20 @@ Kerosene.
 | `body_shape_copy_nearest(radius, &info)` | UI | copy the nearest living human ped within 1-50 m (not you, your story character or a bodyguard) |
 | `body_shape_copy_info(&info)` | UI | the story character's stored exact body copy (flags, copied count, source model/label): `KeroBodyCopyV1` |
 | `body_shape_copy_clear()` | UI | drop the story character's exact body copy and its source; their own body goes back |
+| `world_ped_limit()` | UI or worker | the active per-addon owned-ped cap (default 48, configurable 8..512); 0 when `ctx` isn't an active addon |
+
+`world_ped_limit()` takes no out pointer and never waits (`KEROSENE_OK`-style codes are not used: it returns the
+cap itself, 8..512, default 48, or 0 when `ctx` isn't an active addon). It reports the value set in
+Settings > Advanced > Addon Settings > Limits > Max World Peds (`addon_max_world_peds`): how many peds one addon
+may own at once through the World API (spawned peds, vehicle, boat and air crews, and adopted peds). Over the cap
+the calls return `KEROSENE_LIMIT`.
 
 `spawn_ped` takes a model key, or `1..KEROSENE_CATEGORY_ANIMAL` to use a default model for that category.
 `spawn_vehicle_crew` makes a vehicle and puts crew in its seats; its `category` picks the crew model. Handles are
 opaque 16-byte entity references (`KeroHandle`): compare and pass them back, never store them across a reload.
 
-Everything an addon creates is owned by it and is capped at **48 peds, 12 vehicles, 16 sides and 64 blips**. Over a
+Everything an addon creates is owned by it and is capped at **48 peds (the default; configurable 8..512 in
+Settings > Advanced > Addon Settings > Limits > Max World Peds), 12 vehicles, 16 sides and 64 blips**. Over a
 cap the call returns `KEROSENE_LIMIT`. Owned peds, vehicles (occupants first), sides and blips are removed when the
 addon stops, is faulted off, or reloads. Spawns made outside a `post_job` worker return `KEROSENE_WRONG_FIBER`.
 
@@ -1832,7 +1840,8 @@ group or a bodyguard, and is not owned by any addon: otherwise it returns `KEROS
 player, another addon's) or `KEROSENE_BAD_ARG` (the player's group, a bodyguard). It records the ped's relationship
 group and mission state, and `KEROSENE_ADOPT_MISSION` (1) makes it a mission entity so the game does not stream it
 out. An adopted ped joins your owned list, so `ped_accuracy`, `ped_set_side`, `ped_fight` and the other owned-ped
-calls work on it, and it counts toward the 48-ped cap (`KEROSENE_LIMIT` when full). `despawn` refuses it
+calls work on it, and it counts toward the owned-ped cap (default 48; `world_ped_limit()` reports the active value,
+`KEROSENE_LIMIT` when full). `despawn` refuses it
 (`KEROSENE_BAD_ARG`): use `ped_release`, which restores the original group, clears its tasks, lets go of the mission
 flag if you set it, and drops it from your list. A ped that died meanwhile is simply dropped.
 
@@ -1878,7 +1887,8 @@ them with `KEROSENE_API_HAS` and an older, shorter API table still works. Worker
 Everything in *Addon Settings* is saved in `Kerosene\settings.ini`: `addons_enabled`, `addon_save_values`,
 `addon_fault_limit` (1-10), `addon_fault_window` (5-120 s), `addon_slow_ms` (0-50, 0 is off), `addon_job_cap`,
 `addon_max_items`, `addon_max_pages`, `addon_max_subscriptions`, `addon_max_events`, `addon_notify_ms`,
-`addon_log_lines`, `addon_max_data`, `addon_max_spawns` (1-512), `addon_max_huds` (1-64), `addon_max_textures`
+`addon_log_lines`, `addon_max_data`, `addon_max_spawns` (1-512), `addon_max_world_peds` (8-512, default 48: peds one
+addon may own at once through the World API; Limits > Max World Peds), `addon_max_huds` (1-64), `addon_max_textures`
 (16-4096), `addon_max_hotkeys` (1-128), `addon_max_services` (1-512), and `addon_disabled=id,id` (the addons you switched off). Values outside the
 allowed range are brought back into it when the file is read. Settings > HUD Widgets keeps `hud_enabled`, `hud_scale`
 and a `hud_widget.<addon>.<widget>` line per widget the player moved; Settings > Hotkeys > Addon Hotkeys keeps an
@@ -1900,4 +1910,5 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.3 + fork minor 6 | 0.14.2-alpha fork | The World API tail after upstream's 1.3 fields: `player_pos` through `world_timers_reset` (see "World API (ABI 1.8 in this fork)") |
 | 1.3 + fork minor 7 | 0.14.2-alpha fork | Appended after `world_timers_reset`: `body_shape_info`, `body_shape_control`, `body_shape_set`, `body_shape_reset`, `takeover_info`, `takeover_remember`, `takeover_forget`, `takeover_set_auto`, `takeover_resume_now` |
 | 1.3 + fork minor 8 | 0.14.2-alpha fork | Appended after `takeover_resume_now`: `body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear` (exact body copy onto the story character; `KeroBodyCopyV1`, `KEROSENE_BODYCOPY_*`) |
+| 1.3 + fork minor 9 | 0.14.2-alpha fork | Appended after `body_shape_copy_clear`: `world_ped_limit` (the active per-addon owned-ped cap; default 48, configurable 8..512 in Addon Settings > Limits > Max World Peds; `KEROSENE_WORLD_PEDS_MIN`/`_MAX`/`_DEFAULT`) |
 

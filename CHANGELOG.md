@@ -7,12 +7,21 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 8 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 9 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **Configurable per-addon World API ped cap; `world_ped_limit(ctx)` getter** (World API fork ABI minor 9; appended
+  after `body_shape_copy_clear`): the hard-coded 48 owned-ped cap is now the setting `addon_max_world_peds` (default
+  48, clamped 8..512) in **Settings > Advanced > Addon Settings > Limits > Max World Peds**, saved in `settings.ini`
+  with the other Addon Settings and applied immediately. Every owned ped counts against it alike (spawned peds,
+  vehicle/boat/air crews and adopted peds) and over it the call returns `KEROSENE_LIMIT`; the ped-limit diagnostic
+  now logs the active cap. `world_ped_limit(ctx)` returns the active cap (8..512) from the UI fiber or a worker job,
+  or 0 when `ctx` isn't an active addon; no out pointer, no waits, never returns `KEROSENE_LIMIT`. Check
+  `KEROSENE_API_HAS(api, world_ped_limit)` first. `KEROSENE_MAX_WORLD_PEDS` stays 48 as the legacy compiled default;
+  `KEROSENE_WORLD_PEDS_MIN`/`_MAX`/`_DEFAULT` (8/512/48) are added. `KEROSENE_ADDON_ABI_MINOR` is now `9u`.
 - **`body_shape_copy_from_ped` / `body_shape_copy_nearest` / `body_shape_copy_info` / `body_shape_copy_clear`** (World
   API fork ABI minor 8; appended after `takeover_resume_now`): copy another living human ped's absolute body-control
   values (`kControls`, the 35 body controls only) onto the story character played now (Jason or Lucia only;

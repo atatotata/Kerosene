@@ -11,9 +11,10 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.8, minor 8) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.9, minor 9) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
- * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now). Check KEROSENE_API_HAS(api, field)
+ * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
+ * body_shape_copy_clear). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -28,7 +29,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 8u
+#define KEROSENE_ADDON_ABI_MINOR 9u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -647,9 +648,12 @@ enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSEN
 /* Flags for ped_adopt. KEROSENE_ADOPT_MISSION marks the ped as a mission entity while you hold it. */
 enum { KEROSENE_ADOPT_MISSION = 1 };
 
-/* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
+/* Per-addon world limits. A call over one returns KEROSENE_LIMIT. KEROSENE_MAX_WORLD_PEDS is the legacy compiled
+ * default (48); the host's active per-addon ped cap is returned by world_ped_limit (default 48, configurable
+ * 8..512 in Addon Settings > Limits > Max World Peds). */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
-       KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64 };
+       KEROSENE_MAX_WORLD_SIDES = 16, KEROSENE_MAX_WORLD_BLIPS = 64,
+       KEROSENE_WORLD_PEDS_MIN = 8, KEROSENE_WORLD_PEDS_MAX = 512, KEROSENE_WORLD_PEDS_DEFAULT = 48 };
 
 /* Filled in by the addon in kerosene_addon_info. id must be unique: [A-Za-z0-9._-], e.g. "io.github.you.chaos". */
 typedef struct KeroseneAddonInfoV1 {
@@ -1200,7 +1204,8 @@ typedef struct KeroseneApiV1 {
     /* ---- World API adoption (fork ABI 1.6, minor 6): an ambient ped you did not spawn. ---- */
     /* Adopts a ped that already exists: alive, not the player, in no player group, no bodyguard, owned by no addon.
      * flags is KEROSENE_ADOPT_MISSION or 0. It records the ped's group and mission state and puts it in your owned
-     * list, so every owned-ped call works on it; it counts toward the 48-ped cap (KEROSENE_LIMIT when full). Returns
+     * list, so every owned-ped call works on it; it counts toward the active per-addon owned-ped cap (world_ped_limit,
+     * default 48; KEROSENE_LIMIT when full). Returns
      * KEROSENE_OK, KEROSENE_BAD_HANDLE for a ped that is gone, dead, the player's or another addon's, KEROSENE_BAD_ARG
      * for the player's group or a bodyguard. despawn refuses an adopted ped; release it instead. */
     int32_t(KEROSENE_CALL* ped_adopt)(void* ctx, KeroHandle ped, uint32_t flags);
@@ -1409,6 +1414,13 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* body_shape_copy_nearest)(void* ctx, float radius, KeroBodyCopyV1* out);
     int32_t(KEROSENE_CALL* body_shape_copy_info)(void* ctx, KeroBodyCopyV1* out);
     int32_t(KEROSENE_CALL* body_shape_copy_clear)(void* ctx);
+    /* ---- Per-addon World API limit (fork ABI 1.9, minor 9): appended after body_shape_copy_clear. ----
+     * world_ped_limit(): returns the active configured per-addon owned-ped cap (default 48, configurable 8..512 in
+     * Settings > Advanced > Addon Settings > Limits > Max World Peds), or 0 when ctx isn't an active addon. The cap
+     * counts every ped one addon may own at once through the World API: spawned peds, vehicle/boat/air crews and
+     * adopted peds (KEROSENE_LIMIT over it). Callable from the UI fiber or a worker job; no out pointer, never waits,
+     * never returns KEROSENE_LIMIT. Check KEROSENE_API_HAS(api, world_ped_limit) first. */
+    int32_t(KEROSENE_CALL* world_ped_limit)(void* ctx);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

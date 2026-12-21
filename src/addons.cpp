@@ -49,6 +49,7 @@ struct Config {
     int maxEvents = 64;             // events waiting for the UI fiber
     int maxData = 2000;             // vehicles, peds and scenarios one addon may add, each
     int maxSpawns = 64;             // (API 1.2) entities one addon's spawn calls may have alive at once
+    int maxWorldPeds = 48;          // World API: peds one addon may own at once (spawns, crews, adopted); 8..512
     int maxHuds = 16;               // (API 1.3) HUD widgets per addon
     int maxTextures = 256;          // (API 1.3) pictures per addon (texture_load, texture_create)
     int maxHotkeys = 32;            // (API 1.3) hotkeys per addon (register_hotkey)
@@ -1256,7 +1257,9 @@ static PedSlots pedSlots(const Addon& a) {
     s.tracked = a.world.peds.size() + a.world.adopted.size();
     return s;
 }
-// Every owned ped counts against the 48-ped cap, spawned and adopted alike.
+// Active per-addon owned-ped cap: the Addon Settings > Limits value (addon_max_world_peds, default 48, 8..512).
+static int worldPedCapSize() { return std::min(512, std::max(8, g_cfg.maxWorldPeds)); }
+// Every owned ped counts against the owned-ped cap, spawned and adopted alike.
 static size_t pedCount(const Addon& a) { return a.world.peds.size() + a.world.adopted.size(); }
 // A handle the game has dropped is not a live ped: drop it before a cap check so it cannot hold a slot forever.
 // Dead peds stay: only the owning addon frees those (despawn, or ped_release for an adopted ped).
@@ -1282,8 +1285,8 @@ static void worldPedLimit(Addon& a) {
     const double now = util::now();
     if (now - a.worldPedLimitLogAt >= 10.0) {
         a.worldPedLimitLogAt = now;
-        util::log("world: %s ped limit: tracked %zu (alive %zu, dead %zu, gone %zu, adopted %zu)", a.info.id,
-                  s.tracked, s.alive, s.dead, s.gone, s.adopted);
+        util::log("world: %s ped limit: tracked %zu (alive %zu, dead %zu, gone %zu, adopted %zu), cap %d", a.info.id,
+                  s.tracked, s.alive, s.dead, s.gone, s.adopted, worldPedCapSize());
     }
     limitReached(a, "world peds");
 }
@@ -1560,7 +1563,7 @@ static int32_t api_spawn_ped_world(void* ctx, uint64_t model, KeroVec3 at, float
     if (!jobs::onWorker()) return KEROSENE_NOT_IN_JOB;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) >= size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -1587,7 +1590,7 @@ int32_t KEROSENE_CALL api_spawn_vehicle_crew(void* ctx, uint64_t model, KeroVec3
         worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) + size_t(crew) > size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -1691,7 +1694,7 @@ int32_t KEROSENE_CALL api_ped_adopt(void* ctx, KeroHandle ped, uint32_t flags) {
         const engine::Handle group = engine::ped::groupOf(player);
         if (group.valid() && engine::ped::inGroup(p, group)) return KEROSENE_BAD_ARG;
     }
-    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) >= size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -2599,6 +2602,12 @@ int32_t KEROSENE_CALL api_body_shape_copy_clear(void* ctx) {
     return rc;
 }
 
+// (World API fork ABI minor 9) the active per-addon owned-ped cap, 0 when ctx is not an active addon.
+int32_t KEROSENE_CALL api_world_ped_limit(void* ctx) {
+    if (!byContext(ctx)) return 0;
+    return worldPedCapSize();
+}
+
 int32_t KEROSENE_CALL api_takeover_info(void* ctx, KeroTakeoverInfoV1* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -2671,7 +2680,7 @@ int32_t KEROSENE_CALL api_spawn_air_crew(void* ctx, uint64_t model, KeroVec3 at,
         worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) + size_t(crew) > size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -3037,7 +3046,7 @@ int32_t KEROSENE_CALL api_spawn_boat_crew(void* ctx, uint64_t model, KeroVec3 at
         worldVehicleLimit(*a);
         return KEROSENE_LIMIT;
     }
-    if (capPedCount(*a) + size_t(crew) > size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) + size_t(crew) > size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -3168,7 +3177,7 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     const uint64_t key = resolveModel(model);
     if (!key) return KEROSENE_BAD_ARG;
-    if (capPedCount(*a) >= size_t(KEROSENE_MAX_WORLD_PEDS)) {
+    if (capPedCount(*a) >= size_t(worldPedCapSize())) {
         worldPedLimit(*a);
         return KEROSENE_LIMIT;
     }
@@ -4383,6 +4392,7 @@ void fillApi(Addon& a) {
     t.body_shape_copy_nearest = api_body_shape_copy_nearest;
     t.body_shape_copy_info = api_body_shape_copy_info;
     t.body_shape_copy_clear = api_body_shape_copy_clear;
+    t.world_ped_limit = api_world_ped_limit;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
@@ -4649,6 +4659,9 @@ void rebuildLimits(ui::Menu& m) {
     m.integer("Max Spawned Entities", &g_cfg.maxSpawns, 1, 512, 1, "%d", "How many vehicles, peds and objects one "
                                                                          "addon can have spawned at once. Past this, "
                                                                          "its spawns are refused.", save);
+    m.integer("Max World Peds", &g_cfg.maxWorldPeds, 8, 512, 4, "%d", "How many peds one addon may own at once through "
+              "the World API: spawned peds, vehicle, boat and air crews, and adopted peds. Default 48, at most 512; "
+              "higher counts cost performance.", save);
     m.integer("Max HUD Widgets", &g_cfg.maxHuds, 1, 64, 1, "%d", "HUD widgets one addon may put on the screen "
               "(Settings > HUD Widgets).", save);
     m.integer("Max Textures", &g_cfg.maxTextures, 16, 4096, 16, "%d", "Pictures one addon may load or make for its "
@@ -4764,6 +4777,7 @@ void readSettings(const util::Ini& ini) {
     g_cfg.logLines = std::min(500, std::max(5, ini.geti("addon_log_lines", 40)));
     g_cfg.maxData = std::min(10000, std::max(100, ini.geti("addon_max_data", 2000)));
     g_cfg.maxSpawns = std::min(512, std::max(1, ini.geti("addon_max_spawns", 64)));
+    g_cfg.maxWorldPeds = std::min(512, std::max(8, ini.geti("addon_max_world_peds", 48)));
     g_cfg.maxHuds = std::min(64, std::max(1, ini.geti("addon_max_huds", 16)));
     g_cfg.maxTextures = std::min(4096, std::max(16, ini.geti("addon_max_textures", 256)));
     g_cfg.maxHotkeys = std::min(128, std::max(1, ini.geti("addon_max_hotkeys", 32)));
@@ -4794,6 +4808,7 @@ void writeSettings(util::Ini& ini) {
     ini.seti("addon_log_lines", g_cfg.logLines);
     ini.seti("addon_max_data", g_cfg.maxData);
     ini.seti("addon_max_spawns", g_cfg.maxSpawns);
+    ini.seti("addon_max_world_peds", g_cfg.maxWorldPeds);
     ini.seti("addon_max_huds", g_cfg.maxHuds);
     ini.seti("addon_max_textures", g_cfg.maxTextures);
     ini.seti("addon_max_hotkeys", g_cfg.maxHotkeys);
