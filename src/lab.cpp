@@ -2,6 +2,7 @@
 //
 // Write commands to mods\Kerosene\lab.run (one per line); they run in order on the worker fiber each time
 // the file changes. Results go to ViceHook.log, prefixed "lab:". Nothing here runs unless that file exists.
+// mods\Kerosene\lab.auto (same format, optional) runs once per game start, after you've been alive in the world for 10 s.
 //
 // Developer builds only (0.12.0): `build.bat lab` (or build_lab.cmd) defines KEROSENE_LAB and builds it in; a plain
 // build.bat and release.bat leave it out. A plugin that takes commands from a file, captures the screen (GetDC,
@@ -1574,6 +1575,23 @@ void tick(double now) {
     see::tick(now);
     if (now < g_nextCheck) return;
     g_nextCheck = now + 3.0;  // 0.11.1: a file look every 3 s, not twice a second (a disk call on the game's frame, for everyone)
+    static bool autoDone = false;  // lab.auto: once per game start, when you've been alive for 10 s
+    static double aliveSince = -1;
+    if (!autoDone) {
+        if (!see::playerReady()) {
+            aliveSince = -1;
+        } else if (aliveSince < 0) {
+            aliveSince = now;
+        } else if (now - aliveSince >= 10.0) {
+            autoDone = true;
+            const std::wstring autoPath = util::dataDir() + L"lab.auto";
+            if (util::fileExists(autoPath)) {
+                std::vector<std::string> lines = util::readLines(autoPath);
+                util::log("lab: lab.auto: %d lines", int(lines.size()));
+                jobs::post("Lab", [lines] { run(lines); });
+            }
+        }
+    }
     static bool init = false;
     WIN32_FILE_ATTRIBUTE_DATA fa;
     std::wstring path = util::dataDir() + L"lab.run";
