@@ -81,6 +81,11 @@
 //   blipclear [clear]    REMOVE_BLIP every lab blip, by pointer as in GTA V and RDR2 (or _CLEAR_BLIP by id with "clear")
 //   bg spawn N | bg state | bg dismiss | bg enemy [N] [armed] | bg jump M   bodyguards (see the bg branch below)
 //   bg trace [on|off]        log each guard's fight every 2 s (bg fight: our target, the game's target, firing, in that fight)
+//   see probe on [R] | see probe off | see nearest | see target   NPC line-of-sight diagnostic (read-only; nothing moves or changes):
+//                        while on, every 0.5 s one "see: probe" line for the nearest hostile-ish ped within R m (default 60, 5..150):
+//                        canSee (CAN_PED_IN_COMBAT_SEE_TARGET), losEnt (HAS_ENTITY_CLEAR_LOS_TO_ENTITY), a budgeted shape
+//                        probe from its head to your chest, seeing range, combat flags, your crouch and speed, the clock.
+//                        nearest: one sample now; target: one sample against the ped you aim at; off: a summary line
 #include "kerosene.h"
 
 #if !defined(_WIN32) || !defined(KEROSENE_LAB)
@@ -274,6 +279,171 @@ void logState(const char* tag) {
               ENTITY::GET_ENTITY_SPEED(p));
 }
 
+// ---- see probe: read-only NPC line-of-sight diagnostic (see probe on [R] | see probe off | see nearest | see target) ----
+// Reads only: no task, no order, nothing on any ped changed. Each sample is one "see:" line. Tallies count while on.
+bool g_seeOn = false;
+float g_seeRadius = 60.f;    // m, 5..150
+double g_seeNext = 0;        // next sample time while on (0.5 s)
+double g_seeQuietAt = 0;     // last throttled "nothing to sample" line
+int g_seeSamples = 0, g_seeCanSee = 0, g_seeLosEnt = 0, g_seeClear = 0, g_seeHit = 0, g_seeNone = 0;
+constexpr double kSeeQuiet = 2.0;
+
+// These getters read natives core has no wrapper for. Same pattern as engine_vicehook.cpp: game::nativeOk says whether
+// this build has the native, one fault takes it off for the rest of the session and is logged once.
+std::vector<uint64_t> g_seeFaulted;
+bool seeUsable(uint64_t id) {
+    if (!game::nativeOk(id)) return false;
+    for (uint64_t f : g_seeFaulted)
+        if (f == id) return false;
+    return true;
+}
+void seeFault(uint64_t id, const char* name) {
+    for (uint64_t f : g_seeFaulted)
+        if (f == id) return;
+    g_seeFaulted.push_back(id);
+    util::log("see: native %016llX (%s) faulted; it is off for the rest of the session", (unsigned long long)id, name);
+}
+// HAS_ENTITY_CLEAR_LOS_TO_ENTITY(ped, player, FALSE, FALSE). 1 clear, 0 blocked, -1 native off or faulted.
+int seeLosEnt(const Ped& ped, const Ped& target) {
+    constexpr uint64_t kClearLos = 0xD2DC5E5303200848ull;
+    if (!seeUsable(kClearLos)) return -1;
+    int r = -1;
+    __try {
+        r = vh::invoke<BOOL>(kClearLos, ped, target, FALSE, FALSE) != FALSE ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        seeFault(kClearLos, "HAS_ENTITY_CLEAR_LOS_TO_ENTITY");
+        return -1;
+    }
+    return r;
+}
+// _GET_PED_SEEING_RANGE. Metres, -1 when the native is off or faulted.
+float seeSeeingRange(const Ped& ped) {
+    constexpr uint64_t kSeeingRange = 0x9D606DF3D4562840ull;
+    if (!seeUsable(kSeeingRange)) return -1.f;
+    float r = -1.f;
+    __try {
+        r = vh::invoke<float>(kSeeingRange, ped);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        seeFault(kSeeingRange, "_GET_PED_SEEING_RANGE");
+        return -1.f;
+    }
+    return r;
+}
+// GET_PED_CROUCH_MOVEMENT: 1 crouched, 0 not, -1 native off or faulted. The SDK declares two entity cells: the ped goes in both.
+int seeCrouch(const Ped& ped) {
+    constexpr uint64_t kCrouch = 0x294D59B6750719B8ull;
+    if (!seeUsable(kCrouch)) return -1;
+    int r = -1;
+    __try {
+        r = vh::invoke<int>(kCrouch, ped, ped) != 0 ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        seeFault(kCrouch, "GET_PED_CROUCH_MOVEMENT");
+        return -1;
+    }
+    return r;
+}
+bool seePlayerAlive(const Ped& me) {
+    return me.valid() && engine::entity::exists(toHandle(me)) && !engine::entity::isDead(toHandle(me));
+}
+
+// One "see:" sample line for `ped` against the player. tag "probe" (periodic / nearest) or "target"; via: how a target was found.
+void seeLog(const char* tag, const Entity& ped, const char* via) {
+    const Ped me = game::me();
+    const engine::Handle ph = toHandle(ped), mh = toHandle(me);
+    const engine::Vec3 a = engine::entity::position(ph), b = engine::entity::position(mh);
+    const float d = engine::dist(a, b);
+    const models::Model* m = models::find(models::PEDS, engine::entity::model(ph));
+    const bool canSee = engine::ped::canSee(ph, mh);                               // CAN_PED_IN_COMBAT_SEE_TARGET(ped, you)
+    const int losEnt = seeLosEnt(ped, me);                                         // HAS_ENTITY_CLEAR_LOS_TO_ENTITY(ped, you)
+    const float range = seeSeeingRange(ped);                                        // _GET_PED_SEEING_RANGE(ped)
+    const bool inCombat = engine::ped::inCombatWith(ph, engine::Handle{});         // IS_PED_IN_COMBAT(ped, 0): any fight
+    const bool combatMe = engine::ped::inCombatWith(ph, mh);                       // IS_PED_IN_COMBAT(ped, you)
+    const int crouch = seeCrouch(me);                                              // GET_PED_CROUCH_MOVEMENT(you)
+    const float speed = engine::entity::speed(mh);
+    int hh = 0, mm = 0;
+    engine::world::clock(&hh, &mm);
+    // Ped head to your chest, one probe out of the placement budget (shares the probe's own kill switch and budget).
+    const engine::Vec3 from{a.x, a.y, a.z + 1.6f}, to{b.x, b.y, b.z + 1.1f};
+    engine::world::beginPlacementProbes(1);
+    engine::world::ShapeResult los;
+    const bool answered = engine::world::losProbeBudgeted(from, to, &los, ph) && los.answered;
+    std::string probe = "none";
+    if (!answered) {
+        if (g_seeOn) ++g_seeNone;
+    } else if (!los.hit) {
+        probe = "clear";
+        if (g_seeOn) ++g_seeClear;
+    } else {
+        if (g_seeOn) ++g_seeHit;
+        const engine::Handle hitH{los.entityRaw[0], los.entityRaw[1]};
+        const Entity hitE = toEntity(hitH);
+        const char* kind = "world";  // the shape test hit world collision (no entity)
+        if (hitH.valid() && game::exists(hitE)) {
+            if (hitH == mh) kind = "player";
+            else if (game::isPed(hitE)) kind = "ped";
+            else if (game::modelIsVehicle(game::modelOf(hitE))) kind = "veh";
+            else kind = "other";
+        }
+        probe = los.distance >= 0.f ? util::fmt("hit:%s@%.1fm", kind, los.distance) : util::fmt("hit:%s", kind);
+    }
+    if (g_seeOn) {
+        ++g_seeSamples;
+        if (canSee) ++g_seeCanSee;
+        if (losEnt == 1) ++g_seeLosEnt;
+    }
+    const std::string viaS = via && *via ? util::fmt(" via=%s", via) : std::string();
+    util::log("see: %s%s ref=%llX:%llX name=%s d=%.1f canSee=%d losEnt=%s probe=%s seeingRange=%s inCombat=%d combatMe=%d crouch=%s speed=%.2f t=%02d:%02d",
+              tag, viaS.c_str(), (unsigned long long)ph.a, (unsigned long long)ph.b, m ? m->name.c_str() : "-", d,
+              canSee ? 1 : 0, losEnt < 0 ? "na" : util::fmt("%d", losEnt).c_str(), probe.c_str(),
+              range < 0.f ? "na" : util::fmt("%.1f", range).c_str(), inCombat ? 1 : 0, combatMe ? 1 : 0,
+              crouch < 0 ? "na" : util::fmt("%d", crouch).c_str(), speed, hh, mm);
+}
+
+// Nearest hostile-ish ped within g_seeRadius: fighting you, in a fight with anyone, or disliking/hating you (relation 4, 5).
+// The same nearby scan the Bodyguards' defence uses (engine::world::nearbyPeds, nearest first); not you, not the dead, not your guards.
+Entity seeCandidate(const Ped& me) {
+    const engine::Handle mh = toHandle(me);
+    const engine::Vec3 at = engine::entity::position(mh);
+    Entity best;
+    float bestD = 0.f;
+    for (const engine::Handle& h : engine::world::nearbyPeds(g_seeRadius, 64)) {
+        if (h == mh || !h.valid()) continue;
+        if (!engine::entity::exists(h) || engine::entity::isDead(h) || engine::ped::isKilled(h)) continue;
+        const Entity e = toEntity(h);
+        if (bodyguards::isBodyguard(e)) continue;
+        const bool hostile = engine::ped::inCombatWith(h, mh) || engine::ped::inCombatWith(h, engine::Handle{}) ||
+                             engine::ped::relationTo(h, mh) >= 4;
+        if (!hostile) continue;
+        const float d = engine::dist(engine::entity::position(h), at);
+        if (d > g_seeRadius) continue;
+        if (!best.valid() || d < bestD) {
+            best = e;
+            bestD = d;
+        }
+    }
+    return best;
+}
+
+// One sample of the nearest hostile-ish ped. once: the "nothing to sample" lines are written every time instead of throttled.
+void seeSample(double now, bool once) {
+    const Ped me = game::me();
+    if (!seePlayerAlive(me)) {
+        if (once || now - g_seeQuietAt >= kSeeQuiet) {
+            g_seeQuietAt = now;
+            util::log("see: no living player ped; skipping");
+        }
+        return;
+    }
+    const Entity cand = seeCandidate(me);
+    if (!cand.valid()) {
+        if (once || now - g_seeQuietAt >= kSeeQuiet) {
+            g_seeQuietAt = now;
+            util::log("see: no hostile within %.0f m", g_seeRadius);
+        }
+        return;
+    }
+    seeLog("probe", cand, nullptr);
+}
 
 void run(const std::vector<std::string>& lines) {
     for (const std::string& raw : lines) {
@@ -1256,6 +1426,44 @@ void run(const std::vector<std::string>& lines) {
                 Entity e = game::mover();
                 game::teleport(e, game::offset(e, 0, float(atof(arg(2).c_str())), 0.5f));
             }
+        } else if (cmd == "see") {
+            // see probe on [R] | see probe off | see nearest | see target: read-only NPC line-of-sight diagnostic
+            const std::string sub = util::lower(arg(1));
+            const std::string mode = util::lower(arg(2));
+            if (sub == "probe" && mode == "on") {
+                float r = arg(3).empty() ? 60.f : float(atof(arg(3).c_str()));
+                if (!(r > 0.f)) r = 60.f;  // empty or not a number: the default
+                g_seeRadius = std::max(5.f, std::min(150.f, r));
+                g_seeSamples = g_seeCanSee = g_seeLosEnt = g_seeClear = g_seeHit = g_seeNone = 0;
+                g_seeQuietAt = 0;
+                g_seeOn = true;
+                g_seeNext = util::now();  // first sample on the next frame tick
+                util::log("see: probe on: nearest hostile-ish ped within %.0f m, one line every 0.5 s (see nearest for one now, see probe off to stop)",
+                          g_seeRadius);
+            } else if (sub == "probe" && mode == "off") {
+                const bool was = g_seeOn;
+                g_seeOn = false;
+                util::log("see: probe %s: samples %d, canSee=1 %d, losEnt=1 %d, probe clear %d, probe hit %d, probe none %d, radius %.0f m",
+                          was ? "off" : "was off", g_seeSamples, g_seeCanSee, g_seeLosEnt, g_seeClear, g_seeHit, g_seeNone, g_seeRadius);
+            } else if (sub == "nearest") {
+                seeSample(util::now(), true);  // one sample now, the probe on or off
+            } else if (sub == "target") {
+                // The ped you aim at: free aim or lock-on, else the camera cone or the last aim within 2 s (as bg aim)
+                engine::Handle t = engine::world::aimedPed();
+                const char* via = "aimed";
+                if (!t.valid()) {
+                    t = engine::world::recentAimedPed(2.0);
+                    via = "recent";
+                }
+                const Ped me = game::me();
+                if (!t.valid() || !engine::entity::exists(t))
+                    util::log("see: target: no ped aimed at (free aim, lock-on, or a recent aim within 2 s)");
+                else if (!seePlayerAlive(me)) util::log("see: target: no living player ped; skipping");
+                else if (t == toHandle(me)) util::log("see: target: that is the player ped");
+                else seeLog("target", toEntity(t), via);
+            } else {
+                util::log("lab: see: use probe on [RADIUS] | probe off | nearest | target");
+            }
         } else if (cmd == "tp") {
             // tp X Y Z [HEADING_RAD]: move the player
             Ped e = game::me();
@@ -1357,6 +1565,10 @@ void run(const std::vector<std::string>& lines) {
 }  // namespace
 
 void tick(double now) {
+    if (g_seeOn && now >= g_seeNext) {  // see probe: one sample every 0.5 s (a cheap timer check per frame)
+        g_seeNext = now + 0.5;
+        seeSample(now, false);
+    }
     if (now < g_nextCheck) return;
     g_nextCheck = now + 3.0;  // 0.11.1: a file look every 3 s, not twice a second (a disk call on the game's frame, for everyone)
     static bool init = false;

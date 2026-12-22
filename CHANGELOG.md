@@ -177,6 +177,12 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   is tracked the same way, and when the estimate runs out the gun's carry class is removed so the rioter falls back
   to its other weapons, or to melee. A rioter is never given a fresh budget for a gun that was stripped from them.
   The counting stops when the option is switched off or the riot ends.
+- **Lab-only NPC line-of-sight diagnostic** (developer lab builds, `KEROSENE_LAB`; no menu, no addon API, no ped
+  touched): `lab.run` commands `see probe on [RADIUS]` / `see probe off`, `see nearest` and `see target`. While on,
+  one `see:` log line every 0.5 s for the nearest hostile-ish ped within the radius (default 60 m, 5..150) with
+  `CAN_PED_IN_COMBAT_SEE_TARGET`, `HAS_ENTITY_CLEAR_LOS_TO_ENTITY`, a budgeted shape probe from its head to the
+  player's chest, its seeing range, its combat flags, and the player's crouch, speed and the clock; `off` logs a
+  summary of the samples. Read-only: it changes no ped's behaviour.
 
 ### Changed
 
