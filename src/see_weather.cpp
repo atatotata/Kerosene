@@ -8,10 +8,10 @@
 // weatherNext columns). Seeing range varies by ped (72 m and 108 m seen on two models), so the summary groups
 // by ped model: comparisons are only within one model.
 //
-// Weather names: the table in weather.cpp (kTypes / nameOf) is file-local there, so nothing here can reach it;
-// the rows carry the raw hashes only, which are already common columns. Night is a named assumption: hour >= 21
+// The rows carry the raw weather hashes (the common weatherPrev / weatherNext columns); the name table in
+// weather.cpp is file-local there, so no names are reachable from here. Night is a named assumption: hour >= 21
 // or < 6. The player's inside/outside is read once per survey through engine::world::inside, whose natives are
-// fault-guarded in the engine adapter (see engine.h), so it is safe on this fiber.
+// fault-guarded in the engine adapter (see engine.h), so it is safe on this fiber; -1 means no probe answered.
 #include "see_probe.h"
 
 #ifdef KEROSENE_SEE
@@ -29,15 +29,15 @@ double g_interval = 2.0;    // seconds between surveys
 double g_next = 0;          // next survey
 std::vector<Entity> g_todo;  // this survey's peds, sampled kPerFrame a frame
 size_t g_at = 0;
-int g_inside = -1;          // the player's inside/outside at this survey's start: -1 none yet, 0 out, 1 in
+int g_inside = -1;          // the player's inside/outside at this survey's start: -1 unknown, 0 out, 1 in
 
-see::Csv g_csv("weather", "weatherPrevName,weatherNextName,night,inside,locked,event,interval");
+see::Csv g_csv("weather", "night,inside,locked,event,interval");
 
 struct Seen { int combatMe = 0, canSee = -1; };
 std::map<uint64_t, Seen> g_seen;  // by handle key, pruned to this survey's peds each survey
 
-struct RangeGroup { std::string model; uint32_t prev; int night; long n = 0; float lo = 0, hi = 0; double sum = 0; };
-struct EventGroup { uint32_t prev; int night; long n = 0; float lo = 0, hi = 0; double sum = 0; };
+struct RangeGroup { std::string model; uint32_t prev, next; int night; long n = 0; float lo = 0, hi = 0; double sum = 0; };
+struct EventGroup { uint32_t prev, next; int night; std::string kind; long n = 0; float lo = 0, hi = 0; double sum = 0; };
 std::vector<RangeGroup> g_ranges;
 std::vector<EventGroup> g_events;
 
@@ -57,30 +57,30 @@ std::string modelName(const Entity& e) {
     return m ? m->name : "-";
 }
 
-void rangeAdd(const std::string& model, uint32_t prev, int night, float v) {
+void rangeAdd(const std::string& model, uint32_t prev, uint32_t next, int night, float v) {
     if (v < 0.f) return;  // no reading: nothing to group
     for (RangeGroup& g : g_ranges)
-        if (g.model == model && g.prev == prev && g.night == night) {
+        if (g.model == model && g.prev == prev && g.next == next && g.night == night) {
             if (g.n == 0 || v < g.lo) g.lo = v;
             if (g.n == 0 || v > g.hi) g.hi = v;
             ++g.n;
             g.sum += v;
             return;
         }
-    if (g_ranges.size() < kMaxGroups) g_ranges.push_back({model, prev, night, 1, v, v, v});
+    if (g_ranges.size() < kMaxGroups) g_ranges.push_back({model, prev, next, night, 1, v, v, v});
 }
 
-void eventAdd(uint32_t prev, int night, float v) {
+void eventAdd(uint32_t prev, uint32_t next, int night, const std::string& kind, float v) {
     if (v < 0.f) return;
     for (EventGroup& g : g_events)
-        if (g.prev == prev && g.night == night) {
+        if (g.prev == prev && g.next == next && g.night == night && g.kind == kind) {
             if (g.n == 0 || v < g.lo) g.lo = v;
             if (g.n == 0 || v > g.hi) g.hi = v;
             ++g.n;
             g.sum += v;
             return;
         }
-    if (g_events.size() < kMaxGroups) g_events.push_back({prev, night, 1, v, v, v});
+    if (g_events.size() < kMaxGroups) g_events.push_back({prev, next, night, kind, 1, v, v, v});
 }
 
 void summary() {
@@ -89,16 +89,16 @@ void summary() {
     const size_t shownR = std::min(g_ranges.size(), kLogged);
     for (size_t i = 0; i < shownR; ++i) {
         const RangeGroup& g = g_ranges[i];
-        util::log("see: weather: seeing range %s prev %08X night %d: n %ld, min %.1f, mean %.1f, max %.1f m", g.model.c_str(),
-                  g.prev, g.night, g.n, g.lo, g.sum / double(g.n), g.hi);
+        util::log("see: weather: seeing range %s prev %08X -> %08X night %d: n %ld, min %.1f, mean %.1f, max %.1f m", g.model.c_str(),
+                  g.prev, g.next, g.night, g.n, g.lo, g.sum / double(g.n), g.hi);
     }
     util::log("see: weather: seeing range: %d of %d groups shown", int(shownR), int(g_ranges.size()));
     std::sort(g_events.begin(), g_events.end(), [](const EventGroup& a, const EventGroup& b) { return a.n > b.n; });
     const size_t shownE = std::min(g_events.size(), kLogged);
     for (size_t i = 0; i < shownE; ++i) {
         const EventGroup& g = g_events[i];
-        util::log("see: weather: detection prev %08X night %d: n %ld, min %.1f, mean %.1f, max %.1f m", g.prev, g.night, g.n,
-                  g.lo, g.sum / double(g.n), g.hi);
+        util::log("see: weather: detection %s prev %08X -> %08X night %d: n %ld, min %.1f, mean %.1f, max %.1f m", g.kind.c_str(),
+                  g.prev, g.next, g.night, g.n, g.lo, g.sum / double(g.n), g.hi);
     }
     util::log("see: weather: detection: %d of %d groups shown", int(shownE), int(g_events.size()));
 }
@@ -113,21 +113,22 @@ void surveyPed(const Entity& ped, bool lockedPed) {
         g_night = night;
     }
     const std::string model = modelName(ped);
-    rangeAdd(model, s.weatherPrev, night, s.seeingRange);
-    bool event = false;
+    rangeAdd(model, s.weatherPrev, s.weatherNext, night, s.seeingRange);
     const uint64_t key = keyOf(ped);
     const auto it = g_seen.find(key);
-    if (it != g_seen.end() && ((it->second.combatMe == 0 && s.combatMe != 0) || (it->second.canSee == 0 && s.canSee == 1)))
-        event = true;  // a first sighting is not an event: no earlier reading to turn from
+    // Two different turns: the ped starting on the player (combat) and the combat see-check passing (see). A
+    // first sighting is neither: no earlier reading to turn from.
+    const bool combatTurn = it != g_seen.end() && it->second.combatMe == 0 && s.combatMe != 0;
+    const bool seeTurn = it != g_seen.end() && it->second.canSee == 0 && s.canSee == 1;
+    const char* eventKind = combatTurn && seeTurn ? "combat+see" : combatTurn ? "combat" : seeTurn ? "see" : "-";
     g_seen[key] = {s.combatMe, s.canSee};
-    if (event) {
-        eventAdd(s.weatherPrev, night, s.dist);
-        util::log("see: weather: detected ped %llX:%llX model %s weather %08X->%08X night %d dist %.2f m (interval %.1f s)",
-                  (unsigned long long)ped.a, (unsigned long long)ped.b, model.c_str(), s.weatherPrev, s.weatherNext, night,
-                  s.dist, g_interval);
+    if (combatTurn || seeTurn) {
+        eventAdd(s.weatherPrev, s.weatherNext, night, eventKind, s.dist);
+        util::log("see: weather: %s ped %llX:%llX model %s weather %08X->%08X night %d dist %.2f m (interval %.1f s)",
+                  eventKind, (unsigned long long)ped.a, (unsigned long long)ped.b, model.c_str(), s.weatherPrev,
+                  s.weatherNext, night, s.dist, g_interval);
     }
-    g_csv.row(ped, s, util::fmt("%08X,%08X,%d,%d,%d,%s,%.1f", s.weatherPrev, s.weatherNext, night, g_inside,
-                                lockedPed ? 1 : 0, event ? "detected" : "-", g_interval));
+    g_csv.row(ped, s, util::fmt("%d,%d,%d,%s,%.1f", night, g_inside, lockedPed ? 1 : 0, eventKind, g_interval));
     ++g_rows;
 }
 
@@ -153,7 +154,8 @@ void startSurvey(double now) {
         if (!there) g_todo.push_back(lk);
     }
     engine::world::Inside in;
-    g_inside = engine::world::inside(&in) ? 1 : 0;  // once per survey; fault-guarded in the adapter
+    const bool positive = engine::world::inside(&in);  // once per survey; fault-guarded in the adapter
+    g_inside = !in.nativeAnswered && !in.roofKnown ? -1 : (positive ? 1 : 0);  // -1: no probe answered, not "outside"
     std::map<uint64_t, Seen> keep;                   // prune the remembered handles to this survey's peds
     for (const Entity& e : g_todo) {
         const auto it = g_seen.find(keyOf(e));
@@ -212,9 +214,7 @@ void command(const see::Args& args) {
     g_at = 0;
     g_next = 0;  // first survey on the next tick
     g_on = true;
-    util::log("see: weather: on every %.1f s, up to %d peds within %.0f m (weather names: raw hashes only; the name "
-              "table is file-local in weather.cpp)",
-              g_interval, kMaxPeds, double(kRadius));
+    util::log("see: weather: on every %.1f s, up to %d peds within %.0f m", g_interval, kMaxPeds, double(kRadius));
 }
 
 const see::Module kModule{"weather", "see weather on [SECONDS] | see weather off", command, tick, stop};
