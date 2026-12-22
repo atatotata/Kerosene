@@ -74,7 +74,7 @@ int g_inside = -1;          // the player's inside/outside at this survey's star
 
 see::Csv g_csv("calm", "night,inside,relationship,popType,hear,facing,fleeing,blocking,event");
 
-struct Seen { int combatMe = 0, fleeing = -1, investigating = -1; };
+struct Seen { int combatMe = 0, fleeing = -1, investigating = -1, inCombat = -1; };
 std::map<uint64_t, Seen> g_seen;  // by handle key, pruned to this survey's peds each survey
 
 struct RangeGroup {
@@ -175,9 +175,9 @@ void surveyPed(const Entity& ped) {
         else if (it->second.fleeing == 0 && fleeing == 1) ev = "flee";
         else if (it->second.investigating == 0 && s.investigating == 1) ev = "investigate";
     }
-    g_seen[key] = {s.combatMe, fleeing, s.investigating};
+    g_seen[key] = {s.combatMe, fleeing, s.investigating, s.inCombat};
     const std::string mk = see::mark();
-    rangeAdd(modelName(ped), s.weatherPrev, s.weatherNext, night, mk, s.seeingRange);
+    if (s.inCombat != 1) rangeAdd(modelName(ped), s.weatherPrev, s.weatherNext, night, mk, s.seeingRange);
     g_csv.row(ped, s, util::fmt("%d,%d,%d,%d,%d,%d,%d,%d,%s", night, g_inside, rel, pop, hear, facing, fleeing, blocking, ev));
     ++g_rows;
 }
@@ -192,7 +192,10 @@ void startSurvey(double now) {
         if (!see::eligible(e)) continue;
         BOOL b = FALSE;
         if (!see::call(kIsPedInCombat, "IS_PED_IN_COMBAT", &b, e, Entity{})) continue;  // cannot confirm it is calm
-        if (b != FALSE) continue;
+        if (b != FALSE) {  // fighting: only a ped that was calm last survey gets one more row, for its "combat" turn
+            const auto was = g_seen.find(keyOf(e));
+            if (was == g_seen.end() || was->second.inCombat != 0) continue;
+        }
         g_todo.push_back(e);
         if (g_todo.size() >= size_t(kMaxPeds)) break;
     }
