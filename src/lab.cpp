@@ -86,6 +86,7 @@
 //                        canSee (CAN_PED_IN_COMBAT_SEE_TARGET), losEnt (HAS_ENTITY_CLEAR_LOS_TO_ENTITY), a budgeted shape
 //                        probe from its head to your chest, seeing range, combat flags, your crouch and speed, the clock.
 //                        nearest: one sample now; target: one sample against the ped you aim at; off: a summary line
+//   see help             the other line-of-sight probes (src\see_probe.cpp and src\see_*.cpp)
 #include "kerosene.h"
 
 #if !defined(_WIN32) || !defined(KEROSENE_LAB)
@@ -103,6 +104,7 @@ void tick(double) {
 }
 }  // namespace lab
 #else
+#include "see_probe.h"
 namespace lab {
 namespace {
 FILETIME g_stamp{};
@@ -1462,7 +1464,7 @@ void run(const std::vector<std::string>& lines) {
                 else if (t == toHandle(me)) util::log("see: target: that is the player ped");
                 else seeLog("target", toEntity(t), via);
             } else {
-                util::log("lab: see: use probe on [RADIUS] | probe off | nearest | target");
+                see::command(see::Args(t.begin() + 1, t.end()));  // the probes in src\see_*.cpp (see_probe.h)
             }
         } else if (cmd == "tp") {
             // tp X Y Z [HEADING_RAD]: move the player
@@ -1569,6 +1571,7 @@ void tick(double now) {
         g_seeNext = now + 0.5;
         seeSample(now, false);
     }
+    see::tick(now);
     if (now < g_nextCheck) return;
     g_nextCheck = now + 3.0;  // 0.11.1: a file look every 3 s, not twice a second (a disk call on the game's frame, for everyone)
     static bool init = false;
