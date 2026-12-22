@@ -152,7 +152,7 @@ void restoreOnce() {
 }
 
 const char* outcomeNow() {
-    if (!g.sawCombatMe && !g.confirmedWithMe) return "not_fighting";
+    if (!g.confirmedWithMe && g.tDrop < 0) return "not_fighting";  // never confirmed (2 polls) as fighting you
     if (!g.confirmedWithMe) {  // out of combat with you at the end, confirmed
         if (g.tReturn >= 0) return "dropped_again";  // it came back, then dropped you again
         return g.tLeftCombat < 0 ? "switched" : "dropped";  // switched: still fighting someone
@@ -458,7 +458,7 @@ void tick(double now) {  // UI fiber, every frame; returns at once when idle
     if (now >= g.nextSample) poll(now);
     const double confirmFrom = timed(g.kind) ? g.restoreAt : g.startT;  // never before the restore, on timed tests
     // early finish: combat with you confirmed and unbroken for 3 s (any new confirmed drop restarts the wait)
-    if (g.confirmedWithMe && g.withMeSince >= 0 && g.tReturn >= 0 && now >= confirmFrom && now >= g.startT + g.withMeSince + 3.0) {
+    if (g.confirmedWithMe && g.withMeSince >= 0 && g.tReturn >= 0 && now >= confirmFrom + 3.0 && now >= g.startT + g.withMeSince + 3.0) {
         finish(outcomeNow(), now);
         return;
     }

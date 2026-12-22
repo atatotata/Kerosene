@@ -24,6 +24,7 @@ std::vector<uint64_t> g_faulted;
 Ped g_locked;
 std::string g_lockedModel;  // the locked ped's model name, read at lock time: it outlives the ped, so a row can keep it after it is gone
 bool g_auto = true, g_used = false;  // used: a probe command came in, so the lock is worth looking for
+bool g_stopping = false;  // see stop came in: one more tick, so a probe can put back what it changed, then idle
 double g_nextLock = 0, g_nextFlush = 0;
 std::string g_mark = "-";
 std::vector<std::string> g_marks;
@@ -147,11 +148,7 @@ bool eligible(const Entity& ped) {
     return h.valid() && h != toHandle(game::me()) && engine::entity::exists(h) && !engine::entity::isDead(h) &&
            !engine::ped::isKilled(h) && !bodyguards::isBodyguard(ped);
 }
-// Asking for the lock is what a probe does when it needs one: it turns the idle search back on (see lock auto does
-// too), so a probe started after "see stop" still gets a locked ped. An aim lock is never taken over by this.
-void lockedWanted() { g_used = true; }
 Ped locked() {
-    lockedWanted();
     if (toHandle(g_locked).valid() && !eligible(g_locked)) {
         util::log("see: the locked ped died or is gone");
         g_locked = Ped{};
@@ -256,7 +253,8 @@ void Csv::flush() {
 }
 
 void command(const Args& args) {
-    g_used = true;
+    g_used = true;  // any command wakes the probes and the lock search again after see stop
+    g_stopping = false;
     const std::string sub = args.empty() ? "help" : util::lower(args[0]);
     const std::string a1 = args.size() > 1 ? args[1] : std::string();
     if (sub == "lock" && util::lower(a1) == "aim") {
@@ -269,7 +267,6 @@ void command(const Args& args) {
         g_auto = false;
         lockTo(toEntity(t), "aimed at");
     } else if (sub == "lock") {
-        g_used = true;  // asking for the lock: the idle search runs again (so it still works after see stop)
         g_auto = true;
         g_locked = Ped{};
         g_lockedModel.clear();
@@ -293,8 +290,7 @@ void command(const Args& args) {
         for (const Module* m : modules())
             if (m->stop) m->stop();
         for (Csv* c : csvs()) c->flush();
-        g_auto = false;  // the idle lock search stops, so see stop leaves the idle cost at zero...
-        g_used = false;  // ...until see lock auto or a probe that needs a lock asks again (locked() turns it back on)
+        g_stopping = true;  // tick() runs the probes once more (react restores its ped there), then goes idle; the lock mode is kept
         util::log("see: every probe stopped");
     } else if (sub == "status") {
         const Ped p = locked();
@@ -331,6 +327,11 @@ void tick(double now) {
         if (m->tick) m->tick(now);  // also while you're dead: a probe may have something to put back
     if (now >= g_nextFlush) {
         g_nextFlush = now + 2.0;
+        for (Csv* c : csvs()) c->flush();
+    }
+    if (g_stopping) {  // every probe has now seen its stop: write the last rows out and cost nothing until the next command
+        g_stopping = false;
+        g_used = false;
         for (Csv* c : csvs()) c->flush();
     }
 }
