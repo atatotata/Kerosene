@@ -109,7 +109,8 @@ void tally(MarkTally& m, const see::Ray& r, int i) {
     else ++m.var[i].hit;
 }
 
-// One line per mark: comparing wall, bush, glass and fence is the point of the probe.
+// One line per mark: comparing wall, bush, glass and fence is the point of the probe. Printing consumes the
+// tallies (resetTallies), so a later off/stop cannot print the same run twice.
 void logTotals() {
     for (int k = 0; k < g_markCount; ++k) {
         const MarkTally& m = g_marks[k];
@@ -118,6 +119,7 @@ void logTotals() {
             s += util::fmt(" %s hit %d clear %d none %d;", varOf(i).name, m.var[i].hit, m.var[i].clear, m.var[i].none);
         util::log("%s", s.c_str());
     }
+    resetTallies();
 }
 
 void finishSweep() {
@@ -185,6 +187,7 @@ bool startSweep(bool aim) {
         sw.ped = ped;
         sw.sample = see::sample(ped);
     }
+    sw.active = true;  // without this tick() never casts a ray and the sweep never finishes or lands in the CSV
     g_sweep = sw;
     return true;
 }
@@ -199,13 +202,14 @@ double secondsArg(const see::Args& args, double fallback) {
 void command(const see::Args& args) {
     const std::string sub = args.empty() ? "on" : util::lower(args[0]);
     if (sub == "off") {
-        if (g_on || g_aiming || g_sweep.active || g_markCount > 0) logTotals();
+        logTotals();  // prints only if a run tallied anything, and consumes it, so `see stop` cannot repeat it
         g_on = g_aiming = g_once = false;
         g_sweep = Sweep{};
         util::log("see: foliage: off");
         return;
     }
-    // Reset the totals for a fresh run of either kind.
+    // A fresh run of either kind starts clean; switching kind mid-run (on -> aim) keeps the tallies, which the
+    // per-mark/kind columns separate anyway.
     const bool wasOn = g_on || g_aiming;
     if (!wasOn) resetTallies();
     if (sub == "on") {
@@ -234,7 +238,7 @@ void command(const see::Args& args) {
 }
 
 void stop() {
-    if (g_on || g_aiming || g_sweep.active || g_markCount > 0) logTotals();
+    logTotals();  // no-op when nothing tallied (e.g. off already printed it)
     g_on = g_aiming = g_once = false;
     g_sweep = Sweep{};
 }
