@@ -146,7 +146,7 @@ WideLast g_wideLast;
 double g_worldNow = 0.0;
 constexpr double kWideTtl = 1.5;        // a finished walk is refreshed after this long; an unfinished one keeps going
 constexpr double kWideLastMax = 5.0;    // the last completed walk is served for at most this long
-constexpr int kWideHopsPerFrame = 2;    // peds whose own lists are expanded per frame (each: pedsNear + vehiclesNear)
+constexpr int kWideHopsPerFrame = 1;    // peds whose own lists are expanded per frame (each: pedsNear + vehiclesNear)
 constexpr int kWideSeatsPerFrame = 1;   // vehicles whose seats are read per frame (4 natives)
 constexpr int kWideMaxHops = 48;        // expanded peds per walk
 constexpr size_t kWideMaxPeds = 256;    // peds discovered per walk
@@ -196,7 +196,7 @@ void wideSeed() {
     };
     for (const Ped& p : game::pedsNear(g_wide.me, 64)) addPed(p);
     for (const Vehicle& v : game::vehiclesNear(g_wide.me, 32)) addVeh(v);
-    if (g_wide.todo.empty() && g_wide.vehs.empty()) {
+    if (g_wide.peds.size() >= kWideMaxPeds || (g_wide.todo.empty() && g_wide.vehs.empty())) {
         g_wide.complete = true;
         wideSnapshotLast(g_worldNow);
     }
@@ -228,7 +228,7 @@ void wideStep() {
         g_wide.todo[pick] = g_wide.todo.back();
         g_wide.todo.pop_back();
         ++g_wide.hops;
-        if (!game::exists(src)) continue;
+        if (!game::isPed(src)) continue;
         for (const Ped& p : game::pedsNear(src, 64)) addPed(p);
         for (const Vehicle& v : game::vehiclesNear(src, 32)) addVeh(v);
     }
@@ -239,7 +239,11 @@ void wideStep() {
         for (int seat = -1; seat < 3; ++seat) addPed(VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat));
     }
     g_wide.stepAt = g_worldNow;
-    if (!g_wide.complete && (g_wide.hops >= kWideMaxHops || (g_wide.todo.empty() && g_wide.vehs.empty()))) {
+    // Complete when no more peds can be added (the 256-ped cap, or every list expanded), with all found vehicle seats
+    // read; a walk at the hop cap with seats still pending completes on a later step after the seats are read.
+    const bool full = g_wide.peds.size() >= kWideMaxPeds;
+    const bool expanded = g_wide.todo.empty() || g_wide.hops >= kWideMaxHops;
+    if (!g_wide.complete && (full || (expanded && g_wide.vehs.empty()))) {
         g_wide.complete = true;
         wideSnapshotLast(g_worldNow);  // a finished walk is what the next walk-in-progress is served with
     }
@@ -552,7 +556,7 @@ size_t wideQuery(const Vector3& pos, bool hasPos, float radius, std::vector<Ped>
     std::vector<Hit> hits;
     hits.reserve(cand.size());
     for (const Ped& p : cand) {
-        if (p == me || !game::exists(p) || PED::IS_PED_A_PLAYER(p)) continue;
+        if (p == me || !game::isPed(p) || PED::IS_PED_A_PLAYER(p)) continue;
         const float d = game::dist(game::coords(p), ref);
         if (d <= radius) hits.push_back({d, p});
     }

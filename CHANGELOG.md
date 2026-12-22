@@ -18,10 +18,12 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   means the player, entries within `radius` of `pos`, nearest first, at most `cap`). `peds_near` only reads the
   player's own nearby list (about 16 entries), which a crowd beside the player fills; `peds_near_wide` runs a cached
   incremental walk: the player's list, then the nearby lists of the peds found (farthest from the player first, so
-  the walk reaches outward), then the occupants of nearby vehicles. `world::tick` does at most 2 ped-list
-  expansions (a `GET_PED_NEARBY_PEDS` and a `GET_PED_NEARBY_VEHICLES` call each, plus the per-entry checks the
+  the walk reaches outward), then the occupants of nearby vehicles. `world::tick` does at most 1 ped-list
+  expansion (a `GET_PED_NEARBY_PEDS` and a `GET_PED_NEARBY_VEHICLES` call, plus the per-entry checks the
   existing `pedsNear`/`vehiclesNear` helpers make) and reads the seats of 1 vehicle per frame while an addon has
-  called within the last 1.5 s. A walk expands at most 48 lists and finds at most 256 peds and 48 vehicles. A call
+  called within the last 1.5 s. A walk expands at most 48 lists and finds at most 256 peds and 48 vehicles. It
+  completes when every list is expanded and every found vehicle's seats are read, or when it reaches 256 peds (with
+  seats still pending, it completes once they are read); candidate handles are checked with the is-a-ped helper. A call
   that seeds a new walk does not expand in the same frame. A completed walk is kept for at most 5 s and served,
   merged with the walk in progress, while the next one runs, so a 1 Hz caller does not alternate shallow results; a
   walk in progress is not restarted at 1.5 s and completes across frames. A moving or driving player does not
