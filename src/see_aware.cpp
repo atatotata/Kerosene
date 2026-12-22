@@ -134,7 +134,8 @@ void derived(int idx, int64_t from, int64_t to, double oldSecs, double stamp, co
                           see::mark().c_str());
             emitRow(ped, s, "switched", "combatMe", from, to, oldSecs, hidden, -1, -1, "", stamp);
         } else {  // out of combat altogether: it gave up on you
-            if (wasHidden) {
+            // Hidden also when it began fighting without a clear view, so no lost_sight ever set g_lostAt.
+            if (wasHidden || s.losEnt == 0) {
                 st.gaveUp++;
                 if (sinceLos >= 0) st.gaveUpSecs.push_back(sinceLos);
                 if (sinceLos >= 0)
