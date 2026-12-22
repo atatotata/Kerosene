@@ -30,6 +30,8 @@ double g_simTime = 100.0;
 // World API 1.13 peds_near_wide test (addons_test.cpp): GET_PED_NEARBY_PEDS returns this list for the queried ped
 // instead of every ped in the world. Empty/unlisted ped: the old all-peds answer.
 std::map<uint64_t, std::vector<uint64_t>> g_simNearbyPeds;
+// When set, GET_PED_NEARBY_VEHICLES returns only this vehicle (peds_near_wide vehicle-occupant test).
+uint64_t g_simOnlyVehicle = 0;
 static std::string g_root = getenv("KEROSENE_SIM_ROOT") ? getenv("KEROSENE_SIM_ROOT") : "run/";
 static std::string util_hex8(uint32_t v) { char b[12]; snprintf(b, sizeof b, "%08X", v); return b; }
 std::string simPath(const wchar_t* w) {
@@ -752,7 +754,8 @@ uint64_t* nativeCall() {
         int kind = n == "GET_PED_NEARBY_PEDS" ? 0 : 1;
         uint64_t* a = arr[kind]; memset(a, 0, sizeof(arr[kind])); int k = 0;
         auto hook = kind == 0 ? g_simNearbyPeds.find((uint64_t)E(0)) : g_simNearbyPeds.end();
-        if (hook != g_simNearbyPeds.end()) for (uint64_t id : hook->second) { if (alive(id) && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; } }
+        if (kind == 1 && g_simOnlyVehicle) { if (alive(g_simOnlyVehicle) && k < 64) { a[5] = g_simOnlyVehicle; a[6] = 0xBEEF; ++k; } }
+        else if (hook != g_simNearbyPeds.end()) for (uint64_t id : hook->second) { if (alive(id) && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; } }
         else for (auto& [id, e] : W) if (e.kind == kind && id != g_playerPed && id != g_playerVeh && !e.deleted && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; }
         a[0] = 0x7FFB10294750ull; a[2] = uint64_t(k);
         ((uint64_t*)E(n == "GET_PED_NEARBY_PEDS" ? 2 : 2))[0] = (uint64_t)a; }
@@ -5271,6 +5274,7 @@ void simPlayerXYZ(float* out) { const Ent& p = W[g_playerPed]; out[0] = p.x; out
 void simMovePlayer(float dx, float dy, float dz) { Ent& p = W[g_playerPed]; p.x += dx; p.y += dy; p.z += dz; }
 uint64_t simAddVehicleAt(float x, float y, float z) { return newEnt(1, 0x2222000000000001ull, x, y, z, 0.f); }
 void simSeatDriver(uint64_t veh, uint64_t ped) { g_simDrivers[veh] = ped; }  // GET_PED_IN_VEHICLE_SEAT seat -1 of veh
+void simOnlyVehicle(uint64_t veh) { g_simOnlyVehicle = veh; }  // 0 = the normal list again
 uint64_t simLastEntity(int kind) { uint64_t last = 0; for (auto& [id, e] : W) if (e.kind == kind && alive(id) && id > last) last = id; return last; }
 
 

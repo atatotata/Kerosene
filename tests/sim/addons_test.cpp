@@ -208,6 +208,7 @@ void simWideNearbyNone(uint64_t who);
 void simWideNearbyClear();
 uint64_t simAddVehicleAt(float x, float y, float z);
 void simSeatDriver(uint64_t veh, uint64_t ped);
+void simOnlyVehicle(uint64_t veh);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
 
@@ -704,6 +705,7 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                     const uint64_t far = simAddPedAt(p3[0] + 150.f, p3[1], p3[2]);
                     simWideNearby(me, {nearA, nearB});                // your own list: only the two beside you
                     simWideNearby(nearB, {far, nearA, far, nearB});  // another ped's list: the far ped (twice) and peds already known
+                    simWideNearbyNone(nearA);                         // empty list: leftover sim peds cannot take the first hop
                     const KeroVec3 zero{0.f, 0.f, 0.f};              // all-zero pos = the player
                     KeroHandle h[16] = {};
                     const uint32_t n0 = gD->peds_near_wide(gD->context, zero, 200.f, h, 16);
@@ -747,7 +749,9 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                     bool xFar = false, xA = false; for (uint32_t j = 0; j < nx && j < 16; ++j) { if (x[j].a == far) xFar = true; if (x[j].a == nearA) xA = true; }
                     CHECK(!xFar && xA, "peds_near_wide drops a walk older than 5 s when no one asked (far ped %d, near A %d)", xFar, xA);
                     // Moving player: a 40 m move recentres the walk and keeps its discoveries. If the walk were reset
-                    // instead, the far ped - known only from another ped's list - would be gone.
+                    // instead, the far ped - known only from another ped's list - would be gone. The expiry call above
+                    // only seeded a new walk and the old completed one is past 5 s, so let the seeded walk expand first.
+                    frames(60);  // 1 hop per frame: nearA's empty list, then nearB's list (adds the far ped)
                     simMovePlayer(40.f, 0.f, 0.f);
                     KeroHandle m[16] = {};
                     const uint32_t nm = gD->peds_near_wide(gD->context, zero, 200.f, m, 16);
@@ -768,8 +772,8 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         simWideNearbyClear();
                         float pz[3]; simPlayerXYZ(pz);
                         uint64_t bridge[6] = {};
-                        simWideNearby(me, {nearA});
-                        simWideNearbyNone(nearA);
+                        simWideNearby(me, {nearA, nearB});  // the player sees both, so the chain is reached from the seed
+                        simWideNearbyNone(nearA);           // nearA's list is empty: the first hop adds nothing
                         for (int b = 0; b < 6; ++b) {
                             std::vector<uint64_t> lst;
                             lst.reserve(64);
@@ -779,17 +783,26 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                             simWideNearby(b == 0 ? nearB : bridge[b - 1], lst);
                         }
                         simWideNearbyNone(bridge[5]);
-                        frames(300);  // 1 hop per frame: the chain is walked and the 256-ped cap is reached
-                        KeroHandle c0[16] = {};
-                        const uint32_t ncap = gD->peds_near_wide(gD->context, zero, 200.f, c0, 16);
-                        frames(150);  // past the 1.5 s refresh: a completed walk lets the next one seed
+                        // Call at 1 Hz (frames(60) between calls) until the walk has filled to the 256-ped cap.
+                        KeroHandle big[300] = {};
+                        uint32_t ncap = 0;
+                        for (int i = 0; i < 12; ++i) {
+                            frames(60);
+                            ncap = gD->peds_near_wide(gD->context, zero, 200.f, big, 300);
+                            if (ncap >= 200) break;  // the walk is at the 256-ped cap
+                        }
+                        // A new ped added to the player's list afterwards must show up through a refreshed walk: a walk
+                        // that never completes at the cap (the old bug) never restarts, so the new ped never appears.
                         const uint64_t pick = simAddPedAt(pz[0] + 8.f, pz[1], pz[2]);
-                        simWideNearby(me, {nearA, pick});
-                        frames(120);
-                        KeroHandle c[16] = {};
-                        const uint32_t nc = gD->peds_near_wide(gD->context, zero, 200.f, c, 16);
-                        bool sawPick = false; for (uint32_t j = 0; j < nc && j < 16; ++j) if (c[j].a == pick) sawPick = true;
-                        CHECK(ncap >= 2 && nc >= 2 && sawPick, "a walk filled to the 256-ped cap completes and a later walk picks up a new ped (%u, then %u found, new ped seen %d)", ncap, nc, sawPick);
+                        simWideNearby(me, {nearA, nearB, pick});
+                        bool sawPick = false; uint32_t nc = 0;
+                        for (int i = 0; i < 10 && !sawPick; ++i) {
+                            frames(60);
+                            KeroHandle c[16] = {};
+                            nc = gD->peds_near_wide(gD->context, zero, 200.f, c, 16);
+                            for (uint32_t j = 0; j < nc && j < 16; ++j) if (c[j].a == pick) sawPick = true;
+                        }
+                        CHECK(ncap >= 200 && sawPick, "a walk filled to the 256-ped cap completes and a later walk picks up a new ped (walk returned %u, new ped seen %d)", ncap, sawPick);
                     }
                     // Vehicle occupant: a ped sitting in a vehicle near the player is found through the vehicle's seats
                     // with the player's own nearby list deliberately empty.
@@ -799,6 +812,7 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         const uint64_t veh = simAddVehicleAt(pz[0] + 12.f, pz[1] + 3.f, pz[2]);
                         const uint64_t rider = simAddPedAt(pz[0] + 12.f, pz[1] + 3.f, pz[2]);
                         simSeatDriver(veh, rider);
+                        simOnlyVehicle(veh);  // the vehicle list holds only this car, whatever older sim vehicles exist
                         simWideNearbyNone(me);
                         frames(150);
                         KeroHandle v0[16] = {};
@@ -808,6 +822,7 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         const uint32_t nv = gD->peds_near_wide(gD->context, zero, 200.f, v, 16);
                         bool sawRider = false; for (uint32_t j = 0; j < nv && j < 16; ++j) if (v[j].a == rider) sawRider = true;
                         CHECK(sawRider, "peds_near_wide finds a vehicle occupant through the vehicle's seats (%u found, rider %d)", nv, sawRider);
+                        simOnlyVehicle(0);
                     }
                     simWideNearbyClear();
                 }
