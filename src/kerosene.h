@@ -73,6 +73,7 @@ bool driverSeat();         // sitting in the driver's seat of a vehicle now (not
 Entity mover();            // the vehicle when driving, else the player
 bool exists(const Entity& e);
 bool isPed(const Entity& e);
+bool isVehicle(const Entity& e);
 Vector3 coords(const Entity& e);
 float heading(const Entity& e);               // radians in GTA VI
 Vector3 offset(const Entity& e, float x, float y, float z);

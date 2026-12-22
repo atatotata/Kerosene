@@ -210,6 +210,7 @@ uint64_t simAddVehicleAt(float x, float y, float z);
 void simSeatDriver(uint64_t veh, uint64_t ped);
 void simOnlyVehicle(uint64_t veh);
 void simCombatSet(uint64_t ped, uint64_t target, bool on);
+void simVanish(uint64_t id);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
 
@@ -826,6 +827,34 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         simOnlyVehicle(0);
                     }
                     simWideNearbyClear();
+                    {   // Every entry of a small list vanishing in one refresh slice: the slice must end (bounded turn
+                        // count) and later walks must still find new peds.
+                        simWideNearbyClear();
+                        float q3[3]; simPlayerXYZ(q3);
+                        const uint64_t va = simAddPedAt(q3[0] + 20.f, q3[1] + 20.f, q3[2]);
+                        const uint64_t vb = simAddPedAt(q3[0] + 22.f, q3[1] + 20.f, q3[2]);
+                        simWideNearby(me, {va, vb});
+                        simWideNearbyNone(va); simWideNearbyNone(vb);
+                        KeroHandle q[8] = {};
+                        gD->peds_near_wide(gD->context, zero, 200.f, q, 8);  // seed the walk with va, vb
+                        frames(4);                                           // discovered and checked
+                        simVanish(va); simVanish(vb);
+                        frames(40);                                          // a slice finds both gone: must return
+                        KeroHandle q1[8] = {};
+                        const uint32_t q1n = gD->peds_near_wide(gD->context, zero, 200.f, q1, 8);
+                        bool goneSeen = false;
+                        for (uint32_t i = 0; i < q1n && i < 8; ++i) if (q1[i].a == va || q1[i].a == vb) goneSeen = true;
+                        const uint64_t vc = simAddPedAt(q3[0] + 24.f, q3[1] + 20.f, q3[2]);
+                        simWideNearby(me, {vc});
+                        bool sawNew = false;
+                        for (int i = 0; i < 6 && !sawNew; ++i) {
+                            frames(60);
+                            KeroHandle q2[8] = {};
+                            const uint32_t q2n = gD->peds_near_wide(gD->context, zero, 200.f, q2, 8);
+                            for (uint32_t j = 0; j < q2n && j < 8; ++j) if (q2[j].a == vc) sawNew = true;
+                        }
+                        CHECK(!goneSeen && sawNew, "vanished entries are dropped and the walk keeps going (%u after drop, gone seen %d, new seen %d)", q1n, goneSeen, sawNew);
+                    }
                     {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
                         CHECK(KEROSENE_API_HAS(gD, ped_targets_player), "the API table has ped_targets_player (ABI 1.%u)", gD->abi_minor);
                         if (KEROSENE_API_HAS(gD, ped_targets_player)) {

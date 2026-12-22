@@ -1436,7 +1436,9 @@ int32_t KEROSENE_CALL api_ped_targets_player(void* ctx, KeroHandle ped, int32_t*
     if (engine::entity::isDead(p) || engine::ped::isKilled(p)) return KEROSENE_BAD_HANDLE;
     const engine::Handle player = engine::world::player();
     if (!engine::entity::exists(player) || !engine::entity::isPed(player)) return KEROSENE_ERROR;
-    *out = engine::ped::inCombatWith(p, player) ? 1 : 0;
+    const int fighting = engine::ped::inCombatWithGuarded(p, player);
+    if (fighting < 0) return KEROSENE_ERROR;  // native faulted: *out stays 0
+    *out = fighting ? 1 : 0;
     return KEROSENE_OK;
 }
 

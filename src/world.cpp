@@ -169,7 +169,11 @@ double g_wideSlowCallMs = 0.0;          // slowest call since the last diagnosti
 double g_wideSlowStepMs = 0.0;          // slowest tick step since the last diagnostic line
 
 void wideSnapshotLast(double now) {
-    g_wideLast.entries = g_wide.entries;
+    // Only checked entries with a live handle and a real position: a snapshot taken when the walk completes holds
+    // what has been checked by then, and the snapshot is taken again just before the walk is replaced.
+    g_wideLast.entries.clear();
+    for (const WideEntry& e : g_wide.entries)
+        if (e.checked && e.p.valid()) g_wideLast.entries.push_back(e);
     g_wideLast.me = g_wide.me;
     g_wideLast.at = now;
     g_wideLast.valid = true;
@@ -249,13 +253,23 @@ void wideStep() {
         g_wide.todo[pick] = g_wide.todo.back();
         g_wide.todo.pop_back();
         ++g_wide.hops;
+        // Never hand an unvalidated handle to a list native: a handle that stopped being a ped is dropped from the
+        // walk (its entry is marked gone; the next refresh slice removes it).
+        if (!game::isPed(src)) {
+            WideEntry* dead = wideFind(src);
+            if (dead) {
+                dead->p = Ped{};
+                dead->checked = false;
+            }
+            continue;
+        }
         for (const Ped& p : game::pedsNearLoose(src, 64)) addPed(p);
         for (const Vehicle& v : game::vehiclesNearLoose(src, 32)) addVeh(v);
     }
     for (int n = 0; n < kWideSeatsPerFrame && !g_wide.vehs.empty(); ++n) {
         const Vehicle v = g_wide.vehs.back();
         g_wide.vehs.pop_back();
-        if (!game::exists(v)) continue;
+        if (!game::isVehicle(v)) continue;  // gone or no longer a vehicle: never read seats of a dead handle
         for (int seat = -1; seat < 3; ++seat) addPed(VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat));
     }
     g_wide.stepAt = g_worldNow;
@@ -275,15 +289,15 @@ void wideStep() {
 void wideRefreshSlice() {
     if (g_wide.entries.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    int done = 0;
+    // Strictly bounded: at most min(kWideRefreshPerTick, entries at the start) turns, and every turn counts whether
+    // the entry was refreshed or dropped. The dead entries are erased after the loop, with the cursor corrected for
+    // the entries removed before it so nothing is skipped or starved.
+    const int limit = std::min(kWideRefreshPerTick, int(g_wide.entries.size()));
+    int visited = 0;
     bool dropped = false;
-    while (done < kWideRefreshPerTick && !g_wide.entries.empty()) {
+    while (visited < limit && !g_wide.entries.empty()) {
         if (g_wide.cursor >= g_wide.entries.size()) g_wide.cursor = 0;
         WideEntry& e = g_wide.entries[g_wide.cursor];
-        if (!e.p.valid()) {  // marked gone on an earlier pass, waiting for the tidy-up below
-            ++g_wide.cursor;
-            continue;
-        }
         if (!game::isPed(e.p) || PED::IS_PED_A_PLAYER(e.p) || e.p == g_wide.me) {
             e.p = Ped{};
             e.checked = false;
@@ -293,16 +307,28 @@ void wideRefreshSlice() {
             e.checked = true;
         }
         ++g_wide.cursor;
-        ++done;
+        if (g_wide.cursor >= g_wide.entries.size()) g_wide.cursor = 0;
+        ++visited;
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >=
             kWideRefreshBudgetMs)
             break;  // resumable: the cursor keeps the place
     }
     if (dropped) {
-        g_wide.entries.erase(std::remove_if(g_wide.entries.begin(), g_wide.entries.end(),
-                                            [](const WideEntry& e) { return !e.p.valid(); }),
-                             g_wide.entries.end());
-        if (g_wide.cursor > g_wide.entries.size()) g_wide.cursor = 0;
+        size_t removedBefore = 0;
+        size_t idx = 0;
+        std::vector<WideEntry> kept;
+        kept.reserve(g_wide.entries.size());
+        for (const WideEntry& e : g_wide.entries) {
+            if (!e.p.valid()) {
+                if (idx < g_wide.cursor) ++removedBefore;
+            } else {
+                kept.push_back(e);
+            }
+            ++idx;
+        }
+        g_wide.entries.swap(kept);
+        g_wide.cursor = g_wide.cursor >= removedBefore ? g_wide.cursor - removedBefore : 0;
+        if (g_wide.cursor >= g_wide.entries.size()) g_wide.cursor = 0;
     }
 }
 
@@ -578,7 +604,10 @@ size_t wideQuery(const Vector3& pos, bool hasPos, float radius, std::vector<Ped>
         g_wide.stepAt = g_worldNow;
         wideSeed();  // seed only: no expansion in the frame that seeds a walk
     } else if (g_wide.complete && g_worldNow - g_wide.startedAt >= kWideTtl) {
-        // The finished walk is already in g_wideLast: start the next one (seed only) and keep the last for serving.
+        // Re-snapshot the finished walk first: peds found late and checked after it completed are in it now, so the
+        // served last walk is as full as the finished one. Then the next walk starts (seed only); the refreshed last
+        // walk is kept for serving while the next runs.
+        wideSnapshotLast(g_worldNow);
         const WideLast keep = g_wideLast;
         g_wide = WideWalk{};
         g_wideLast = keep;
@@ -855,6 +884,7 @@ void tick(double now) {
             const auto t0 = std::chrono::steady_clock::now();
             wideRefreshSlice();
             if (!g_wide.complete) wideStep();
+            g_wide.stepAt = g_worldNow;  // every tick step counts, also when the walk is already complete (only slices run)
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms > g_wideSlowStepMs) g_wideSlowStepMs = ms;
         } else {

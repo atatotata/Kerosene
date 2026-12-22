@@ -5279,6 +5279,7 @@ void simCombatSet(uint64_t ped, uint64_t target, bool on) {  // IS_PED_IN_COMBAT
     if (on) g_combat.insert({ped, target});
     else g_combat.erase({ped, target});
 }
+void simVanish(uint64_t id) { W.erase(id); g_hp.erase(id); }  // the entity is gone (peds_near_wide drop test)
 uint64_t simLastEntity(int kind) { uint64_t last = 0; for (auto& [id, e] : W) if (e.kind == kind && alive(id) && id > last) last = id; return last; }
 
 

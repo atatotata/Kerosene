@@ -1593,6 +1593,8 @@ std::vector<Vehicle> vehiclesNear(const Ped& who, int max) {
     });
     return out;
 }
+// Is-a-vehicle for a handle (exists + entity type): the peds_near_wide seat reads check vehicles with it.
+bool isVehicle(const Entity& e) { return exists(e) && ENTITY::IS_ENTITY_A_VEHICLE(e); }
 // Same managed list as pedsNear, without the per-entry native checks: the handles come back as the list holds them
 // (non-zero, not you, not the ped asked) and the caller checks them later. Used by peds_near_wide, which spreads
 // those checks over ticks so one list read costs one native call instead of one per entry.

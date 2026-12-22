@@ -170,6 +170,7 @@ float heightAboveGround(Handle p);                  // GET_ENTITY_HEIGHT_ABOVE_G
 bool isShooting(Handle p);
 bool isFleeing(Handle p);
 bool inCombatWith(Handle p, Handle target);
+int inCombatWithGuarded(Handle p, Handle target);  // 1 in combat, 0 not, -1 on a native fault (ped_targets_player)
 bool isDown(Handle p);                              // dead or out of a fight (this build's rules: builds/)
 Handle vehicleUsing(Handle p);                      // in it, or getting in or out
 bool isKilled(Handle p);                            // dead as this build leaves them: flagged dead, or at or below down health
