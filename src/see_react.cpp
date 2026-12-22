@@ -11,6 +11,12 @@
 //
 // TASK_INVESTIGATE is deliberately left out: two of its arguments are unknown.
 // command() only validates and queues; every ped change happens in tick() on the UI fiber.
+//
+// The restored column: 1 = put back and verified by reading it back, 2 = set to the assumed default and
+// not verified (rate; there is no getter), 0 = not put back or could not be verified, -1 = nothing to put back.
+// A drop or return counts only after 2 consecutive polls say so, stamped at the first of the pair.
+// Outcomes: kept_fighting, dropped_then_returned, dropped (it also stopped fighting anyone),
+// switched (it dropped you but never left combat with anyone), not_fighting (it never fought you in the test).
 #include "see_probe.h"
 
 #ifdef KEROSENE_SEE
@@ -50,54 +56,70 @@ struct State {
     engine::Handle ph{};
     double startT = 0, nextSample = 0, restoreAt = 0;
     bool restoreDone = false, blockedSet = false, accChanged = false;
-    int before = -1, setVal = -1, after = -1, restored = -1;  // restored: 1 yes, 0 no, -1 nothing to put back
+    int before = -1, setVal = -1, after = -1, restored = -1;  // restored: 1 verified, 2 assumed default, 0 no, -1 nothing
     engine::Vec3 lkPos{}, startPos{};
-    double tDrop = -1, tReturn = -1, returnAbs = -1, tAnyCombat = -1;
+    double tDrop = -1, tReturn = -1, returnAbs = -1, tLeftCombat = -1, tAnyCombat = -1;
     double outSince = -1, maxOut = 0, movedMax = 0, closestLk = -1;
+    bool sawCombatMe = false, sawAnyCombat = false, pendingDropSet = false, pendingReturnSet = false, pendingLeftSet = false,
+         pendingAnySet = false;
+    double pendDropAt = -1, pendReturnAt = -1, pendLeftAt = -1, pendAnyAt = -1;
     int losYes = 0, losN = 0, polls = 0, shootingPolls = 0;
     see::Sample last{};
 };
 State g;
-see::Csv g_csv{"react", "test,param,outcome,droppedAt,returnedAt,anyCombatAt,maxOut,movedMax,closestLk,losEntShare,shootingPolls,polls,beforeVal,afterVal,restored"};
+see::Csv g_csv{"react", "test,param,outcome,droppedAt,returnedAt,leftCombatAt,anyCombatAt,maxOut,movedMax,closestLk,losEntShare,shootingPolls,polls,beforeVal,afterVal,restored"};
 
 void restoreOnce() {
     if (g.restoreDone) return;
     g.restoreDone = true;
     if (!g.ph.valid()) return;
     if (!engine::entity::exists(g.ph)) {  // never touch a handle that no longer exists
-        if (g.kind == Kind::Block || g.kind == Kind::Accuracy || g.kind == Kind::Rate || g.kind == Kind::Loss)
-            util::log("see: react: ped is gone; restore skipped");
+        if (g.kind == Kind::Block || g.kind == Kind::Accuracy || g.kind == Kind::Rate || g.kind == Kind::Loss) {
+            util::log("see: react: ped is gone; restore skipped, so the ped may keep the changed value");
+            g.restored = 0;
+        }
         return;
     }
     const Entity e = toEntity(g.ph);
     switch (g.kind) {
         case Kind::Block:
             if (g.blockedSet) {
-                see::callVoid(kSetBlocking, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", e, g.before ? BOOL(TRUE) : BOOL(FALSE));
                 g.blockedSet = false;
+                if (!see::callVoid(kSetBlocking, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", e, g.before ? BOOL(TRUE) : BOOL(FALSE))) {
+                    util::log("see: react: the blocking events could not be put back (the native faulted or is off); the ped may keep the changed value");
+                    g.restored = 0;
+                    break;
+                }
                 BOOL b = FALSE;
                 if (see::call(kGetBlocking, "_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &b, e)) {
                     g.after = b != FALSE ? 1 : 0;
                     g.restored = g.after == g.before ? 1 : 0;
-                }
+                } else g.restored = 0;
             }
             break;
         case Kind::Accuracy:
             if (g.accChanged) {
-                see::callVoid(kSetAccuracy, "SET_PED_ACCURACY", e, g.before);
                 g.accChanged = false;
+                if (!see::callVoid(kSetAccuracy, "SET_PED_ACCURACY", e, g.before)) {
+                    util::log("see: react: the accuracy could not be put back (the native faulted or is off); the ped may keep the changed value");
+                    g.restored = 0;
+                    break;
+                }
                 int v = -1;
                 if (see::call(kGetAccuracy, "GET_PED_ACCURACY", &v, e)) {
                     g.after = v;
                     g.restored = v == g.before ? 1 : 0;
-                }
+                } else g.restored = 0;
             }
             break;
-        case Kind::Rate:  // no getter: 100 is the assumed default, stated in the log
+        case Kind::Rate:  // no getter: 100 is the assumed default, stated in the log; restored 2 means not verified
             if (see::callVoid(kSetShootRate, "SET_PED_SHOOT_RATE", e, 100)) {
                 g.after = 100;
-                g.restored = 1;
-                util::log("see: react: shoot rate restored to 100 (assumed default; there is no getter)");
+                g.restored = 2;
+                util::log("see: react: shoot rate set to 100 (assumed default; there is no getter, so this is not verified)");
+            } else {
+                util::log("see: react: the shoot rate could not be put back (the native faulted or is off); the ped may keep the changed value");
+                g.restored = 0;
             }
             break;
         default: break;  // loss has no getter and cannot be restored; none/clear/goto changed nothing lasting
@@ -105,8 +127,10 @@ void restoreOnce() {
 }
 
 const char* outcomeNow() {
+    if (!g.sawCombatMe) return "not_fighting";
     if (g.tDrop < 0) return "kept_fighting";
-    return g.tReturn >= 0 ? "dropped_then_returned" : "dropped";
+    if (g.tReturn >= 0) return "dropped_then_returned";
+    return g.tLeftCombat < 0 ? "switched" : "dropped";  // switched: dropped you but still fighting someone
 }
 
 void finish(const char* outcome, double now) {
@@ -119,13 +143,13 @@ void finish(const char* outcome, double now) {
     }
     const double share = g.losN > 0 ? double(g.losYes) / double(g.losN) : -1.0;
     char vals[512];
-    std::snprintf(vals, sizeof(vals), "%s,%d,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d", kindName(g.kind), g.param, outcome,
-                  g.tDrop, g.tReturn, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share, g.shootingPolls, g.polls, g.before, g.after,
-                  g.restored);
+    std::snprintf(vals, sizeof(vals), "%s,%d,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d", kindName(g.kind), g.param, outcome,
+                  g.tDrop, g.tReturn, g.tLeftCombat, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share, g.shootingPolls, g.polls,
+                  g.before, g.after, g.restored);
     g_csv.row(g.ped, g.last, vals);
-    util::log("see: react: %s param %d outcome %s dropped %.2f returned %.2f anyCombat %.2f maxOut %.2f moved %.2f closestLk %.2f los %.2f "
-              "shooting %d/%d before %d after %d restored %d",
-              kindName(g.kind), g.param, outcome, g.tDrop, g.tReturn, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share,
+    util::log("see: react: %s param %d outcome %s dropped %.2f returned %.2f leftCombat %.2f anyCombat %.2f maxOut %.2f moved %.2f "
+              "closestLk %.2f los %.2f shooting %d/%d before %d after %d restored %d",
+              kindName(g.kind), g.param, outcome, g.tDrop, g.tReturn, g.tLeftCombat, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share,
               g.shootingPolls, g.polls, g.before, g.after, g.restored);
     g.running = false;
 }
@@ -159,7 +183,9 @@ void startTest(double now) {
     g.accChanged = false;
     g.before = g.setVal = g.after = -1;
     g.restored = (g.kind == Kind::None || g.kind == Kind::Clear || g.kind == Kind::Goto) ? -1 : 0;
-    g.tDrop = g.tReturn = g.returnAbs = g.tAnyCombat = g.outSince = -1;
+    g.tDrop = g.tReturn = g.returnAbs = g.tLeftCombat = g.tAnyCombat = g.outSince = -1;
+    g.sawCombatMe = g.sawAnyCombat = g.pendingDropSet = g.pendingReturnSet = g.pendingLeftSet = g.pendingAnySet = false;
+    g.pendDropAt = g.pendReturnAt = g.pendLeftAt = g.pendAnyAt = -1;
     g.maxOut = g.movedMax = 0;
     g.closestLk = engine::dist(g.startPos, g.lkPos);
     g.losYes = g.losN = g.polls = g.shootingPolls = 0;
@@ -181,11 +207,9 @@ void startTest(double now) {
                 refuse("the blocking value could not be read, so it could not be put back"); return;
             }
             g.before = b != FALSE ? 1 : 0;
+            g.blockedSet = true;  // before the set: a fault part-way may still have written the value
             if (!see::callVoid(kSetBlocking, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", e, BOOL(TRUE))) ok = false;
-            else {
-                g.blockedSet = true;
-                ok = engine::ped::clearTasksGuarded(h);
-            }
+            else ok = engine::ped::clearTasksGuarded(h);
             break;
         }
         case Kind::Accuracy: {
@@ -194,9 +218,9 @@ void startTest(double now) {
                 refuse("the accuracy could not be read, so it could not be put back"); return;
             }
             g.before = v;
+            g.accChanged = true;  // before the set: a fault part-way may still have written the value
             if (!see::callVoid(kSetAccuracy, "SET_PED_ACCURACY", e, g.param)) ok = false;
             else {
-                g.accChanged = true;
                 int rb = -1;
                 if (see::call(kGetAccuracy, "GET_PED_ACCURACY", &rb, e)) g.setVal = rb;  // read back: did it stick?
             }
@@ -235,15 +259,60 @@ void poll(double now) {
         ++g.losN;
         if (s.losEnt) ++g.losYes;
     }
-    if (s.combatMe == 0 && g.tDrop < 0) g.tDrop = t;
-    if (s.combatMe == 1 && g.tDrop >= 0 && g.tReturn < 0) {
-        g.tReturn = t;
-        g.returnAbs = now;
+    // Each of these needs 2 consecutive polls saying so, stamped at the first of the pair.
+    if (s.combatMe == 1) {
+        g.sawCombatMe = true;
+        g.pendingDropSet = false;
+        if (g.tDrop >= 0 && g.tReturn < 0) {
+            if (!g.pendingReturnSet) {
+                g.pendingReturnSet = true;
+                g.pendReturnAt = t;
+            } else {
+                g.tReturn = g.pendReturnAt;
+                g.returnAbs = g.startT + g.pendReturnAt;
+                g.pendingReturnSet = false;
+            }
+        }
+    } else if (s.combatMe == 0) {
+        g.pendingReturnSet = false;
+        if (g.sawCombatMe && g.tDrop < 0) {  // a drop counts only after it was seen fighting you
+            if (!g.pendingDropSet) {
+                g.pendingDropSet = true;
+                g.pendDropAt = t;
+            } else {
+                g.tDrop = g.pendDropAt;
+                g.outSince = g.pendDropAt;
+                g.pendingDropSet = false;
+                g.pendingReturnSet = false;
+            }
+        }
     }
-    if (s.inCombat && g.tAnyCombat < 0) g.tAnyCombat = t;
-    if (s.combatMe == 0) {
-        if (g.outSince < 0) g.outSince = t;
-    } else if (g.outSince >= 0) {
+    if (s.inCombat == 1) {
+        g.sawAnyCombat = true;
+        g.pendingLeftSet = false;
+        if (g.tLeftCombat >= 0 && g.tAnyCombat < 0) {
+            if (!g.pendingAnySet) {
+                g.pendingAnySet = true;
+                g.pendAnyAt = t;
+            } else {
+                g.tAnyCombat = g.pendAnyAt;
+                g.pendingAnySet = false;
+            }
+        }
+    } else if (s.inCombat == 0) {
+        g.pendingAnySet = false;
+        if (g.sawAnyCombat && g.tLeftCombat < 0) {
+            if (!g.pendingLeftSet) {
+                g.pendingLeftSet = true;
+                g.pendLeftAt = t;
+            } else {
+                g.tLeftCombat = g.pendLeftAt;
+                g.pendingLeftSet = false;
+                g.pendingAnySet = false;
+            }
+        }
+    }
+    if (s.combatMe == 1 && g.outSince >= 0) {  // out of combat with you, until it comes back
         if (t - g.outSince > g.maxOut) g.maxOut = t - g.outSince;
         g.outSince = -1;
     }
