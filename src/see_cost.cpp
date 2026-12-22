@@ -150,7 +150,7 @@ bool finishStep(bool aborted, bool partial) {
     std::sort(g_st.frame, g_st.frame + g_st.framesSeen);
     Row r;
     r.peds = s.peds;
-    r.distinct = s.peds == 0 ? 0 : (g_st.minDistinct >= 0 ? g_st.minDistinct : int(g_subjects.size()));
+    r.distinct = std::min(s.peds, g_st.minDistinct >= 0 ? g_st.minDistinct : int(g_subjects.size()));  // never more than the step works
     r.frames = g_st.frames;
     r.sample = s.sample;
     r.staggered = s.staggered;
