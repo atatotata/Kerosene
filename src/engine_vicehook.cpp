@@ -622,6 +622,14 @@ float heightAboveGround(H p) {
 bool isShooting(H p) { return PED::IS_PED_SHOOTING(E(p)) != FALSE; }
 bool isFleeing(H p) { return PED::IS_PED_FLEEING(E(p)) != FALSE; }
 bool inCombatWith(H p, H t) { return PED::IS_PED_IN_COMBAT(E(p), E(t)) != FALSE; }
+// Guarded form for the addon API (ped_targets_player): 1 in combat, 0 not, -1 when the native faulted.
+int inCombatWithGuarded(H p, H t) {
+    KEROSENE_TRY {
+        return PED::IS_PED_IN_COMBAT(E(p), E(t)) != FALSE ? 1 : 0;
+    } KEROSENE_EXCEPT {
+        return -1;
+    }
+}
 // Never IS_PED_DEAD_OR_DYING / IS_PED_FATALLY_INJURED / IS_PED_IN_WRITHE here: called on every nearby ped
 // each tick they hung the game. Health and ragdoll answer the same question safely.
 bool isDown(H p) {

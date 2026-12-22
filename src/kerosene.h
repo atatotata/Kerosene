@@ -73,6 +73,7 @@ bool driverSeat();         // sitting in the driver's seat of a vehicle now (not
 Entity mover();            // the vehicle when driving, else the player
 bool exists(const Entity& e);
 bool isPed(const Entity& e);
+bool isVehicle(const Entity& e);
 Vector3 coords(const Entity& e);
 float heading(const Entity& e);               // radians in GTA VI
 Vector3 offset(const Entity& e, float x, float y, float z);
@@ -145,6 +146,8 @@ std::vector<Ped> nearbyPeds(float radius, int max);
 std::vector<Vehicle> nearbyVehicles(float radius, int max);
 std::vector<Ped> pedsNear(const Ped& who, int max);           // that ped's own nearby list (not you, no players)
 std::vector<Vehicle> vehiclesNear(const Ped& who, int max);   // the vehicles in that ped's nearby list (not yours)
+std::vector<Ped> pedsNearLoose(const Ped& who, int max);       // the same list without the per-entry native checks (peds_near_wide)
+std::vector<Vehicle> vehiclesNearLoose(const Ped& who, int max);  // the same for vehicles (peds_near_wide)
 
 // Camera maths. Rotation units of the camera natives are found out in game (see game.cpp).
 bool worldToScreen(Vector3 w, float* sx, float* sy);

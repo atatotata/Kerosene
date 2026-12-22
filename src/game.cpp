@@ -1593,6 +1593,33 @@ std::vector<Vehicle> vehiclesNear(const Ped& who, int max) {
     });
     return out;
 }
+// Is-a-vehicle for a handle (exists + entity type): the peds_near_wide seat reads check vehicles with it.
+bool isVehicle(const Entity& e) { return exists(e) && ENTITY::IS_ENTITY_A_VEHICLE(e); }
+// Same managed list as pedsNear, without the per-entry native checks: the handles come back as the list holds them
+// (non-zero, not you, not the ped asked) and the caller checks them later. Used by peds_near_wide, which spreads
+// those checks over ticks so one list read costs one native call instead of one per entry.
+std::vector<Ped> pedsNearLoose(const Ped& who, int max) {
+    std::vector<Ped> out;
+    if (!exists(who) || !nativeOk(id::GET_PED_NEARBY_PEDS)) return out;
+    Ped self = me();
+    scanManaged([&](Any buf) { PED::GET_PED_NEARBY_PEDS(who, buf, -1); }, [&](const Entity& e) {
+        if ((int)out.size() >= max || e == self || e == who) return false;
+        out.push_back(e);
+        return true;
+    });
+    return out;
+}
+std::vector<Vehicle> vehiclesNearLoose(const Ped& who, int max) {
+    std::vector<Vehicle> out;
+    if (!exists(who) || !nativeOk(id::GET_PED_NEARBY_VEHICLES)) return out;
+    Vehicle mine = vehicle();
+    scanManaged([&](Any buf) { PED::GET_PED_NEARBY_VEHICLES(who, buf); }, [&](const Entity& e) {
+        if ((int)out.size() >= max || e == mine) return false;
+        out.push_back(e);
+        return true;
+    });
+    return out;
+}
 // ---- camera rotation units ---------------------------------------------------------------------------
 namespace {
 int g_degVotes = 0, g_radVotes = 0;

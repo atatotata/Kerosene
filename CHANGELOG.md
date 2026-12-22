@@ -7,29 +7,39 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 12 on top of upstream v0.14.2-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 14 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`ped_targets_player`** (World API fork ABI minor 14; appended after `peds_near_wide`): `ped_targets_player(ped,
+  out)` sets `*out` to 1 when the ped is in combat with the player's ped and 0 otherwise (UI fiber, read-only), using
+  the guarded `IS_PED_IN_COMBAT(ped, playerPed)` route core already uses (Bodyguards defence, `ped_info` IN_COMBAT);
+  `GET_CURRENT_TARGET_FOR_PED` is never called. Returns `KEROSENE_OK`, `KEROSENE_BAD_ARG` (null out),
+  `KEROSENE_BAD_HANDLE` (gone, dead or not a ped), `KEROSENE_NOT_ACTIVE`, `KEROSENE_ERROR` (no player ped); `*out` is
+  zero on every failure. `KEROSENE_ADDON_ABI_MINOR` is 14; existing fields and their layout are untouched.
 - **`peds_near_wide`** (World API fork ABI minor 13; appended after `spawn_boat_crew_model`): a wider
   `peds_near(pos, radius, out, cap)` with the same arguments, UI-fiber rule and output rules (an all-zero `pos`
   means the player, entries within `radius` of `pos`, nearest first, at most `cap`). `peds_near` only reads the
   player's own nearby list (about 16 entries), which a crowd beside the player fills; `peds_near_wide` runs a cached
   incremental walk: the player's list, then the nearby lists of the peds found (farthest from the player first, so
-  the walk reaches outward), then the occupants of nearby vehicles. `world::tick` does at most 1 ped-list
-  expansion (a `GET_PED_NEARBY_PEDS` and a `GET_PED_NEARBY_VEHICLES` call, plus the per-entry checks the
-  existing `pedsNear`/`vehiclesNear` helpers make) and reads the seats of 1 vehicle per frame while an addon has
-  called within the last 1.5 s. A walk expands at most 48 lists and finds at most 256 peds and 48 vehicles. It
+  the walk reaches outward), then the occupants of nearby vehicles. The list reads use loose helpers (the same
+  managed arrays as `pedsNear`/`vehiclesNear`, without the per-entry native checks), and validity and positions are
+  cached per ped: `world::tick` expands 1 ped list (a `GET_PED_NEARBY_PEDS` and a `GET_PED_NEARBY_VEHICLES` call,
+  no per-entry natives), reads the seats of 1 vehicle, and re-checks a bounded slice of entries (at most 8, or
+  0.5 ms wall-clock, resuming next tick) while an addon has called within the last 1.5 s; idle cost is zero. A call
+  does no native work per ped: it filters and sorts the cached entries and costs about two natives. Cached positions
+  are therefore about one refresh pass old (roughly 1-2 s for ~90 peds at 20 ticks/s, and up to 5 s for the last
+  completed walk), and handles were valid when last refreshed, so callers must still validate them (`ped_info`). The refresh slice is strictly bounded (at most 8 turns; every visited entry counts whether kept or dropped, and the cursor is corrected after dead entries are erased, so a list that vanishes in one slice cannot hang it or starve the rest); the finished walk is snapshotted again just before it is replaced so late-found peds stay served from the last walk; hop and seat handles are checked with the is-a-ped / is-a-vehicle helpers before any list or seat native, and ped_targets_player guards its native with the existing fault guard (`ERROR`, `*out` 0). A walk expands at most 48 lists and finds at most 256 peds and 48 vehicles. It
   completes when every list is expanded and every found vehicle's seats are read, or when it reaches 256 peds (with
   seats still pending, it completes once they are read); candidate handles are checked with the is-a-ped helper. A call
   that seeds a new walk does not expand in the same frame. A completed walk is kept for at most 5 s and served,
   merged with the walk in progress, while the next one runs, so a 1 Hz caller does not alternate shallow results; a
   walk in progress is not restarted at 1.5 s and completes across frames. A moving or driving player does not
   restart the walk: it is recentred and keeps its discoveries. Everything is cleared on `world::reset()`, when the
-  player ped changes, or when the world time goes backwards. Every call re-checks each candidate handle (exists, not
-  a player, within `radius` of `pos`) and sorts nearest first. A rate-limited diagnostic line (at most every 10 s,
+  player ped changes, or when the world time goes backwards. Every call filters the cached entries by `radius` of
+  `pos` (no natives per ped) and sorts nearest first. A rate-limited diagnostic line (at most every 10 s,
   only while addons call it) logs the slowest call and slowest tick step in microseconds. Best effort: a dense crowd
   can keep distant peds out. `peds_near` and `KeroseneApiV1`'s existing fields are unchanged;
   `KEROSENE_ADDON_ABI_MINOR` is 13. Sim test: `tests/sim/addons_test.cpp` (a ped absent from the player's list but
