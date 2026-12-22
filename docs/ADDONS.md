@@ -1468,19 +1468,21 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.12 in this fork)
+### World API (ABI 1.13 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 12: the World API tail starts at minor 6 (everything from `player_pos` through
+The current fork ABI is minor 13: the World API tail starts at minor 6 (everything from `player_pos` through
 `world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, the minor-8 exact body copy
 calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
 appended after `takeover_resume_now`, the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`, the
 minor-10 model-catalog body copy calls (`body_shape_model_count`, `body_shape_model_info`,
 `body_shape_copy_from_model`) are appended after `world_ped_limit`, the minor-11 `wanted_state_get` is appended
 after `body_shape_copy_from_model`, and the minor-12 crew calls with an explicit crew model
-(`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`) are appended after `wanted_state_get`.
+(`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`) are appended after `wanted_state_get`,
+and the minor-13 `peds_near_wide` (a wider `peds_near` from a cached incremental walk over the game's short nearby
+lists; UI fiber, same arguments and rules as `peds_near`, best effort) is appended after `spawn_boat_crew_model`.
 This fork's `spawn_ped` placement form is `spawn_ped_placed` below. Every call takes
 `ctx` first and returns `KEROSENE_OK` or one of the error codes; reads return the value (a count, level or hash)
 instead. Feature-detect each one with `KEROSENE_API_HAS(api, name)` so the same binary still loads on an older
@@ -1490,6 +1492,7 @@ Kerosene.
 |---|---|---|
 | `player_pos`, `wanted_get`, `wanted_clear` | UI | where the player is; the wanted level; clear it |
 | `peds_near(pos, radius, out, cap)` | UI | peds near a point (an all-zero `pos` means the player), nearest first |
+| `peds_near_wide(pos, radius, out, cap)` | UI | fork minor 13: like `peds_near`, but from a cached walk (the player's list, then the lists of the peds found farthest first, then vehicle occupants; 1 ped list and 1 vehicle's seats per frame in `world::tick` while callers keep asking; a call that seeds a walk does not expand in the same frame; the last completed walk is kept 5 s and served with the walk in progress, so a 1 Hz caller does not alternate shallow results; a moving player recentres it instead of resetting; every handle re-checked and filtered by `radius` on the call). Best effort: a dense crowd can keep distant peds out; slow calls are logged at most every 10 s while in use |
 | `ped_info(ped, &info)` | UI | alive, health, position, human/animal, vehicle, side, home side, category, flags |
 | `side_create(name)` | UI | a relationship group (side) hash of your own |
 | `side_relation(a, b, level)` | UI | set how two of *your* sides feel (0 Companion .. 5 Hate) |
@@ -2001,4 +2004,5 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.3 + fork minor 10 | 0.14.2-alpha fork | Appended after `world_ped_limit`: `body_shape_model_count`, `body_shape_model_info`, `body_shape_copy_from_model` (Model Changer ped catalog with body-copy state and exact body copy from the nearest live NPC of a chosen model; `KeroBodyModelInfoV1`) |
 | 1.3 + fork minor 11 | 0.14.2-alpha fork | Appended after `body_shape_copy_from_model`: `wanted_state_get` with `KeroWantedStateV1` (the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records; `KEROSENE_WANTED_HEAT_*`) |
 | 1.3 + fork minor 12 | 0.14.2-alpha fork | Appended after `wanted_state_get`: `spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model` (the crew spawns with an explicit `crew_model` model key instead of a crew category) |
+| 1.3 + fork minor 13 | 0.14.5-alpha fork | Appended after `spawn_boat_crew_model`: `peds_near_wide` (like `peds_near`, but from a cached incremental walk over the game's short nearby lists, 1 list and 1 vehicle's seats per frame; the last completed walk is served with the walk in progress for up to 5 s; handles re-validated with the is-a-ped helper and filtered on each call; best effort) |
 
