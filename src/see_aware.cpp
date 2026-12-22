@@ -9,7 +9,9 @@
 // gave_up (combatMe 1->0 while the ped is alive and out of combat; with lock auto the ped stays
 // locked after it stops fighting, which is what makes this observable) -- hidden ones (it had lost
 // sight of you) carry the memory duration, in the summary split from ones it gave up while visible,
-// and switched (combatMe 1->0 while still in combat: it picked another target, not forgetting you),
+// and switched (combatMe 1->0 while still in combat: it picked another target, not forgetting you).
+// combatMe is fed before losEnt in a poll, so lost_sight in the same poll is judged against the new
+// combatMe; for gave_up/switched on that poll, the hidden state is judged on the raw losEnt reading:
 // noticed (combatMe 0->1: only catchable for a ped
 // locked before it fought you, i.e. via `see lock aim`), hunting (while hidden and still combatMe,
 // every 2 s: distance to where it last saw you vs to where you are now). A timeline ends cleanly
@@ -135,6 +137,7 @@ void derived(int idx, int64_t from, int64_t to, double oldSecs, double stamp, co
             emitRow(ped, s, "switched", "combatMe", from, to, oldSecs, hidden, -1, -1, "", stamp);
         } else {  // out of combat altogether: it gave up on you
             // Hidden also when it began fighting without a clear view, so no lost_sight ever set g_lostAt.
+            // losEnt here is this poll's raw reading, so the split still knows on a poll where both fell.
             if (wasHidden || s.losEnt == 0) {
                 st.gaveUp++;
                 if (sinceLos >= 0) st.gaveUpSecs.push_back(sinceLos);
@@ -212,12 +215,12 @@ void poll(const Ped& ped, double now) {
     };
     const Reading readings[F_COUNT] = {
         {F_CANSEE, s.canSee, s.canSee != -1},
-        {F_LOS, s.losEnt, s.losEnt != -1},
         {F_CACHED, s.cached, s.cached != -1},
         {F_INCOMBAT, s.inCombat, true},
-        {F_COMBATME, s.combatMe, true},
         {F_INVESTIGATING, s.investigating, s.investigating != -1},
         {F_SHOOTING, engine::ped::isShootingGuarded(ph) ? 1 : 0, true},
+        {F_COMBATME, s.combatMe, true},  // before losEnt: lost_sight is judged against the new combatMe
+        {F_LOS, s.losEnt, s.losEnt != -1},
     };
     for (const Reading& r : readings) feed(r.idx, r.v, r.known, ped, s, now);
     if (g_lostAt >= 0 && g_fields[F_COMBATME].cur == 1 && now >= g_huntNext) {
@@ -239,8 +242,8 @@ void clearTimeline() {
 
 const char* endReasonFor(const Ped& old) {  // why a followed ped stops being followed
     const engine::Handle h = toHandle(old);
+    if (!engine::entity::exists(h)) return "gone";  // existence first: dead checks on a gone ped ask the game about nothing
     if (engine::ped::isKilled(h) || engine::entity::isDead(h)) return "dead";
-    if (!engine::entity::exists(h)) return "gone";
     return "lock";  // still there: the lock moved to someone else
 }
 
@@ -274,7 +277,7 @@ std::string durStats(const std::vector<double>& v) {
 void printSummary() {
     for (const auto& kv : g_stats) {
         const Stats& st = kv.second;
-        util::log("see: aware: summary %s: noticed %d, lost_sight %d, regained %d, gave_up %d (visible %d), "
+        util::log("see: aware: summary %s: noticed %d, lost_sight %d, regained %d, gave_up hidden %d, visible %d, "
                   "switched %d, hunting %d; gave_up hidden sinceLos %s; regained hidden %s",
                   kv.first.c_str(), st.noticed, st.lostSight, st.regained, st.gaveUp, st.gaveUpVisible,
                   st.switched, st.hunting, durStats(st.gaveUpSecs).c_str(), durStats(st.regainedSecs).c_str());

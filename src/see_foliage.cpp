@@ -8,7 +8,8 @@
 // uses only flags -1, 1, 2 and 7 (sandbox.cpp, spooner.cpp, weapons.cpp, engine_vicehook.cpp); bits 0..15 cover those.
 //
 // Commands (the words after "see foliage"):
-//   on [SECONDS]      ped sweeps every SECONDS (default 1.0, 0.5..10): see::locked() to you, ignoring the ped
+//   on [SECONDS]      ped sweeps every SECONDS (default 1.0, 0.5..10): see::locked() to you, ignoring the ped;
+//                     an aim sweep gets only your clock/weather/crouch/speed (see::playerInfo), never a sample of you
 //   once              one ped sweep now
 //   aim [SECONDS]     camera sweeps every 1 s for SECONDS (default 10, max 120), ignoring you: look at a bush/window/fence
 //   off               stop, and log per-mark, per-variant hit / clear / no-answer totals
@@ -61,7 +62,7 @@ struct Sweep {
     bool aim = false;
     engine::Vec3 from, to;
     Entity ignore;
-    Ped ped;                  // the subject ped (aim: game::me(), see below)
+    Ped ped;                  // the subject ped (aim: game::me() as the row handle only, never sampled: see startSweep)
     std::string mark;         // see::mark() at sweep start: the label this sweep is filed under
     see::Sample sample;
     int next = 0;             // next variant index to fire
@@ -135,8 +136,8 @@ void finishSweep() {
         if (r.hit != see::Hit::Clear && r.hit != see::Hit::None)
             hits += util::fmt(" %s=%s@%.1f", varOf(i).name, see::hitName(r.hit), r.distance);
     }
-    // Csv::row needs a ped: aim rows pass game::me() with a Sample whose clock/weather are filled below, so the common
-    // columns are a same-frame reading of you instead of the ped's. The kind column says which kind of sweep it was.
+    // Csv::row needs a ped: aim rows pass game::me() as the handle only, with a Sample filled from see::playerInfo()
+    // (clock/weather/crouch/speed), never from see::sample(me). The kind column says which kind of sweep it was.
     // pollSweep dropped the sweep if the mark changed, so Csv::row labels this row with sw.mark.
     g_csv.row(sw.ped, sw.sample, values);
     util::log("see: foliage: %s sweep mark %s:%s", sw.aim ? "aim" : "ped", sw.mark.c_str(),
@@ -175,7 +176,14 @@ bool startSweep(bool aim) {
         sw.to = {from.x + d.x * kAimRange, from.y + d.y * kAimRange, from.z + d.z * kAimRange};
         sw.ignore = me;
         sw.ped = me;
-        sw.sample = see::sample(me);  // clock/weather (and dist 0) only; the ped columns are yours, see finishSweep
+        const see::PlayerInfo pi = see::playerInfo();  // your clock/weather/crouch/speed only; never sample yourself as a ped
+        sw.sample = see::Sample{};
+        sw.sample.crouch = pi.crouch;
+        sw.sample.speed = pi.speed;
+        sw.sample.weatherPrev = pi.weatherPrev;
+        sw.sample.weatherNext = pi.weatherNext;
+        sw.sample.hour = pi.hour;
+        sw.sample.minute = pi.minute;
     } else {
         const Ped ped = see::locked();
         if (!toHandle(ped).valid()) return false;

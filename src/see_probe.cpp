@@ -22,6 +22,7 @@ std::vector<Csv*>& csvs() {
 }
 std::vector<uint64_t> g_faulted;
 Ped g_locked;
+std::string g_lockedModel;  // the locked ped's model name, read at lock time: it outlives the ped, so a row can keep it after it is gone
 bool g_auto = true, g_used = false;  // used: a probe command came in, so the lock is worth looking for
 double g_nextLock = 0, g_nextFlush = 0;
 std::string g_mark = "-";
@@ -40,11 +41,20 @@ void setMark(const std::string& s) {
     util::log("see: mark %s", g_mark.c_str());
 }
 std::string modelName(const Entity& e) {
-    const models::Model* m = models::find(models::PEDS, engine::entity::model(toHandle(e)));
+    const engine::Handle h = toHandle(e);
+    if (!h.valid() || !engine::entity::exists(h)) return "-";  // never ask the game about a ped that is not there
+    const models::Model* m = models::find(models::PEDS, engine::entity::model(h));
     return m ? m->name : "-";
+}
+// The ped column's model for a row: the cached name for the locked ped itself (read while it existed, so the row
+// keeps its model once it is gone), else a live read when the ped is still there, else "-".
+std::string pedModel(const Ped& ped) {
+    if (toHandle(ped).valid() && toHandle(ped) == toHandle(g_locked) && !g_lockedModel.empty()) return g_lockedModel;
+    return modelName(ped);
 }
 void lockTo(const Ped& p, const char* how) {
     g_locked = p;
+    g_lockedModel = modelName(p);  // read now, while the ped exists
     util::log("see: locked %llX:%llX %s (%s)", (unsigned long long)p.a, (unsigned long long)p.b, modelName(p).c_str(), how);
 }
 void findLock() {
@@ -95,6 +105,7 @@ const char* hitName(Hit h) {
 
 Ray ray(const engine::Vec3& from, const engine::Vec3& to, const Entity& ignore, int flags, int options) {
     Ray r;
+    if (!usable(0xAEF704E212175383ull)) return r;  // the result native is off: never start a shape test whose answer can't be read
     const double t0 = util::now();
     int h = 0;
     if (!call(0x5CE1AA79C886F927ull, "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE", &h, toVector3(from), toVector3(to), flags,
@@ -136,12 +147,30 @@ bool eligible(const Entity& ped) {
     return h.valid() && h != toHandle(game::me()) && engine::entity::exists(h) && !engine::entity::isDead(h) &&
            !engine::ped::isKilled(h) && !bodyguards::isBodyguard(ped);
 }
+// Asking for the lock is what a probe does when it needs one: it turns the idle search back on (see lock auto does
+// too), so a probe started after "see stop" still gets a locked ped. An aim lock is never taken over by this.
+void lockedWanted() { g_used = true; }
 Ped locked() {
+    lockedWanted();
     if (toHandle(g_locked).valid() && !eligible(g_locked)) {
         util::log("see: the locked ped died or is gone");
         g_locked = Ped{};
+        g_lockedModel.clear();
     }
     return g_locked;
+}
+
+PlayerInfo playerInfo() {
+    PlayerInfo p;
+    const Ped me = game::me();
+    const engine::Handle mh = toHandle(me);
+    int i = 0;
+    if (call(0x294D59B6750719B8ull, "GET_PED_CROUCH_MOVEMENT", &i, me, me)) p.crouch = i != 0;  // the SDK declares two entity cells
+    p.speed = engine::entity::speed(mh);
+    p.weatherPrev = weather(0x4358CD16B414BD51ull, "GET_PREV_WEATHER_TYPE_HASH_NAME");
+    p.weatherNext = weather(0x09D5557CAEFDE2C9ull, "GET_NEXT_WEATHER_TYPE_HASH_NAME");
+    engine::world::clock(&p.hour, &p.minute);
+    return p;
 }
 
 Sample sample(const Ped& ped) {
@@ -159,12 +188,13 @@ Sample sample(const Ped& ped) {
     if (call(0xADB747C08A7C562Cull, "IS_PED_INVESTIGATING", &b, ped)) s.investigating = b != FALSE;
     float f = -1.f;
     if (call(0x9D606DF3D4562840ull, "_GET_PED_SEEING_RANGE", &f, ped)) s.seeingRange = f;
-    int i = 0;
-    if (call(0x294D59B6750719B8ull, "GET_PED_CROUCH_MOVEMENT", &i, me, me)) s.crouch = i != 0;  // the SDK declares two entity cells
-    s.speed = engine::entity::speed(mh);
-    s.weatherPrev = weather(0x4358CD16B414BD51ull, "GET_PREV_WEATHER_TYPE_HASH_NAME");
-    s.weatherNext = weather(0x09D5557CAEFDE2C9ull, "GET_NEXT_WEATHER_TYPE_HASH_NAME");
-    engine::world::clock(&s.hour, &s.minute);
+    const PlayerInfo pi = playerInfo();
+    s.crouch = pi.crouch;
+    s.speed = pi.speed;
+    s.weatherPrev = pi.weatherPrev;
+    s.weatherNext = pi.weatherNext;
+    s.hour = pi.hour;
+    s.minute = pi.minute;
     return s;
 }
 
@@ -176,7 +206,32 @@ void Csv::row(const Ped& ped, const Sample& s, const std::string& values) {
     if (!file_) {
         CreateDirectoryW((util::dataDir() + L"lab").c_str(), nullptr);
         const std::wstring path = util::dataDir() + L"lab\\see_" + util::toWide(name_) + L".csv";
-        const bool fresh = !util::fileExists(path);
+        const std::string want = "session,time,mark,ped,model,dist,canSee,losEnt,cached,inCombat,combatMe,investigating,seeingRange,crouch,"
+                                 "speed,weatherPrev,weatherNext,clock," +
+                                 columns_;
+        bool fresh = !util::fileExists(path);
+        if (!fresh) {
+            // An existing file whose first line is not this header: rename it aside (timestamp suffix) and start a
+            // new one, so rows are never appended under a header they don't match. If the rename fails, don't write.
+            FILE* probe = _wfopen(path.c_str(), L"r");
+            std::string existing;
+            if (probe) {
+                char first[4096];
+                if (fgets(first, sizeof(first), probe)) existing = first;
+                fclose(probe);
+                existing = existing.substr(0, existing.find_first_of("\r\n"));
+            }
+            if (existing != want) {
+                const std::wstring aside = path + L".old-" + std::to_wstring((long long)time(nullptr));
+                if (_wrename(path.c_str(), aside.c_str()) != 0) {
+                    util::log("see: see_%s.csv has a different header and could not be renamed aside; its rows are dropped", name_.c_str());
+                    failed_ = true;
+                    return;
+                }
+                util::log("see: see_%s.csv had a different header; renamed aside and started a new file", name_.c_str());
+                fresh = true;
+            }
+        }
         file_ = _wfsopen(path.c_str(), L"a", _SH_DENYWR);  // shared for reading: the file can be looked at while you play
         if (!file_) {
             failed_ = true;
@@ -184,8 +239,7 @@ void Csv::row(const Ped& ped, const Sample& s, const std::string& values) {
             return;
         }
         if (fresh)
-            fprintf(file_, "session,time,mark,ped,model,dist,canSee,losEnt,cached,inCombat,combatMe,investigating,seeingRange,crouch,"
-                           "speed,weatherPrev,weatherNext,clock,%s\n", columns_.c_str());
+            fprintf(file_, "%s\n", want.c_str());
     }
     static const unsigned long long session = [] {  // when this session began: rows of different runs never mix
         SYSTEMTIME t;
@@ -193,7 +247,7 @@ void Csv::row(const Ped& ped, const Sample& s, const std::string& values) {
         return ((((t.wYear * 100ull + t.wMonth) * 100 + t.wDay) * 100 + t.wHour) * 100 + t.wMinute) * 100 + t.wSecond;
     }();
     fprintf(file_, "%llu,%.3f,%s,%llX:%llX,%s,%.2f,%d,%d,%lld,%d,%d,%d,%.1f,%d,%.2f,%08X,%08X,%02d:%02d,%s\n", session, util::now(),
-            g_mark.c_str(), (unsigned long long)ped.a, (unsigned long long)ped.b, modelName(ped).c_str(), s.dist, s.canSee, s.losEnt,
+            g_mark.c_str(), (unsigned long long)ped.a, (unsigned long long)ped.b, pedModel(ped).c_str(), s.dist, s.canSee, s.losEnt,
             (long long)s.cached, s.inCombat, s.combatMe, s.investigating, s.seeingRange, s.crouch, s.speed, s.weatherPrev, s.weatherNext,
             s.hour, s.minute, values.c_str());
 }
@@ -215,13 +269,16 @@ void command(const Args& args) {
         g_auto = false;
         lockTo(toEntity(t), "aimed at");
     } else if (sub == "lock") {
+        g_used = true;  // asking for the lock: the idle search runs again (so it still works after see stop)
         g_auto = true;
         g_locked = Ped{};
+        g_lockedModel.clear();
         g_nextLock = 0;
         util::log("see: lock auto: the nearest ped fighting you");
     } else if (sub == "unlock") {
         g_auto = false;
         g_locked = Ped{};
+        g_lockedModel.clear();
         util::log("see: unlocked");
     } else if (sub == "mark") {
         setMark(a1);
@@ -236,6 +293,8 @@ void command(const Args& args) {
         for (const Module* m : modules())
             if (m->stop) m->stop();
         for (Csv* c : csvs()) c->flush();
+        g_auto = false;  // the idle lock search stops, so see stop leaves the idle cost at zero...
+        g_used = false;  // ...until see lock auto or a probe that needs a lock asks again (locked() turns it back on)
         util::log("see: every probe stopped");
     } else if (sub == "status") {
         const Ped p = locked();

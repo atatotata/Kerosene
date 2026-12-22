@@ -4,7 +4,9 @@
 // one tick, so that is the reference budget. One benchmark, in steps: an idle baseline (no work), then 1, 4,
 // 8 and 12 peds, each with 3 rays per ped and then with 3 rays + one see::sample per ped, and finally the
 // same 12 peds staggered 2 per frame. Every step does all its work in one frame (the worst case) for 120
-// measured frames after 10 warm-up frames; only measured frames are recorded. Durations are util::now()
+// measured frames after 10 warm-up frames; only measured frames are recorded. A step that ran on fewer distinct
+// peds than its label (minDistinct < peds) is written with its real count and excluded from the conclusion.
+// Durations are util::now()
 // (QueryPerformanceCounter): the work's own ms per frame, the ms see::ray reports per ray, and
 // frame-to-frame times, so the baseline shows what a pause or an alt-tab does to them. Read-only: nothing
 // is set on any ped, the player or the world.
@@ -108,8 +110,10 @@ void finishRun(const char* why) {
     const double limits[] = {2.0, 5.0};
     int best[2][2] = {{-1, -1}, {-1, -1}};  // [limit][rays, rays+sample]: largest peds with p95 under it
     double stagP95 = -1;
+    int available = 0;  // the most distinct peds any finished step actually ran on
     for (const Row& r : g_rows) {
-        if (r.aborted || r.partial) continue;  // only full steps count as results
+        if (r.distinct > available) available = r.distinct;
+        if (r.aborted || r.partial || r.distinct < r.peds) continue;  // only full, fully-staffed steps count as results
         if (r.staggered) {
             stagP95 = r.workP95;
             continue;
@@ -118,20 +122,27 @@ void finishRun(const char* why) {
         for (int li = 0; li < 2; li++)
             if (r.workP95 < limits[li] && r.peds > best[li][r.sample ? 1 : 0]) best[li][r.sample ? 1 : 0] = r.peds;
     }
+    util::log("see: cost: %d distinct peds were available; steps that ran on fewer than their label are excluded above and marked (real count) in the table", available);
     char stag[24] = "-";
     if (stagP95 >= 0) snprintf(stag, sizeof(stag), "%.3f ms", stagP95);
     util::log("see: cost: conclusion: largest peds with p95 under 2 ms: rays %d, rays+sample %d; under 5 ms: "
               "rays %d, rays+sample %d; staggered 12 peds at 2/frame p95 %s",
               best[0][0], best[0][1], best[1][0], best[1][1], stag);
-    util::log("see: cost: %-10s %-12s %-20s %s", "peds", "rays p95", "rays+sample p95", "staggered p95");
+    util::log("see: cost: %-22s %-12s %-20s %s", "peds (real count)", "rays p95", "rays+sample p95", "staggered p95");
     for (int peds : {1, 4, 8, 12}) {
-        char rays[24] = "-", sample[24] = "-", stag2[24] = "-";
+        char label[32] = "-", rays[24] = "-", sample[24] = "-", stag2[24] = "-";
         for (const Row& r : g_rows) {
-            if (r.peds != peds || r.aborted || r.partial) continue;
+            if (r.peds != peds) continue;
+            if (r.distinct < r.peds) {  // ran short: show the real count, not the nominal one, and no value
+                snprintf(label, sizeof(label), "%d (real %d)", peds, r.distinct);
+                continue;
+            }
+            if (r.aborted || r.partial) continue;
             char* dst = r.staggered ? stag2 : (r.sample ? sample : rays);
             snprintf(dst, 24, "%.3f ms", r.workP95);
+            snprintf(label, sizeof(label), "%d", peds);
         }
-        util::log("see: cost: %-10d %-12s %-20s %s", peds, rays, sample, stag2);
+        util::log("see: cost: %-22s %-12s %-20s %s", label, rays, sample, stag2);
     }
 }
 bool finishStep(bool aborted, bool partial);
@@ -177,9 +188,10 @@ bool finishStep(bool aborted, bool partial) {
              aborted ? 1 : 0, partial ? 1 : 0);
     g_csv.row(ped, see::Sample{}, values);
     util::log("see: cost: step %s peds:%d distinct:%d frames:%d work mean %.3f p50 %.3f p95 %.3f max %.3f ms; ray mean %.3f max %.3f ms; "
-              "frame mean %.2f p95 %.2f max %.2f ms; none:%d%s%s",
+              "frame mean %.2f p95 %.2f max %.2f ms; none:%d%s%s%s",
               layout, r.peds, r.distinct, r.frames, r.workMean, r.workP50, r.workP95, r.workMax, r.rayMean, r.rayMax, r.frameMean,
-              r.frameP95, r.frameMax, g_st.none, aborted ? " ABORTED" : "", partial ? " PARTIAL" : "");
+              r.frameP95, r.frameMax, g_st.none, aborted ? " ABORTED" : "", partial ? " PARTIAL" : "",
+              r.distinct < r.peds ? " SHORT (excluded from the conclusion)" : "");
     if (aborted && !s.staggered) {
         if (s.sample)
             g_skipSample = true;

@@ -11,12 +11,16 @@
 //
 // TASK_INVESTIGATE is deliberately left out: two of its arguments are unknown.
 // command() only validates and queues; every ped change happens in tick() on the UI fiber.
+// Do not reload plugins during a test: the change is put back by this code, so end a test with
+// "see react cancel" (or "see stop") before reloading.
 //
 // The restored column: 1 = put back and verified by reading it back, 2 = set to the assumed default and
 // not verified (rate; there is no getter), 0 = not put back or could not be verified, -1 = nothing to put back.
-// A drop or return counts only after 2 consecutive polls say so, stamped at the first of the pair.
-// Outcomes: kept_fighting, dropped_then_returned, dropped (it also stopped fighting anyone),
-// switched (it dropped you but never left combat with anyone), not_fighting (it never fought you in the test).
+// A drop or return counts only after 2 consecutive polls say so, stamped at the first of the pair; the tracked
+// state is the confirmed one, and the early finish needs it unbroken for 3 s.
+// Outcomes: kept_fighting, dropped_then_returned, dropped_again (it came back, then dropped you again),
+// dropped (it also stopped fighting anyone), switched (it dropped you but never left combat with anyone),
+// not_fighting (it never fought you in the test), player_changed (you became a different ped and the test ended).
 #include "see_probe.h"
 
 #ifdef KEROSENE_SEE
@@ -28,6 +32,8 @@ constexpr uint64_t kGetAccuracy = 0x1343F329C80B52A9ull;   // GET_PED_ACCURACY
 constexpr uint64_t kSetAccuracy = 0xE2B62149851047A3ull;   // SET_PED_ACCURACY
 constexpr uint64_t kSetShootRate = 0x66F8AD239EB25FDDull;  // SET_PED_SHOOT_RATE
 constexpr uint64_t kSetTargetLoss = 0x67DC25B5F8FC46F8ull; // SET_PED_TARGET_LOSS_RESPONSE
+constexpr uint64_t kClearTasks = 0xE9500D321E10C3EDull;    // CLEAR_PED_TASKS (clearTasksGuarded runs it)
+constexpr uint64_t kGoToCoord = 0x8705C177A43BB734ull;     // TASK_GO_TO_COORD_ANY_MEANS (goToCoord runs it)
 
 enum class Kind { None, Clear, Goto, Block, Accuracy, Loss, Rate };
 const char* kindName(Kind k) {
@@ -54,6 +60,7 @@ struct State {
     int param = -1;
     Ped ped{};                  // the ped we changed, kept for the restore; never re-read see::locked() for it
     engine::Handle ph{};
+    engine::Handle player{};    // the player handle at the start: if it changes the test ends player_changed
     double startT = 0, nextSample = 0, restoreAt = 0;
     bool restoreDone = false, blockedSet = false, accChanged = false;
     int before = -1, setVal = -1, after = -1, restored = -1;  // restored: 1 verified, 2 assumed default, 0 no, -1 nothing
@@ -63,11 +70,14 @@ struct State {
     bool sawCombatMe = false, sawAnyCombat = false, pendingDropSet = false, pendingReturnSet = false, pendingLeftSet = false,
          pendingAnySet = false;
     double pendDropAt = -1, pendReturnAt = -1, pendLeftAt = -1, pendAnyAt = -1;
+    bool confirmedWithMe = false, confirmedAny = false;  // the confirmed state (needs 2 polls to change), for the early finish
+    double withMeSince = -1;                              // when it last became true and stayed true
+    int drops = 0;                                        // confirmed drops of you (droppedAt/returnedAt keep the first)
     int losYes = 0, losN = 0, polls = 0, shootingPolls = 0;
     see::Sample last{};
 };
 State g;
-see::Csv g_csv{"react", "test,param,outcome,droppedAt,returnedAt,leftCombatAt,anyCombatAt,maxOut,movedMax,closestLk,losEntShare,shootingPolls,polls,beforeVal,afterVal,restored"};
+see::Csv g_csv{"react", "test,param,outcome,droppedAt,returnedAt,leftCombatAt,anyCombatAt,maxOut,movedMax,closestLk,losEntShare,shootingPolls,polls,beforeVal,afterVal,restored,drops"};
 
 void restoreOnce() {
     if (g.restoreDone) return;
@@ -76,6 +86,13 @@ void restoreOnce() {
     if (!engine::entity::exists(g.ph)) {  // never touch a handle that no longer exists
         if (g.kind == Kind::Block || g.kind == Kind::Accuracy || g.kind == Kind::Rate || g.kind == Kind::Loss) {
             util::log("see: react: ped is gone; restore skipped, so the ped may keep the changed value");
+            g.restored = 0;
+        }
+        return;
+    }
+    if (g.ph == toHandle(game::me())) {  // you became the tested ped: never write to your own ped
+        if (g.kind == Kind::Block || g.kind == Kind::Accuracy || g.kind == Kind::Rate || g.kind == Kind::Loss) {
+            util::log("see: react: the tested ped is now your own ped; restore skipped, so it may keep the changed value");
             g.restored = 0;
         }
         return;
@@ -94,7 +111,11 @@ void restoreOnce() {
                 if (see::call(kGetBlocking, "_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &b, e)) {
                     g.after = b != FALSE ? 1 : 0;
                     g.restored = g.after == g.before ? 1 : 0;
-                } else g.restored = 0;
+                    if (!g.restored) util::log("see: react: blocking read-back is %d, wanted %d (before %d)", g.after, g.before, g.before);
+                } else {
+                    g.restored = 0;
+                    util::log("see: react: blocking read-back failed (wanted %d, before %d)", g.before, g.before);
+                }
             }
             break;
         case Kind::Accuracy:
@@ -109,7 +130,11 @@ void restoreOnce() {
                 if (see::call(kGetAccuracy, "GET_PED_ACCURACY", &v, e)) {
                     g.after = v;
                     g.restored = v == g.before ? 1 : 0;
-                } else g.restored = 0;
+                    if (!g.restored) util::log("see: react: accuracy read-back is %d, wanted %d (before %d)", g.after, g.before, g.before);
+                } else {
+                    g.restored = 0;
+                    util::log("see: react: accuracy read-back failed (wanted %d, before %d)", g.before, g.before);
+                }
             }
             break;
         case Kind::Rate:  // no getter: 100 is the assumed default, stated in the log; restored 2 means not verified
@@ -127,10 +152,12 @@ void restoreOnce() {
 }
 
 const char* outcomeNow() {
-    if (!g.sawCombatMe) return "not_fighting";
-    if (g.tDrop < 0) return "kept_fighting";
-    if (g.tReturn >= 0) return "dropped_then_returned";
-    return g.tLeftCombat < 0 ? "switched" : "dropped";  // switched: dropped you but still fighting someone
+    if (!g.sawCombatMe && !g.confirmedWithMe) return "not_fighting";
+    if (!g.confirmedWithMe) {  // out of combat with you at the end, confirmed
+        if (g.tReturn >= 0) return "dropped_again";  // it came back, then dropped you again
+        return g.tLeftCombat < 0 ? "switched" : "dropped";  // switched: still fighting someone
+    }
+    return g.tDrop >= 0 ? "dropped_then_returned" : "kept_fighting";
 }
 
 void finish(const char* outcome, double now) {
@@ -143,14 +170,14 @@ void finish(const char* outcome, double now) {
     }
     const double share = g.losN > 0 ? double(g.losYes) / double(g.losN) : -1.0;
     char vals[512];
-    std::snprintf(vals, sizeof(vals), "%s,%d,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d", kindName(g.kind), g.param, outcome,
+    std::snprintf(vals, sizeof(vals), "%s,%d,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d", kindName(g.kind), g.param, outcome,
                   g.tDrop, g.tReturn, g.tLeftCombat, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share, g.shootingPolls, g.polls,
-                  g.before, g.after, g.restored);
+                  g.before, g.after, g.restored, g.drops);
     g_csv.row(g.ped, g.last, vals);
     util::log("see: react: %s param %d outcome %s dropped %.2f returned %.2f leftCombat %.2f anyCombat %.2f maxOut %.2f moved %.2f "
-              "closestLk %.2f los %.2f shooting %d/%d before %d after %d restored %d",
+              "closestLk %.2f los %.2f shooting %d/%d before %d after %d restored %d drops %d",
               kindName(g.kind), g.param, outcome, g.tDrop, g.tReturn, g.tLeftCombat, g.tAnyCombat, g.maxOut, g.movedMax, g.closestLk, share,
-              g.shootingPolls, g.polls, g.before, g.after, g.restored);
+              g.shootingPolls, g.polls, g.before, g.after, g.restored, g.drops);
     g.running = false;
 }
 
@@ -171,9 +198,22 @@ void startTest(double now) {
     if (engine::ped::inAnyVehicle(h)) { refuse("the ped is in a vehicle"); return; }
     const engine::Handle me = toHandle(game::me());
     if (g.kind != Kind::None && !engine::ped::inCombatWith(h, me)) { refuse("the ped is not fighting you"); return; }
+    if (g.kind != Kind::None) {  // interventions only ever change a street ped: never a mission/scene cast member or your own characters
+        if (!game::streetEntity(p)) { refuse("the ped is a mission or scripted-scene ped, not a street ped"); return; }
+        if (toHandle(game::basePed()) == h) { refuse("the ped is your story character"); return; }
+        if (engine::ped::isPlayer(h)) { refuse("the ped is a player ped"); return; }
+        const uint64_t setter = g.kind == Kind::Block ? kSetBlocking
+                                : g.kind == Kind::Accuracy ? kSetAccuracy
+                                : g.kind == Kind::Loss ? kSetTargetLoss
+                                : g.kind == Kind::Rate ? kSetShootRate
+                                : g.kind == Kind::Goto ? kGoToCoord
+                                : kClearTasks;
+        if (!see::usable(setter)) { refuse("the native this test sets is switched off or faulted"); return; }
+    }
 
     g.ped = p;
     g.ph = h;
+    g.player = me;
     g.lkPos = engine::entity::position(me);     // the last known position, recorded at the start
     g.startPos = engine::entity::position(h);
     g.startT = now;
@@ -186,6 +226,10 @@ void startTest(double now) {
     g.tDrop = g.tReturn = g.returnAbs = g.tLeftCombat = g.tAnyCombat = g.outSince = -1;
     g.sawCombatMe = g.sawAnyCombat = g.pendingDropSet = g.pendingReturnSet = g.pendingLeftSet = g.pendingAnySet = false;
     g.pendDropAt = g.pendReturnAt = g.pendLeftAt = g.pendAnyAt = -1;
+    g.confirmedWithMe = g.kind != Kind::None;  // B1: the check just proved it fights you, so an instant drop still counts
+    g.confirmedAny = g.kind != Kind::None;
+    g.withMeSince = g.kind != Kind::None ? now : -1;
+    g.drops = 0;
     g.maxOut = g.movedMax = 0;
     g.closestLk = engine::dist(g.startPos, g.lkPos);
     g.losYes = g.losN = g.polls = g.shootingPolls = 0;
@@ -259,63 +303,75 @@ void poll(double now) {
         ++g.losN;
         if (s.losEnt) ++g.losYes;
     }
-    // Each of these needs 2 consecutive polls saying so, stamped at the first of the pair.
+    // Each change needs 2 consecutive polls saying so, stamped at the first of the pair. combatMe drives the
+    // confirmed state: a confirmed return closes the out-span (at the pending stamp) and a later confirmed
+    // drop reopens it; droppedAt/returnedAt keep the first times, drops counts every confirmed drop.
     if (s.combatMe == 1) {
         g.sawCombatMe = true;
         g.pendingDropSet = false;
-        if (g.tDrop >= 0 && g.tReturn < 0) {
+        if (!g.confirmedWithMe) {
             if (!g.pendingReturnSet) {
                 g.pendingReturnSet = true;
                 g.pendReturnAt = t;
             } else {
-                g.tReturn = g.pendReturnAt;
-                g.returnAbs = g.startT + g.pendReturnAt;
+                const double back = g.pendReturnAt;
+                if (g.tDrop >= 0 && g.tReturn < 0) {
+                    g.tReturn = back;
+                    g.returnAbs = g.startT + back;
+                }
+                if (g.outSince >= 0) {
+                    if (back - g.outSince > g.maxOut) g.maxOut = back - g.outSince;
+                    g.outSince = -1;
+                }
+                g.confirmedWithMe = true;
+                g.withMeSince = back;
                 g.pendingReturnSet = false;
             }
         }
     } else if (s.combatMe == 0) {
         g.pendingReturnSet = false;
-        if (g.sawCombatMe && g.tDrop < 0) {  // a drop counts only after it was seen fighting you
+        if (g.confirmedWithMe) {
             if (!g.pendingDropSet) {
                 g.pendingDropSet = true;
                 g.pendDropAt = t;
             } else {
-                g.tDrop = g.pendDropAt;
-                g.outSince = g.pendDropAt;
-                g.pendingDropSet = false;
+                const double out = g.pendDropAt;
+                ++g.drops;
+                if (g.tDrop < 0) g.tDrop = out;  // first times only; later drops only count
+                g.outSince = out;
+                g.confirmedWithMe = false;
+                g.withMeSince = -1;
                 g.pendingReturnSet = false;
+                g.pendingDropSet = false;
             }
         }
-    }
+    } else g.pendingReturnSet = g.pendingDropSet = false;
     if (s.inCombat == 1) {
         g.sawAnyCombat = true;
         g.pendingLeftSet = false;
-        if (g.tLeftCombat >= 0 && g.tAnyCombat < 0) {
+        if (!g.confirmedAny) {
             if (!g.pendingAnySet) {
                 g.pendingAnySet = true;
                 g.pendAnyAt = t;
             } else {
-                g.tAnyCombat = g.pendAnyAt;
+                if (g.tLeftCombat >= 0 && g.tAnyCombat < 0) g.tAnyCombat = g.pendAnyAt;
+                g.confirmedAny = true;
                 g.pendingAnySet = false;
             }
         }
     } else if (s.inCombat == 0) {
         g.pendingAnySet = false;
-        if (g.sawAnyCombat && g.tLeftCombat < 0) {
+        if (g.confirmedAny) {
             if (!g.pendingLeftSet) {
                 g.pendingLeftSet = true;
                 g.pendLeftAt = t;
             } else {
-                g.tLeftCombat = g.pendLeftAt;
+                if (g.tLeftCombat < 0) g.tLeftCombat = g.pendLeftAt;
+                g.confirmedAny = false;
                 g.pendingLeftSet = false;
-                g.pendingAnySet = false;
             }
         }
-    }
-    if (s.combatMe == 1 && g.outSince >= 0) {  // out of combat with you, until it comes back
-        if (t - g.outSince > g.maxOut) g.maxOut = t - g.outSince;
-        g.outSince = -1;
-    }
+    } else g.pendingAnySet = g.pendingLeftSet = false;
     g.nextSample = now + 0.1;
 }
 
@@ -389,6 +445,11 @@ void tick(double now) {  // UI fiber, every frame; returns at once when idle
     if (!engine::entity::exists(g.ph)) { finish("ped_gone", now); return; }
     if (engine::entity::isDead(g.ph) || engine::ped::isKilled(g.ph)) { finish("ped_dead", now); return; }
     if (!see::playerReady()) { finish("player_dead", now); return; }
+    if (toHandle(game::me()) != g.player) {  // you became a different ped (or the tested handle is now you)
+        util::log("see: react: the player ped changed");
+        finish("player_changed", now);
+        return;
+    }
     if (toHandle(see::locked()) != g.ph) {  // the lock moved off the ped we changed
         util::log("see: react: the lock changed");
         finish("cancelled", now);
@@ -396,11 +457,22 @@ void tick(double now) {  // UI fiber, every frame; returns at once when idle
     }
     if (now >= g.nextSample) poll(now);
     const double confirmFrom = timed(g.kind) ? g.restoreAt : g.startT;  // never before the restore, on timed tests
-    if (g.tReturn >= 0 && now >= confirmFrom + 3.0 && now >= g.returnAbs + 3.0) { finish(outcomeNow(), now); return; }
+    // early finish: combat with you confirmed and unbroken for 3 s (any new confirmed drop restarts the wait)
+    if (g.confirmedWithMe && g.withMeSince >= 0 && g.tReturn >= 0 && now >= confirmFrom && now >= g.startT + g.withMeSince + 3.0) {
+        finish(outcomeNow(), now);
+        return;
+    }
     if (now >= g.startT + 15.0) finish(outcomeNow(), now);
 }
 
-void stopProbe() { g.stopReq = true; }  // worker fiber: tick() acts on it next frame
+void stopProbe() {  // worker fiber, like command(): a queued test is dropped here, where it was queued
+    // A running test is left alone so tick() finishes it properly next frame (restore, row, log); it then refuses a
+    // new test in command() until that frame has landed. A pending-but-not-started test is cleared directly, so
+    // "see stop" followed by "see react X" in the same file starts X instead of losing it to a leftover stop flag.
+    g.pending = false;
+    if (!g.running) g.stopReq = false;
+    else g.stopReq = true;
+}
 
 const see::Module kModule{"react", "see react none|clear|goto|block|accuracy [N]|loss N|rate N|cancel", command, tick, stopProbe};
 }  // namespace

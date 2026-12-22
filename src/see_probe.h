@@ -88,6 +88,15 @@ struct Sample {
     int hour = 0, minute = 0;
 };
 Sample sample(const Ped& ped);
+// The player-only readings sample() makes: your crouch flag, your speed, the weather pair and the clock. use it when
+// there is no ped to pair them with (it never samples yourself as the ped), so a probe stores the same fields.
+struct PlayerInfo {
+    int crouch = -1;
+    float speed = -1;
+    uint32_t weatherPrev = 0, weatherNext = 0;
+    int hour = 0, minute = 0;
+};
+PlayerInfo playerInfo();
 
 // ---- what you are testing now: "see mark wall" ----
 const std::string& mark();  // "-" when none
@@ -97,6 +106,8 @@ class Csv {
 public:
     // columns: your own, comma separated, after the common ones (Sample, mark, session, time, ped)
     Csv(const char* name, const char* columns);
+    // The file is mods\Kerosene\lab\see_<name>.csv, appended to. If an existing file's first line is not this header,
+    // the old file is renamed aside (timestamp suffix) and a new one starts; rows are never appended under a wrong header.
     void row(const Ped& ped, const Sample& s, const std::string& values);  // values: matches `columns`
     void flush();
 private:
