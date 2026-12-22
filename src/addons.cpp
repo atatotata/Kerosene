@@ -1401,6 +1401,28 @@ uint32_t KEROSENE_CALL api_peds_near(void* ctx, KeroVec3 pos, float radius, Kero
     return n;
 }
 
+// World API 1.13: like peds_near, but from the cached wide walk (world.cpp: the player's list, then the lists of
+// the peds found farthest first, then vehicle occupants, a couple of lists per frame). Same rules: an all-zero pos
+// means the player, nearest first, at most cap. Best effort; the walk is bounded per cycle.
+uint32_t KEROSENE_CALL api_peds_near_wide(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap) {
+    Addon* a = byContext(ctx);
+    if (!a) return 0;
+    if (!out || !cap || !(radius > 0.f)) return 0;
+    const bool hasPos = haveShape(pos);
+    Vector3 at{};
+    at.x = pos.x;
+    at.y = pos.y;
+    at.z = pos.z;
+    std::vector<Ped> found;
+    world::pedsNearWide(at, hasPos, radius, found, cap);
+    uint32_t n = 0;
+    for (const Ped& h : found) {
+        if (n >= cap) break;
+        out[n++] = toKeroHandle(toHandle(h));
+    }
+    return n;
+}
+
 int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4597,6 +4619,7 @@ void fillApi(Addon& a) {
     t.spawn_vehicle_crew_model = api_spawn_vehicle_crew_model;
     t.spawn_air_crew_model = api_spawn_air_crew_model;
     t.spawn_boat_crew_model = api_spawn_boat_crew_model;
+    t.peds_near_wide = api_peds_near_wide;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

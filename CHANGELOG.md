@@ -13,6 +13,26 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Added
 
+- **`peds_near_wide`** (World API fork ABI minor 13; appended after `spawn_boat_crew_model`): a wider
+  `peds_near(pos, radius, out, cap)` with the same arguments, UI-fiber rule and output rules (an all-zero `pos`
+  means the player, entries within `radius` of `pos`, nearest first, at most `cap`). `peds_near` only reads the
+  player's own nearby list (about 16 entries), which a crowd beside the player fills; `peds_near_wide` runs a cached
+  incremental walk: the player's list, then the nearby lists of the peds found (farthest from the player first, so
+  the walk reaches outward), then the occupants of nearby vehicles. `world::tick` does at most 2 ped-list
+  expansions (a `GET_PED_NEARBY_PEDS` and a `GET_PED_NEARBY_VEHICLES` call each, plus the per-entry checks the
+  existing `pedsNear`/`vehiclesNear` helpers make) and reads the seats of 1 vehicle per frame while an addon has
+  called within the last 1.5 s. A walk expands at most 48 lists and finds at most 256 peds and 48 vehicles. A call
+  that seeds a new walk does not expand in the same frame. A completed walk is kept for at most 5 s and served,
+  merged with the walk in progress, while the next one runs, so a 1 Hz caller does not alternate shallow results; a
+  walk in progress is not restarted at 1.5 s and completes across frames. A moving or driving player does not
+  restart the walk: it is recentred and keeps its discoveries. Everything is cleared on `world::reset()`, when the
+  player ped changes, or when the world time goes backwards. Every call re-checks each candidate handle (exists, not
+  a player, within `radius` of `pos`) and sorts nearest first. A rate-limited diagnostic line (at most every 10 s,
+  only while addons call it) logs the slowest call and slowest tick step in microseconds. Best effort: a dense crowd
+  can keep distant peds out. `peds_near` and `KeroseneApiV1`'s existing fields are unchanged;
+  `KEROSENE_ADDON_ABI_MINOR` is 13. Sim test: `tests/sim/addons_test.cpp` (a ped absent from the player's list but
+  present in another ped's list is returned; radius and dedupe hold; `peds_near` is unchanged; 1 Hz calls keep the
+  last completed walk; expiry and a moving player).
 - **`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`** (World API fork ABI minor 12;
   appended after `wanted_state_get`): worker-only forms of `spawn_vehicle_crew`, `spawn_air_crew` and
   `spawn_boat_crew` that take `crew_model` (a model key, not a category) instead of the crew category, and make

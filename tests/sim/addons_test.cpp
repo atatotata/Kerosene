@@ -198,6 +198,12 @@ void simAddLazyPed(uint64_t key);
 
 void simTap(int vk);
 void simType(const char* s);
+// World API 1.13 peds_near_wide test: a ped's own nearby list, a ped placed in the world, the player's place.
+void simWideNearby(uint64_t who, const std::vector<uint64_t>& list);
+uint64_t simAddPedAt(float x, float y, float z);
+uint64_t simPlayerPed();
+void simPlayerXYZ(float* out);
+void simMovePlayer(float dx, float dy, float dz);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
 
@@ -684,6 +690,65 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
             addons::load(dm);
             char dir[512] = {};
             gD->get_data_dir(gD->context, dir, sizeof dir);
+            {   // World API 1.13: peds_near_wide sees past the player's own short nearby list; peds_near is unchanged.
+                CHECK(KEROSENE_API_HAS(gD, peds_near_wide), "the API table has peds_near_wide (ABI 1.%u)", gD->abi_minor);
+                if (KEROSENE_API_HAS(gD, peds_near_wide)) {
+                    const uint64_t me = simPlayerPed();
+                    float p3[3]; simPlayerXYZ(p3);
+                    const uint64_t nearA = simAddPedAt(p3[0] + 6.f, p3[1], p3[2]);
+                    const uint64_t nearB = simAddPedAt(p3[0] - 4.f, p3[1], p3[2]);
+                    const uint64_t far = simAddPedAt(p3[0] + 150.f, p3[1], p3[2]);
+                    simWideNearby(me, {nearA, nearB});                // your own list: only the two beside you
+                    simWideNearby(nearB, {far, nearA, far, nearB});  // another ped's list: the far ped (twice) and peds already known
+                    const KeroVec3 zero{0.f, 0.f, 0.f};              // all-zero pos = the player
+                    KeroHandle h[16] = {};
+                    const uint32_t n = gD->peds_near_wide(gD->context, zero, 200.f, h, 16);
+                    bool sawFar = false, sawA = false, sawB = false, dup = false; uint32_t farAt = 999, aAt = 999;
+                    for (uint32_t i = 0; i < n && i < 16; ++i) {
+                        if (h[i].a == far) { sawFar = true; farAt = i; }
+                        else if (h[i].a == nearA) { if (sawA) dup = true; sawA = true; aAt = i; }
+                        else if (h[i].a == nearB) { if (sawB) dup = true; sawB = true; }
+                    }
+                    CHECK(sawFar && sawA && sawB && !dup, "peds_near_wide returns a ped from another ped's list too, once each (%u: far %d, near A %d, near B %d, dup %d)", n, sawFar, sawA, sawB, dup);
+                    CHECK(aAt < farAt, "peds_near_wide returns nearest first (near A at %u, far at %u)", aAt, farAt);
+                    KeroHandle s[16] = {};
+                    const uint32_t ns = gD->peds_near(gD->context, zero, 200.f, s, 16);
+                    bool oldFar = false; for (uint32_t i = 0; i < ns && i < 16; ++i) if (s[i].a == far) oldFar = true;
+                    CHECK(ns == 2 && !oldFar, "peds_near is unchanged: only the player's own list (%u found, far ped %d)", ns, oldFar);
+                    KeroHandle r[16] = {};
+                    const uint32_t nr = gD->peds_near_wide(gD->context, zero, 100.f, r, 16);
+                    bool rFar = false, rA = false; for (uint32_t i = 0; i < nr && i < 16; ++i) { if (r[i].a == far) rFar = true; if (r[i].a == nearA) rA = true; }
+                    CHECK(!rFar && rA, "peds_near_wide keeps its radius (100 m: far ped %d, near A %d)", rFar, rA);
+                    // A 1 Hz caller must not alternate shallow results: while a new walk runs, the last completed one
+                    // (which knows the far ped) is served too; the first call of a fresh walk can only show the seed.
+                    int farSeen = 0, aSeen = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        frames(60);  // ~1 s: the walk advances in world::tick; the caller asks once a second
+                        KeroHandle w[16] = {};
+                        const uint32_t nw = gD->peds_near_wide(gD->context, zero, 200.f, w, 16);
+                        bool f = false, a = false; for (uint32_t j = 0; j < nw && j < 16; ++j) { if (w[j].a == far) f = true; if (w[j].a == nearA) a = true; }
+                        if (f) ++farSeen;
+                        if (a) ++aSeen;
+                    }
+                    CHECK(farSeen >= 5 && aSeen == 8, "peds_near_wide at 1 Hz keeps the last completed walk (far ped in %d/8 calls, near A in %d/8)", farSeen, aSeen);
+                    // Expiry: after more than 5 s with no caller, an old completed walk is no longer served.
+                    frames(400);
+                    KeroHandle x[16] = {};
+                    const uint32_t nx = gD->peds_near_wide(gD->context, zero, 200.f, x, 16);
+                    bool xFar = false, xA = false; for (uint32_t j = 0; j < nx && j < 16; ++j) { if (x[j].a == far) xFar = true; if (x[j].a == nearA) xA = true; }
+                    CHECK(!xFar && xA, "peds_near_wide drops a walk older than 5 s when no one asked (far ped %d, near A %d)", xFar, xA);
+                    // Moving player: a long move recentres the walk instead of breaking it; the service keeps working.
+                    simMovePlayer(40.f, 0.f, 0.f);
+                    frames(30);
+                    KeroHandle m[16] = {};
+                    const uint32_t nm = gD->peds_near_wide(gD->context, zero, 200.f, m, 16);
+                    bool mA = false; for (uint32_t j = 0; j < nm && j < 16; ++j) if (m[j].a == nearA) mA = true;
+                    CHECK(nm >= 1 && mA, "peds_near_wide keeps serving near peds after the player moves 40 m (%u found, near A %d)", nm, mA);
+                    simMovePlayer(-40.f, 0.f, 0.f);
+                    simWideNearby(me, {});
+                    simWideNearby(nearB, {});
+                }
+            }
             {
                 const KeroMenu hm = gD->menu_create(gD->context, "Heading test");
                 gD->add_header(gD->context, hm, "Section");

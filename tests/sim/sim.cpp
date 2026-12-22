@@ -27,6 +27,9 @@
 #include "native_db.inc"
 
 double g_simTime = 100.0;
+// World API 1.13 peds_near_wide test (addons_test.cpp): GET_PED_NEARBY_PEDS returns this list for the queried ped
+// instead of every ped in the world. Empty/unlisted ped: the old all-peds answer.
+std::map<uint64_t, std::vector<uint64_t>> g_simNearbyPeds;
 static std::string g_root = getenv("KEROSENE_SIM_ROOT") ? getenv("KEROSENE_SIM_ROOT") : "run/";
 static std::string util_hex8(uint32_t v) { char b[12]; snprintf(b, sizeof b, "%08X", v); return b; }
 std::string simPath(const wchar_t* w) {
@@ -748,7 +751,9 @@ uint64_t* nativeCall() {
         static uint64_t arr[2][5 + 2 * 64];
         int kind = n == "GET_PED_NEARBY_PEDS" ? 0 : 1;
         uint64_t* a = arr[kind]; memset(a, 0, sizeof(arr[kind])); int k = 0;
-        for (auto& [id, e] : W) if (e.kind == kind && id != g_playerPed && id != g_playerVeh && !e.deleted && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; }
+        auto hook = kind == 0 ? g_simNearbyPeds.find((uint64_t)E(0)) : g_simNearbyPeds.end();
+        if (hook != g_simNearbyPeds.end()) for (uint64_t id : hook->second) { if (alive(id) && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; } }
+        else for (auto& [id, e] : W) if (e.kind == kind && id != g_playerPed && id != g_playerVeh && !e.deleted && k < 64) { a[5 + k * 2] = id; a[6 + k * 2] = 0xBEEF; ++k; }
         a[0] = 0x7FFB10294750ull; a[2] = uint64_t(k);
         ((uint64_t*)E(n == "GET_PED_NEARBY_PEDS" ? 2 : 2))[0] = (uint64_t)a; }
     else if (n == "GET_SCREEN_COORD_FROM_WORLD_COORD" && g_simAim) {
@@ -5257,6 +5262,11 @@ void simAddLazyPed(uint64_t key) { g_lazyPeds.insert(key); }
 void simSetItemSlot(uint32_t item, uint32_t slot) { g_simItemSlot[item] = slot; }
 int simCalls(const char* name) { return countCalls(name); }
 bool simEntityExists(uint64_t id) { return alive(id); }
+void simWideNearby(uint64_t who, const std::vector<uint64_t>& list) { g_simNearbyPeds[who] = list; }  // addons_test.cpp (peds_near_wide)
+uint64_t simAddPedAt(float x, float y, float z) { return newEnt(0, 0x1111000000000001ull, x, y, z, 0.f); }
+uint64_t simPlayerPed() { return g_playerPed; }
+void simPlayerXYZ(float* out) { const Ent& p = W[g_playerPed]; out[0] = p.x; out[1] = p.y; out[2] = p.z; }
+void simMovePlayer(float dx, float dy, float dz) { Ent& p = W[g_playerPed]; p.x += dx; p.y += dy; p.z += dz; }
 uint64_t simLastEntity(int kind) { uint64_t last = 0; for (auto& [id, e] : W) if (e.kind == kind && alive(id) && id > last) last = id; return last; }
 
 

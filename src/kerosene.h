@@ -551,7 +551,9 @@ namespace weatherfix { void addItems(int timeMenu); void tick(double now); bool 
                        int missionNow(); }  // 0.13.1: 1 a mission or activity runs, 0 none, -1 can't tell (not 1.0.2.1)
 // No Restricted Areas (World > Restricted Areas, EXP): the neighbourhood's limits on you lifted (src/restricted.cpp)
 namespace restricted { void addItems(int worldMenu); void tick(double now); void off(); void shutdown(bool processExit); }
-namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); }
+namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags);
+                      // World API 1.13 peds_near_wide: peds around `pos` (hasPos false = the player) found by the cached wide walk.
+                      size_t pedsNearWide(const Vector3& pos, bool hasPos, float radius, std::vector<Ped>& out, size_t cap); }
 namespace world     { int buildWorld(int timeM); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags);
 bool riotHolds(engine::Handle ped); }  // Riot: Finite Ammo bookkeeping: the ped is one of the current rioters
 // Finite ped ammo (pedammo.cpp, 0.13.1): the World API's ped_ammo_get/ped_ammo_set and Riot: Finite Ammo. This game
