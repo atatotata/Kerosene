@@ -25,18 +25,19 @@ struct Tally {
     long bothClear = 0, bothBlocked = 0, rayClearGameBlocked = 0, rayBlockedGameClear = 0;
 };
 // Ray variants, in the order they are cast below; the last is the unadjusted head ray (same ray as EyeHead
-// when standing, so it is then copied, not cast again).
+// when standing, so it is then copied, not cast again). Tallies are kept per stance, because the head/chest
+// targets differ between standing and crouched; a crouch reading of -1 (native off) goes with standing.
 enum Variant { EyeHead, EyeChest, EyePelvis, OldHead, OldChest, OldPelvis, OldPair, EyeHeadRaw, kVariants };
-Tally g_tally[kVariants];
+Tally g_tally[2][kVariants];  // [0]: standing (crouch -1 included); [1]: crouched
 
 see::Csv g_csv{"rays", "pedH,meH,eyeHead,eyeChest,eyePelvis,eyeHeadRaw,oldHead,oldChest,oldPelvis,oldPair,"
                       "visAdj,visOld,visHeadRaw,nAdj,nOld,msTotal"};
 
 bool sees(const see::Ray& r) { return r.hit == see::Hit::Clear || r.hit == see::Hit::Player; }
 
-void tally(int v, const see::Ray& r, const see::Sample& s) {
+void tally(int v, bool crouched, const see::Ray& r, const see::Sample& s) {
     if (r.hit == see::Hit::None || s.losEnt < 0) return;  // no answer, or nothing to agree with
-    Tally& t = g_tally[v];
+    Tally& t = g_tally[crouched ? 1 : 0][v];
     ++t.answered;
     const bool rayClear = sees(r), gameClear = s.losEnt == 1;
     if (rayClear && gameClear)
@@ -95,13 +96,17 @@ bool doSample(bool announce) {
     r[OldPelvis] = see::ray(old, tPelvis, ped);
     r[OldPair] = see::ray(old, above(mp, 1.1f), ped);
     r[EyeHeadRaw] = crouched ? see::ray(eye, above(mp, 0.7f), ped) : r[EyeHead];
-    for (int i = 0; i < kVariants; ++i) tally(i, r[i], s);
+    for (int i = 0; i < kVariants; ++i) {
+        if (i == EyeHeadRaw && !crouched) continue;  // standing it is the EyeHead ray again: no own tally
+        tally(i, crouched, r[i], s);
+    }
     int nAdj = 0, nOld = 0;
     const float visAdj = fraction(r[EyeHead], r[EyeChest], r[EyePelvis], &nAdj);
     const float visOld = fraction(r[OldHead], r[OldChest], r[OldPelvis], &nOld);
     const float visHeadRaw = r[EyeHeadRaw].hit == see::Hit::None ? -1.f : (sees(r[EyeHeadRaw]) ? 1.f : 0.f);
-    double ms = 0;
-    for (int i = 0; i < kVariants; ++i) ms += r[i].ms;
+    double ms = 0;  // only rays actually cast: standing, EyeHeadRaw is a copy of EyeHead and kept out
+    for (int i = 0; i < kVariants; ++i)
+        if (i != EyeHeadRaw || crouched) ms += r[i].ms;
     float pedH = -1.f, meH = -1.f, gz = 0.f;  // -1: the ground probe gave no answer
     if (engine::world::groundZ(pp, &gz)) pedH = pp.z - gz;
     if (engine::world::groundZ(mp, &gz)) meH = mp.z - gz;
@@ -122,11 +127,20 @@ const char* kNames[kVariants] = {"eyeHead", "eyeChest", "eyePelvis", "oldHead", 
                                  "oldPelvis", "oldPair", "eyeHeadRaw"};
 
 void logSummary() {
-    util::log("see: rays: summary vs losEnt (answered, both-clear, both-blocked, ray-clear/game-blocked, ray-blocked/game-clear):");
-    for (int i = 0; i < kVariants; ++i) {
-        const Tally& t = g_tally[i];
-        util::log("see: rays: %s answered=%ld bothClear=%ld bothBlocked=%ld rayClearGameBlocked=%ld rayBlockedGameClear=%ld",
-                  kNames[i], t.answered, t.bothClear, t.bothBlocked, t.rayClearGameBlocked, t.rayBlockedGameClear);
+    const char* stanceName[2] = {"standing", "crouched"};
+    for (int st = 0; st < 2; ++st) {
+        bool any = false;
+        for (int i = 0; i < kVariants; ++i) any = any || g_tally[st][i].answered > 0;
+        if (!any) continue;  // nothing answered in this stance
+        util::log("see: rays: summary vs losEnt, %s (answered, both-clear, both-blocked, ray-clear/game-blocked, ray-blocked/game-clear):",
+                  stanceName[st]);
+        for (int i = 0; i < kVariants; ++i) {
+            if (i == EyeHeadRaw && st == 0) continue;  // standing it duplicates EyeHead: no own line
+            const Tally& t = g_tally[st][i];
+            util::log("see: rays: %s %s answered=%ld bothClear=%ld bothBlocked=%ld rayClearGameBlocked=%ld rayBlockedGameClear=%ld",
+                      stanceName[st], kNames[i], t.answered, t.bothClear, t.bothBlocked, t.rayClearGameBlocked,
+                      t.rayBlockedGameClear);
+        }
     }
 }
 
@@ -140,7 +154,8 @@ void command(const see::Args& args) {
             if (end != args[1].c_str() && d > 0) v = float(d);
         }
         g_interval = v < 0.2f ? 0.2f : (v > 5.f ? 5.f : v);
-        for (int i = 0; i < kVariants; ++i) g_tally[i] = Tally{};
+        for (int st = 0; st < 2; ++st)
+            for (int i = 0; i < kVariants; ++i) g_tally[st][i] = Tally{};
         g_on = true;
         g_next = 0;
         util::log("see: rays: on every %.2f s", g_interval);
