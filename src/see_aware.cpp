@@ -6,8 +6,11 @@
 // investigating, shooting. -1 from a sample means its native is off there: unknown, not false.
 //
 // Derived rows: lost_sight (losEnt 1->0 in combat with you), regained (losEnt 0->1 after that),
-// gave_up (combatMe 1->0 while the ped is alive; with lock auto the ped stays locked after it stops
-// fighting, which is what makes this observable), noticed (combatMe 0->1: only catchable for a ped
+// gave_up (combatMe 1->0 while the ped is alive and out of combat; with lock auto the ped stays
+// locked after it stops fighting, which is what makes this observable) -- hidden ones (it had lost
+// sight of you) carry the memory duration, in the summary split from ones it gave up while visible,
+// and switched (combatMe 1->0 while still in combat: it picked another target, not forgetting you),
+// noticed (combatMe 0->1: only catchable for a ped
 // locked before it fought you, i.e. via `see lock aim`), hunting (while hidden and still combatMe,
 // every 2 s: distance to where it last saw you vs to where you are now). A timeline ends cleanly
 // (ended: dead, gone, lock changed, or you died); death/despawn is never recorded as gave_up.
@@ -30,8 +33,8 @@ struct FieldState {
 };
 
 struct Stats {
-    int noticed = 0, lostSight = 0, gaveUp = 0, regained = 0, hunting = 0;
-    std::vector<double> gaveUpSecs;    // seconds since losEnt was last 1, at each gave_up
+    int noticed = 0, lostSight = 0, gaveUp = 0, gaveUpVisible = 0, switched = 0, regained = 0, hunting = 0;
+    std::vector<double> gaveUpSecs;    // seconds since losEnt was last 1, at each hidden gave_up
     std::vector<double> regainedSecs;  // hidden seconds, at each regained
 };
 
@@ -51,7 +54,14 @@ std::map<std::string, Stats> g_stats;  // by mark, reset on `on`
 see::Csv g_csv{"aware", "event,field,from,to,oldSecs,sinceLos1,sinceCanSee1,pedMoved,playerMoved,pedSpeed,"
                        "hiddenSecs,distLastSeen,distPlayer,endReason"};
 
-double hiddenSecsAt(double stamp) { return g_lostAt >= 0 ? stamp - g_lostAt : -1; }
+// Elapsed time since `at`, never negative: an event can be stamped one poll before the poll that
+// confirmed it, and that poll already moved the last-seen stamps to `now`. -1 only ever means never.
+double elapsed(double stamp, double at) {
+    if (at < 0) return -1;
+    const double d = stamp - at;
+    return d > 0 ? d : 0;
+}
+double hiddenSecsAt(double stamp) { return elapsed(stamp, g_lostAt); }
 
 double moved(engine::Handle h, const engine::Vec3& anchor, bool ok) {
     if (!ok || !h.valid() || !engine::entity::exists(h)) return -1;
@@ -68,8 +78,8 @@ void resetAnchors(engine::Handle ph, engine::Handle mh) {
 void emitRow(const Ped& ped, const see::Sample& s, const char* ev, const char* field, int64_t from, int64_t to,
              double oldSecs, double hiddenSecs, double distLast, double distPlayer, const char* endReason, double stamp) {
     const engine::Handle ph = toHandle(ped), mh = toHandle(game::me());
-    const double sinceLos = g_losLast >= 0 ? stamp - g_losLast : -1;
-    const double sinceCan = g_canSeeLast >= 0 ? stamp - g_canSeeLast : -1;
+    const double sinceLos = elapsed(stamp, g_losLast);
+    const double sinceCan = elapsed(stamp, g_canSeeLast);
     const double pedMoved = moved(ph, g_pedAnchor, g_pedAnchorOk);
     const double playerMoved = moved(mh, g_playerAnchor, g_playerAnchorOk);
     const double pedSpeed = ph.valid() && engine::entity::exists(ph) ? double(engine::entity::speed(ph)) : -1;
@@ -111,17 +121,40 @@ void derived(int idx, int64_t from, int64_t to, double oldSecs, double stamp, co
         util::log("see: aware: noticed (combatMe 0->1), d=%.1f, mark %s", double(s.dist), see::mark().c_str());
         emitRow(ped, s, "noticed", "combatMe", from, to, oldSecs, hiddenSecsAt(stamp), -1, -1, "", stamp);
     } else if (idx == F_COMBATME && from == 1 && to == 0 && see::eligible(ped)) {
-        const double sinceLos = g_losLast >= 0 ? stamp - g_losLast : -1;
         const double hidden = hiddenSecsAt(stamp);
+        const bool wasHidden = g_lostAt >= 0;  // it had lost sight of you: this is the memory duration
+        const double sinceLos = elapsed(stamp, g_losLast);  // -1 only when it never saw you clear
+        if (s.inCombat == 1) {  // still fighting, just someone else: switched target, did not forget you
+            st.switched++;
+            if (wasHidden)
+                util::log("see: aware: switched (now fighting someone else), %.1f s hidden, d=%.1f, mark %s",
+                          hidden, double(s.dist), see::mark().c_str());
+            else
+                util::log("see: aware: switched (now fighting someone else), d=%.1f, mark %s", double(s.dist),
+                          see::mark().c_str());
+            emitRow(ped, s, "switched", "combatMe", from, to, oldSecs, hidden, -1, -1, "", stamp);
+        } else {  // out of combat altogether: it gave up on you
+            if (wasHidden) {
+                st.gaveUp++;
+                if (sinceLos >= 0) st.gaveUpSecs.push_back(sinceLos);
+                if (sinceLos >= 0)
+                    util::log("see: aware: gave_up (hidden), %.1f s since it last saw you, d=%.1f, mark %s",
+                              sinceLos, double(s.dist), see::mark().c_str());
+                else
+                    util::log("see: aware: gave_up (hidden), never saw you clear, d=%.1f, mark %s",
+                              double(s.dist), see::mark().c_str());
+            } else {
+                st.gaveUpVisible++;
+                if (sinceLos >= 0)
+                    util::log("see: aware: gave_up (visible), %.1f s since it last saw you, d=%.1f, mark %s",
+                              sinceLos, double(s.dist), see::mark().c_str());
+                else
+                    util::log("see: aware: gave_up (visible), never saw you clear, d=%.1f, mark %s",
+                              double(s.dist), see::mark().c_str());
+            }
+            emitRow(ped, s, "gave_up", "combatMe", from, to, oldSecs, hidden, -1, -1, "", stamp);
+        }
         g_lostAt = -1;
-        st.gaveUp++;
-        if (sinceLos >= 0) st.gaveUpSecs.push_back(sinceLos);
-        if (sinceLos >= 0)
-            util::log("see: aware: gave_up, %.1f s since it last saw you, d=%.1f, mark %s", sinceLos, double(s.dist),
-                      see::mark().c_str());
-        else
-            util::log("see: aware: gave_up, never saw you clear, d=%.1f, mark %s", double(s.dist), see::mark().c_str());
-        emitRow(ped, s, "gave_up", "combatMe", from, to, oldSecs, hidden, -1, -1, "", stamp);
     }
 }
 
@@ -240,10 +273,10 @@ std::string durStats(const std::vector<double>& v) {
 void printSummary() {
     for (const auto& kv : g_stats) {
         const Stats& st = kv.second;
-        util::log("see: aware: summary %s: noticed %d, lost_sight %d, regained %d, gave_up %d, hunting %d; "
-                  "gave_up sinceLos %s; regained hidden %s",
-                  kv.first.c_str(), st.noticed, st.lostSight, st.regained, st.gaveUp, st.hunting,
-                  durStats(st.gaveUpSecs).c_str(), durStats(st.regainedSecs).c_str());
+        util::log("see: aware: summary %s: noticed %d, lost_sight %d, regained %d, gave_up %d (visible %d), "
+                  "switched %d, hunting %d; gave_up hidden sinceLos %s; regained hidden %s",
+                  kv.first.c_str(), st.noticed, st.lostSight, st.regained, st.gaveUp, st.gaveUpVisible,
+                  st.switched, st.hunting, durStats(st.gaveUpSecs).c_str(), durStats(st.regainedSecs).c_str());
     }
 }
 
