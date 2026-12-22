@@ -145,6 +145,8 @@ std::vector<Ped> nearbyPeds(float radius, int max);
 std::vector<Vehicle> nearbyVehicles(float radius, int max);
 std::vector<Ped> pedsNear(const Ped& who, int max);           // that ped's own nearby list (not you, no players)
 std::vector<Vehicle> vehiclesNear(const Ped& who, int max);   // the vehicles in that ped's nearby list (not yours)
+std::vector<Ped> pedsNearLoose(const Ped& who, int max);       // the same list without the per-entry native checks (peds_near_wide)
+std::vector<Vehicle> vehiclesNearLoose(const Ped& who, int max);  // the same for vehicles (peds_near_wide)
 
 // Camera maths. Rotation units of the camera natives are found out in game (see game.cpp).
 bool worldToScreen(Vector3 w, float* sx, float* sy);

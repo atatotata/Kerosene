@@ -119,25 +119,34 @@ Area gather(float r, size_t cap, int hops) {
 // seats of the vehicles found. It is incremental: world::tick() expands a small number of lists per frame while an
 // addon is asking, and a cycle is reused for a short time; every handle is checked again and filtered by distance
 // on the call itself.
+// ... (0.14.5, World API 1.14) The list reads use the loose helpers (no per-entry native checks); validity and
+// positions are cached per ped and refreshed a bounded slice per tick, so a call filters cached data only.
+struct WideEntry {
+    Ped p{};
+    Vector3 pos{};          // last position read for this ped (absolute world coordinates)
+    bool checked = false;   // pos is filled; false = discovered this cycle, not checked yet
+};
 struct WideWalk {
-    std::vector<Ped> peds;                     // every ped discovered this cycle
-    std::vector<std::pair<float, Ped>> todo;   // discovered peds not expanded yet, with the distance they were found at
-    std::vector<Vehicle> vehs;                 // discovered vehicles whose seats are not read yet
-    std::vector<Vehicle> allVehs;              // every vehicle discovered this cycle
+    std::vector<WideEntry> entries;   // every ped discovered this cycle
+    std::vector<Ped> todo;            // discovered peds whose own list is not expanded yet
+    std::vector<Vehicle> vehs;        // discovered vehicles whose seats are not read yet
+    std::vector<Vehicle> allVehs;     // every vehicle discovered this cycle
+    size_t cursor = 0;                // next entry for the refresh slice (resumable within a frame budget)
     Ped me{};
     Vector3 centre{};
     double startedAt = 0.0;
     double wantedUntil = 0.0;
     int hops = 0;
-    double stepAt = 0.0;                       // world time of the last step (the call path steps if ticks are missing)
+    double stepAt = 0.0;              // world time of the last tick step (the call path steps if ticks are missing)
     bool open = false;
     bool complete = false;
 };
 WideWalk g_wide;
 // Last completed walk: served, merged with the walk in progress, while the next one runs so a 1 Hz caller never sees
-// only a seed plus one step. Never older than kWideLastMax; every handle is re-checked on each call.
+// only a seed plus one step. Never older than kWideLastMax; callers must still check each handle with ped_info (or
+// their own validity checks) before using it.
 struct WideLast {
-    std::vector<Ped> peds;
+    std::vector<WideEntry> entries;
     Ped me{};
     double at = 0.0;
     bool valid = false;
@@ -146,24 +155,34 @@ WideLast g_wideLast;
 double g_worldNow = 0.0;
 constexpr double kWideTtl = 1.5;        // a finished walk is refreshed after this long; an unfinished one keeps going
 constexpr double kWideLastMax = 5.0;    // the last completed walk is served for at most this long
-constexpr int kWideHopsPerFrame = 1;    // peds whose own lists are expanded per frame (each: pedsNear + vehiclesNear)
-constexpr int kWideSeatsPerFrame = 1;   // vehicles whose seats are read per frame (4 natives)
+constexpr int kWideHopsPerFrame = 1;    // peds whose own lists are expanded per tick (2 list natives, no per-entry ones)
+constexpr int kWideSeatsPerFrame = 1;   // vehicles whose seats are read per tick (4 natives)
 constexpr int kWideMaxHops = 48;        // expanded peds per walk
 constexpr size_t kWideMaxPeds = 256;    // peds discovered per walk
 constexpr size_t kWideMaxVehs = 48;     // vehicles discovered per walk
 constexpr float kWideMoveRecentre = 15.f;  // the player moved further than this: recentre, keep the walk going
+constexpr int kWideRefreshPerTick = 8;     // entries re-checked per tick at most (each: is-a-ped 2, is-a-player 1, coords 1)
+constexpr double kWideRefreshBudgetMs = 0.5;  // wall-clock budget of that slice; the cursor resumes next tick
 unsigned g_wideCalls = 0;               // peds_near_wide calls since the last diagnostic line
 double g_wideLogAt = -1e9;              // world time of the last diagnostic line
 double g_wideSlowCallMs = 0.0;          // slowest call since the last diagnostic line
 double g_wideSlowStepMs = 0.0;          // slowest tick step since the last diagnostic line
 
 void wideSnapshotLast(double now) {
-    g_wideLast.peds = g_wide.peds;
+    g_wideLast.entries = g_wide.entries;
     g_wideLast.me = g_wide.me;
     g_wideLast.at = now;
     g_wideLast.valid = true;
 }
-
+WideEntry* wideFind(const Ped& p) {
+    for (WideEntry& e : g_wide.entries)
+        if (e.p == p) return &e;
+    return nullptr;
+}
+float wideKnownDist(const Ped& p) {  // distance from the walk centre, -1 until the entry has been checked
+    const WideEntry* e = wideFind(p);
+    return (e && e->checked) ? game::dist(e->pos, g_wide.centre) : -1.f;
+}
 void wideReset() {
     g_wide = WideWalk{};
     g_wideLast = WideLast{};
@@ -172,20 +191,20 @@ void wideReset() {
     g_wideSlowStepMs = 0.0;
     g_wideLogAt = -1e9;
 }
-
+// No native per entry here: entries are stored unchecked and wideRefreshSlice checks a bounded slice per tick.
 void wideSeed() {
-    g_wide.peds.clear();
+    g_wide.entries.clear();
     g_wide.todo.clear();
     g_wide.vehs.clear();
     g_wide.allVehs.clear();
+    g_wide.cursor = 0;
     g_wide.hops = 0;
     g_wide.complete = false;
     auto addPed = [](const Ped& p) {
-        if (!p.valid() || p == g_wide.me || g_wide.peds.size() >= kWideMaxPeds) return;
-        for (const Ped& o : g_wide.peds)
-            if (o == p) return;
-        g_wide.peds.push_back(p);
-        g_wide.todo.push_back({game::dist(game::coords(p), g_wide.centre), p});
+        if (!p.valid() || p == g_wide.me || g_wide.entries.size() >= kWideMaxPeds) return;
+        if (wideFind(p)) return;
+        g_wide.entries.push_back(WideEntry{p, Vector3{}, false});
+        g_wide.todo.push_back(p);
     };
     auto addVeh = [](const Vehicle& v) {
         if (!v.valid() || g_wide.allVehs.size() >= kWideMaxVehs) return;
@@ -194,22 +213,21 @@ void wideSeed() {
         g_wide.allVehs.push_back(v);
         g_wide.vehs.push_back(v);
     };
-    for (const Ped& p : game::pedsNear(g_wide.me, 64)) addPed(p);
-    for (const Vehicle& v : game::vehiclesNear(g_wide.me, 32)) addVeh(v);
-    if (g_wide.peds.size() >= kWideMaxPeds || (g_wide.todo.empty() && g_wide.vehs.empty())) {
+    for (const Ped& p : game::pedsNearLoose(g_wide.me, 64)) addPed(p);
+    for (const Vehicle& v : game::vehiclesNearLoose(g_wide.me, 32)) addVeh(v);
+    if (g_wide.entries.size() >= kWideMaxPeds || (g_wide.todo.empty() && g_wide.vehs.empty())) {
         g_wide.complete = true;
         wideSnapshotLast(g_worldNow);
     }
 }
-
-// One small step: expands up to kWideHopsPerFrame lists (farthest ped first) and reads kWideSeatsPerFrame vehicles.
+// One small step: expands one ped's lists (farthest known from the player first, so the walk reaches outward) and
+// reads one vehicle's seats. The loose list helpers return handles without per-entry native checks.
 void wideStep() {
     auto addPed = [](const Ped& p) {
-        if (!p.valid() || p == g_wide.me || g_wide.peds.size() >= kWideMaxPeds) return;
-        for (const Ped& o : g_wide.peds)
-            if (o == p) return;
-        g_wide.peds.push_back(p);
-        g_wide.todo.push_back({game::dist(game::coords(p), g_wide.centre), p});
+        if (!p.valid() || p == g_wide.me || g_wide.entries.size() >= kWideMaxPeds) return;
+        if (wideFind(p)) return;
+        g_wide.entries.push_back(WideEntry{p, Vector3{}, false});
+        g_wide.todo.push_back(p);
     };
     auto addVeh = [](const Vehicle& v) {
         if (!v.valid() || g_wide.allVehs.size() >= kWideMaxVehs) return;
@@ -219,18 +237,20 @@ void wideStep() {
         g_wide.vehs.push_back(v);
     };
     for (int n = 0; n < kWideHopsPerFrame && g_wide.hops < kWideMaxHops && !g_wide.todo.empty() &&
-                    g_wide.peds.size() < kWideMaxPeds;
+                    g_wide.entries.size() < kWideMaxPeds;
          ++n) {
         size_t pick = 0;
-        for (size_t i = 1; i < g_wide.todo.size(); ++i)
-            if (g_wide.todo[i].first > g_wide.todo[pick].first) pick = i;
-        const Ped src = g_wide.todo[pick].second;
+        float best = -2.f;
+        for (size_t i = 0; i < g_wide.todo.size(); ++i) {
+            const float d = wideKnownDist(g_wide.todo[i]);
+            if (d > best) { best = d; pick = i; }
+        }
+        const Ped src = g_wide.todo[pick];
         g_wide.todo[pick] = g_wide.todo.back();
         g_wide.todo.pop_back();
         ++g_wide.hops;
-        if (!game::isPed(src)) continue;
-        for (const Ped& p : game::pedsNear(src, 64)) addPed(p);
-        for (const Vehicle& v : game::vehiclesNear(src, 32)) addVeh(v);
+        for (const Ped& p : game::pedsNearLoose(src, 64)) addPed(p);
+        for (const Vehicle& v : game::vehiclesNearLoose(src, 32)) addVeh(v);
     }
     for (int n = 0; n < kWideSeatsPerFrame && !g_wide.vehs.empty(); ++n) {
         const Vehicle v = g_wide.vehs.back();
@@ -241,11 +261,48 @@ void wideStep() {
     g_wide.stepAt = g_worldNow;
     // Complete when no more peds can be added (the 256-ped cap, or every list expanded), with all found vehicle seats
     // read; a walk at the hop cap with seats still pending completes on a later step after the seats are read.
-    const bool full = g_wide.peds.size() >= kWideMaxPeds;
+    const bool full = g_wide.entries.size() >= kWideMaxPeds;
     const bool expanded = g_wide.todo.empty() || g_wide.hops >= kWideMaxHops;
     if (!g_wide.complete && (full || (expanded && g_wide.vehs.empty()))) {
         g_wide.complete = true;
         wideSnapshotLast(g_worldNow);  // a finished walk is what the next walk-in-progress is served with
+    }
+}
+// Refresh slice: re-checks up to kWideRefreshPerTick entries per tick within kWideRefreshBudgetMs wall-clock time
+// (is-a-ped, not a player, fresh position). The cursor carries on next tick, so a budget cut loses no progress;
+// entries found gone or players are dropped. A full pass over ~90 entries takes about a second at 20 ticks/s, which
+// is the staleness bound of the cached positions while callers keep asking.
+void wideRefreshSlice() {
+    if (g_wide.entries.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    int done = 0;
+    bool dropped = false;
+    while (done < kWideRefreshPerTick && !g_wide.entries.empty()) {
+        if (g_wide.cursor >= g_wide.entries.size()) g_wide.cursor = 0;
+        WideEntry& e = g_wide.entries[g_wide.cursor];
+        if (!e.p.valid()) {  // marked gone on an earlier pass, waiting for the tidy-up below
+            ++g_wide.cursor;
+            continue;
+        }
+        if (!game::isPed(e.p) || PED::IS_PED_A_PLAYER(e.p) || e.p == g_wide.me) {
+            e.p = Ped{};
+            e.checked = false;
+            dropped = true;
+        } else {
+            e.pos = game::coords(e.p);
+            e.checked = true;
+        }
+        ++g_wide.cursor;
+        ++done;
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >=
+            kWideRefreshBudgetMs)
+            break;  // resumable: the cursor keeps the place
+    }
+    if (dropped) {
+        g_wide.entries.erase(std::remove_if(g_wide.entries.begin(), g_wide.entries.end(),
+                                            [](const WideEntry& e) { return !e.p.valid(); }),
+                             g_wide.entries.end());
+        if (g_wide.cursor > g_wide.entries.size()) g_wide.cursor = 0;
     }
 }
 
@@ -535,31 +592,35 @@ size_t wideQuery(const Vector3& pos, bool hasPos, float radius, std::vector<Ped>
         g_wide.centre = mc;  // a walking or driving player recentres the walk instead of restarting it
     }
     g_wide.wantedUntil = g_worldNow + kWideTtl;
-    // If world::tick is not running, let a call advance the walk at most one step (never in the frame that seeded it).
-    if (!g_wide.complete && g_wide.stepAt <= g_worldNow - 1.0 && g_worldNow > g_wide.startedAt) wideStep();
-    std::vector<Ped> cand;
-    cand.reserve(g_wide.peds.size() + (g_wideLast.valid ? g_wideLast.peds.size() : 0));
-    cand.insert(cand.end(), g_wide.peds.begin(), g_wide.peds.end());
-    if (g_wideLast.valid && g_wideLast.me == me && g_worldNow - g_wideLast.at <= kWideLastMax) {
-        for (const Ped& p : g_wideLast.peds) {
-            bool dup = false;
-            for (const Ped& o : cand)
-                if (o == p) { dup = true; break; }
-            if (!dup) cand.push_back(p);
-        }
+    // If world::tick is not running, let a call do one refresh slice and at most one step (never in the frame that
+    // seeded the walk).
+    if (g_wide.stepAt <= g_worldNow - 1.0 && g_worldNow > g_wide.startedAt) {
+        wideRefreshSlice();
+        if (!g_wide.complete) wideStep();
     }
+    // Filter and sort the cached entries only: no native runs per ped here. Positions and validity were refreshed in
+    // slices by world::tick (handles in the result were valid when last refreshed, so callers must still check them).
     const Vector3 ref = hasPos ? pos : mc;
     struct Hit {
         float d;
         Ped p;
     };
     std::vector<Hit> hits;
-    hits.reserve(cand.size());
-    for (const Ped& p : cand) {
-        if (p == me || !game::isPed(p) || PED::IS_PED_A_PLAYER(p)) continue;
-        const float d = game::dist(game::coords(p), ref);
-        if (d <= radius) hits.push_back({d, p});
-    }
+    hits.reserve(g_wide.entries.size() + (g_wideLast.valid ? g_wideLast.entries.size() : 0));
+    auto take = [&](const std::vector<WideEntry>& list) {
+        for (const WideEntry& e : list) {
+            if (!e.checked || !e.p.valid() || e.p == me) continue;
+            const float d = game::dist(e.pos, ref);
+            if (d > radius) continue;
+            bool dup = false;
+            for (const Hit& h : hits)
+                if (h.p == e.p) { dup = true; break; }
+            if (!dup) hits.push_back({d, e.p});
+        }
+    };
+    take(g_wide.entries);
+    if (g_wideLast.valid && g_wideLast.me == me && g_worldNow - g_wideLast.at <= kWideLastMax)
+        take(g_wideLast.entries);
     std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.d < b.d; });
     size_t n = 0;
     for (const Hit& h : hits) {
@@ -580,11 +641,14 @@ size_t pedsNearWide(const Vector3& pos, bool hasPos, float radius, std::vector<P
     ++g_wideCalls;
     if (ms > g_wideSlowCallMs) g_wideSlowCallMs = ms;
     if (g_worldNow - g_wideLogAt >= 10.0) {
+        int checked = 0;
+        for (const WideEntry& e : g_wide.entries)
+            if (e.checked) ++checked;
         util::log("world: peds_near_wide: slowest call %.0f us, slowest tick step %.0f us over %u call(s) and %.0f s "
-                  "(walk %d peds, %d of %d expanded, last walk %u peds, %.1f s old)",
+                  "(walk %d peds, %d checked, %d of %d expanded, last walk %u peds, %.1f s old)",
                   g_wideSlowCallMs * 1000.0, g_wideSlowStepMs * 1000.0, g_wideCalls, g_worldNow - g_wideLogAt,
-                  int(g_wide.peds.size()), g_wide.hops, int(kWideMaxHops),
-                  unsigned(g_wideLast.valid ? g_wideLast.peds.size() : 0),
+                  int(g_wide.entries.size()), checked, g_wide.hops, int(kWideMaxHops),
+                  unsigned(g_wideLast.valid ? g_wideLast.entries.size() : 0),
                   g_wideLast.valid ? g_worldNow - g_wideLast.at : 0.0);
         g_wideLogAt = g_worldNow;
         g_wideCalls = 0;
@@ -783,16 +847,18 @@ void tick(double now) {
     weather::tick(now);
     weatherfix::tick(now);
 
-    // peds_near_wide: advance the cached walk a little, only while an addon has asked recently (idle cost is zero).
+    // peds_near_wide: refresh a bounded slice of cached ped positions and (until complete) expand one list / read one
+    // vehicle's seats, only while an addon has asked recently (idle cost is zero).
     if (g_wide.open) {
         if (g_worldNow < g_wide.startedAt || g_wide.me != me) wideReset();  // time backwards / a new player ped
-        else if (!g_wide.complete && g_worldNow <= g_wide.wantedUntil) {
+        else if (g_worldNow <= g_wide.wantedUntil) {
             const auto t0 = std::chrono::steady_clock::now();
-            wideStep();
+            wideRefreshSlice();
+            if (!g_wide.complete) wideStep();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms > g_wideSlowStepMs) g_wideSlowStepMs = ms;
-        } else if (!g_wide.complete && g_worldNow > g_wide.wantedUntil) {
-            // No caller for a cycle: drop the half-done walk; the last completed one stays for serving a while.
+        } else {
+            // No caller for a cycle: drop the walk; the last completed one stays for serving a while.
             g_wide = WideWalk{};
         }
     }

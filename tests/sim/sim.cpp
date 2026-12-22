@@ -5275,6 +5275,10 @@ void simMovePlayer(float dx, float dy, float dz) { Ent& p = W[g_playerPed]; p.x 
 uint64_t simAddVehicleAt(float x, float y, float z) { return newEnt(1, 0x2222000000000001ull, x, y, z, 0.f); }
 void simSeatDriver(uint64_t veh, uint64_t ped) { g_simDrivers[veh] = ped; }  // GET_PED_IN_VEHICLE_SEAT seat -1 of veh
 void simOnlyVehicle(uint64_t veh) { g_simOnlyVehicle = veh; }  // 0 = the normal list again
+void simCombatSet(uint64_t ped, uint64_t target, bool on) {  // IS_PED_IN_COMBAT(ped, target) (ped_targets_player test)
+    if (on) g_combat.insert({ped, target});
+    else g_combat.erase({ped, target});
+}
 uint64_t simLastEntity(int kind) { uint64_t last = 0; for (auto& [id, e] : W) if (e.kind == kind && alive(id) && id > last) last = id; return last; }
 
 

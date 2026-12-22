@@ -1423,6 +1423,23 @@ uint32_t KEROSENE_CALL api_peds_near_wide(void* ctx, KeroVec3 pos, float radius,
     return n;
 }
 
+// ped_targets_player (fork ABI 1.14): is this ped in combat with the player's ped? Read-only, UI fiber.
+// IS_PED_IN_COMBAT(ped, player) is the route core already calls safely (Bodyguards defence, ped_info IN_COMBAT).
+// GET_CURRENT_TARGET_FOR_PED is never used: it faulted on freshly spawned alive peds. *out is zero on every failure.
+int32_t KEROSENE_CALL api_ped_targets_player(void* ctx, KeroHandle ped, int32_t* out) {
+    Addon* a = byContext(ctx);
+    if (out) *out = 0;
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out) return KEROSENE_BAD_ARG;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::entity::isDead(p) || engine::ped::isKilled(p)) return KEROSENE_BAD_HANDLE;
+    const engine::Handle player = engine::world::player();
+    if (!engine::entity::exists(player) || !engine::entity::isPed(player)) return KEROSENE_ERROR;
+    *out = engine::ped::inCombatWith(p, player) ? 1 : 0;
+    return KEROSENE_OK;
+}
+
 int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4620,6 +4637,7 @@ void fillApi(Addon& a) {
     t.spawn_air_crew_model = api_spawn_air_crew_model;
     t.spawn_boat_crew_model = api_spawn_boat_crew_model;
     t.peds_near_wide = api_peds_near_wide;
+    t.ped_targets_player = api_ped_targets_player;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

@@ -209,6 +209,7 @@ void simWideNearbyClear();
 uint64_t simAddVehicleAt(float x, float y, float z);
 void simSeatDriver(uint64_t veh, uint64_t ped);
 void simOnlyVehicle(uint64_t veh);
+void simCombatSet(uint64_t ped, uint64_t target, bool on);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
 
@@ -825,6 +826,26 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         simOnlyVehicle(0);
                     }
                     simWideNearbyClear();
+                    {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
+                        CHECK(KEROSENE_API_HAS(gD, ped_targets_player), "the API table has ped_targets_player (ABI 1.%u)", gD->abi_minor);
+                        if (KEROSENE_API_HAS(gD, ped_targets_player)) {
+                            const uint64_t me2 = simPlayerPed();
+                            const uint64_t foe = simAddPedAt(3.f, 0.f, 100.f);
+                            KeroHandle fh{}; fh.a = foe; fh.b = 0xBEEF;
+                            int32_t out = -1;
+                            int32_t rc = gD->ped_targets_player(gD->context, fh, &out);
+                            CHECK(rc == KEROSENE_OK && out == 0, "a calm ped is not in combat with the player (rc %d, out %d)", rc, out);
+                            simCombatSet(foe, me2, true);
+                            out = -1; rc = gD->ped_targets_player(gD->context, fh, &out);
+                            CHECK(rc == KEROSENE_OK && out == 1, "a ped fighting the player reports it (rc %d, out %d)", rc, out);
+                            simCombatSet(foe, me2, false);
+                            out = 7; rc = gD->ped_targets_player(gD->context, fh, nullptr);
+                            CHECK(rc == KEROSENE_BAD_ARG && out == 7, "a null out is BAD_ARG (rc %d)", rc);
+                            KeroHandle gone{}; gone.a = 0xDEADBEEF00ull; gone.b = 0xBEEF;
+                            out = 5; rc = gD->ped_targets_player(gD->context, gone, &out);
+                            CHECK(rc == KEROSENE_BAD_HANDLE && out == 0, "a gone handle is BAD_HANDLE and *out is zeroed (rc %d, out %d)", rc, out);
+                        }
+                    }
                 }
             }
             {
