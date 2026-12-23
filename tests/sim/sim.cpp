@@ -674,6 +674,7 @@ uint64_t* nativeCall() {
     else if (n == "HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED") g_ret[0] = g_hurtBy.count(E(0)) && !g_hurtBy[E(0)].empty();
     else if (n == "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY") g_ret[0] = g_hurtBy.count(E(0)) && g_hurtBy[E(0)].count(E(2));
     else if (n == "SET_RELATIONSHIP_BETWEEN_GROUPS") g_groupRel[{uint32_t(E(1)), uint32_t(E(2))}] = int32_t(E(0));  // (level, from, to)
+    else if (n == "_REMOVE_TARGET") { auto it = g_target.find(E(0)); if (it != g_target.end() && it->second == E(2)) g_target.erase(it); }
     else if (n == "IS_PED_IN_ANY_VEHICLE" && g_simInVeh.count(E(0))) g_ret[0] = 1;
     else if (n == "ADD_RELATIONSHIP_GROUP") { uint32_t* cell = (uint32_t*)E(1); if (cell) cell[0] = 0; }  // no game hash: createSide falls back to joaat(name)
     else if (n == "CLEAR_ENTITY_LAST_DAMAGE_ENTITY") g_hurtBy.erase(E(0));
@@ -5415,6 +5416,7 @@ int main() {
             {0xD6A6DBC9C781CF9Aull, "ADD_RELATIONSHIP_GROUP", 2, "sim"},
             {0x54C6C25D4945DBBBull, "REMOVE_RELATIONSHIP_GROUP", 1, "sim"},
             {0xC8A5C85240DA1476ull, "SET_RELATIONSHIP_BETWEEN_GROUPS", 3, "sim"},
+            {0xC2735C01B8F8163Dull, "_REMOVE_TARGET", 2, "sim"},
         };
         for (auto& n : kSimExtraNdb) if (!g_ndb.count(n.id)) g_ndb[n.id] = &n;
     }

@@ -817,6 +817,24 @@ bool clearTasksGuarded(H p) {
         return false;
     }
 }
+// 1.15 ped_forget_player: the reclaim sequence core uses for a guard that turned on the player
+// (bodyguards.cpp reclaim), minus the side reset (the addon owns its sides): CLEAR_PED_TASKS_IMMEDIATELY (on foot),
+// PED::_REMOVE_TARGET(ped, player), CLEAR_ENTITY_LAST_DAMAGE_ENTITY. Every native is fault-guarded.
+// Returns 0 when all three ran, otherwise the step that failed (1 clear, 2 forget target, 3 clear damage).
+int forgetPlayerGuarded(H p, H m) {
+    constexpr uint64_t kClear = 0x834CDF67555CB075ull;   // CLEAR_PED_TASKS_IMMEDIATELY
+    constexpr uint64_t kForget = 0xC2735C01B8F8163Dull;  // PED::_REMOVE_TARGET
+    constexpr uint64_t kDamage = 0xB23102F044E65382ull;  // CLEAR_ENTITY_LAST_DAMAGE_ENTITY
+    if (!p.valid() || !m.valid()) return 1;
+    if (!nativeUsable(kClear) || !nativeUsable(kForget) || !nativeUsable(kDamage)) return 1;
+    KEROSENE_TRY { vh::invoke<void>(kClear, E(p), FALSE, FALSE); }
+    KEROSENE_EXCEPT { nativeFaulted(kClear, "CLEAR_PED_TASKS_IMMEDIATELY"); return 1; }
+    KEROSENE_TRY { vh::invoke<void>(kForget, E(p), E(m)); }
+    KEROSENE_EXCEPT { nativeFaulted(kForget, "_REMOVE_TARGET"); return 2; }
+    KEROSENE_TRY { vh::invoke<void>(kDamage, E(p)); }
+    KEROSENE_EXCEPT { nativeFaulted(kDamage, "CLEAR_ENTITY_LAST_DAMAGE_ENTITY"); return 3; }
+    return 0;
+}
 void fight(H p, H target) { TASK::TASK_COMBAT_PED(E(p), E(target), 0, 0, 0, 0); }
 bool fightGuarded(H p, H target) {
     constexpr uint64_t kCombat = 0xF8453B7B0E991B7Bull;  // TASK_COMBAT_PED

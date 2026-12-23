@@ -13,7 +13,7 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Added
 
-- **`ped_clear_tasks`, `player_ped`, `ped_hurt_by_player`, `player_side_relation_ex`** (World API fork ABI minor 15;
+- **`ped_clear_tasks`, `player_ped`, `ped_hurt_by_player`, `player_side_relation_ex`, `ped_forget_player`** (World API fork ABI minor 15;
   appended after `ped_targets_player`; `KEROSENE_ADDON_ABI_MINOR` is 15, existing fields and their layout untouched):
   - `ped_clear_tasks(ped)`: guarded `CLEAR_PED_TASKS` (not the immediate variant) for a living ped the addon can
     task, so a combat task left on a fighter can be dropped without touching relationship groups. Refuses the
@@ -27,15 +27,24 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
     (guarded `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)`, the native core's Super Punch and
     punch-rules code already call), else 0; zero on every failure. Sticky: it does not say when the hit happened and
     the record is never cleared by Kerosene; near misses or splash the game does not attribute to the player may
-    not count. `OK`, `BAD_ARG` (null out), `BAD_HANDLE` (gone, dead, not a ped or the player's ped), `NOT_ACTIVE`,
-    `ERROR` (no player ped, or the native faulted / is unavailable).
+    not count. Sticky: it does not say when the hit happened; Kerosene never clears the record, but core code does
+    clear damage records itself (the guard reclaim in Bodyguards, sandbox helpers), and dead or downed peds give
+    `BAD_HANDLE`, so a lethal hit cannot be read back. `OK`, `BAD_ARG` (null out), `BAD_HANDLE` (gone, dead, not a
+    ped or the player's ped), `NOT_ACTIVE`, `ERROR` (no player ped, or the native faulted / is unavailable).
   - `player_side_relation_ex(side, side_to_player, player_to_side)`: same validation and ownership as
     `player_side_relation` (unchanged), but each direction is written separately: the side's attitude to the
     player's relationship group and the player's group's attitude to the side. `OK` when both writes succeed,
     `ERROR` when either fails (`BAD_ARG` for a bad level, an unowned side or the player's own group). Writing the
-    player's side `NEUTRAL` while the side stays `RESPECT`/`COMPANION` keeps the sides friendly towards the player
-    without the player's group treating them as friendly targets (the game's friendly-target / crosshair checks
-    read the player's own attitude).
+    player's side `NEUTRAL` while the side stays `RESPECT`/`COMPANION` is intended to keep the player able to aim at
+    and shoot the side's peds while they stay friendly towards the player; that crosshair effect is intended but
+    untested in game. On addon stop/reload both directions with the player's group are reset to `NEUTRAL` before the
+    side is removed.
+  - `ped_forget_player(ped)`: core's reclaim sequence for a guard that turned on the player (`bodyguards.cpp`
+    reclaim) without the side reset: guarded `CLEAR_PED_TASKS_IMMEDIATELY`, guarded `PED::_REMOVE_TARGET(ped, player)`
+    and guarded `CLEAR_ENTITY_LAST_DAMAGE_ENTITY(ped)`. Living, non-player, on-foot ped only; `BAD_ARG` for the
+    player's ped, a ped in a vehicle, or an unsafe immediate clear (climbing, vaulting, downed, more than 1.5 m above
+    ground); `BAD_HANDLE` gone/dead/not a ped; `ERROR` no living player ped or a native fault. An order may follow in
+    the same tick; `ped_hurt_by_player` reads 0 afterwards.
 - **`ped_targets_player`** (World API fork ABI minor 14; appended after `peds_near_wide`): `ped_targets_player(ped,
   out)` sets `*out` to 1 when the ped is in combat with the player's ped and 0 otherwise (UI fiber, read-only), using
   the guarded `IS_PED_IN_COMBAT(ped, playerPed)` route core already uses (Bodyguards defence, `ped_info` IN_COMBAT);

@@ -453,7 +453,10 @@ void worldCleanup(Addon& a) {
     const engine::Handle player = engine::world::player();
     const uint32_t playerGroup = engine::entity::exists(player) ? engine::ped::sideGuarded(player) : 0;
     for (uint32_t s : a.world.sides) {
-        if (playerGroup) engine::ped::setSideRelation(s, playerGroup, KEROSENE_REL_NEUTRAL);
+        if (playerGroup) {
+            engine::ped::setSideRelation(s, playerGroup, KEROSENE_REL_NEUTRAL);
+            engine::ped::setSideRelation(playerGroup, s, KEROSENE_REL_NEUTRAL);  // 1.15: both directions, also after player_side_relation_ex
+        }
         engine::ped::removeSide(s);
     }
     a.world.sides.clear();
@@ -1461,7 +1464,9 @@ int32_t KEROSENE_CALL api_player_ped(void* ctx, KeroHandle* out) {
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (!out) return KEROSENE_BAD_ARG;
     const engine::Handle player = engine::world::player();
-    if (!engine::entity::exists(player) || !engine::entity::isPed(player)) return KEROSENE_BAD_HANDLE;
+    if (!engine::entity::exists(player) || !engine::entity::isPed(player) || engine::entity::isDead(player) ||
+        engine::ped::isKilled(player))
+        return KEROSENE_BAD_HANDLE;
     *out = toKeroHandle(player);
     return KEROSENE_OK;
 }
@@ -1579,6 +1584,27 @@ int32_t KEROSENE_CALL api_player_side_relation_ex(void* ctx, uint32_t side, int3
     const bool toPlayer = engine::ped::setSideRelation(side, playerGroup, side_to_player);
     const bool toSide = engine::ped::setSideRelation(playerGroup, side, player_to_side);
     return (toPlayer && toSide) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+// 1.15: core's reclaim of a guard that turned on the player (bodyguards.cpp reclaim), minus the side reset:
+// CLEAR_PED_TASKS_IMMEDIATELY, PED::_REMOVE_TARGET(ped, player), CLEAR_ENTITY_LAST_DAMAGE_ENTITY. Living, on-foot,
+// non-player ped only; refuses a ped in an unsafe state (climbing, vaulting, downed, or more than 1.5 m off the
+// ground) because an immediate task clear there is not proven safe. Resets ped_hurt_by_player to 0.
+int32_t KEROSENE_CALL api_ped_forget_player(void* ctx, KeroHandle ped) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::ped::isPlayer(p)) return KEROSENE_BAD_ARG;
+    if (engine::ped::inAnyVehicle(p)) return KEROSENE_BAD_ARG;  // on foot only (clearTasks in core is immediate only on foot)
+    if (engine::ped::isClimbing(p) || engine::ped::isVaulting(p) || engine::ped::isDown(p) ||
+        engine::ped::heightAboveGround(p) > 1.5f)
+        return KEROSENE_BAD_ARG;
+    const engine::Handle player = engine::world::player();
+    if (!engine::entity::exists(player) || !engine::entity::isPed(player) || engine::entity::isDead(player) ||
+        engine::ped::isKilled(player))
+        return KEROSENE_ERROR;
+    return engine::ped::forgetPlayerGuarded(p, player) == 0 ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_ped_set_side(void* ctx, KeroHandle ped, uint32_t side) {
@@ -4704,6 +4730,7 @@ void fillApi(Addon& a) {
     t.player_ped = api_player_ped;
     t.ped_hurt_by_player = api_ped_hurt_by_player;
     t.player_side_relation_ex = api_player_side_relation_ex;
+    t.ped_forget_player = api_ped_forget_player;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

@@ -218,6 +218,7 @@ void simSetInVehicle(uint64_t ped, bool on);
 int simSideToPlayer(uint32_t side);
 int simPlayerToSide(uint32_t side);
 void simGroupRelationClear();
+static uint32_t gRelSideCleanup = 0;  // 1.15: side left related both ways for the addon-cleanup test after addons::reap
 void simVanish(uint64_t id);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
@@ -952,7 +953,30 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                                 CHECK(rc == KEROSENE_BAD_ARG, "a bad player-to-side level is BAD_ARG (rc %d)", rc);
                                 rc = gD->player_side_relation_ex(gD->context, 0x1234u, KEROSENE_REL_RESPECT, KEROSENE_REL_NEUTRAL);
                                 CHECK(rc == KEROSENE_BAD_ARG, "a side the addon does not own is BAD_ARG (rc %d)", rc);
+                                // Leave a both-ways relation set: the cleanup test after addons::reap checks it is reset.
+                                simGroupRelationClear();
+                                rc = gD->player_side_relation_ex(gD->context, side, KEROSENE_REL_RESPECT, KEROSENE_REL_COMPANION);
+                                CHECK(rc == KEROSENE_OK && simSideToPlayer(side) == KEROSENE_REL_RESPECT && simPlayerToSide(side) == KEROSENE_REL_COMPANION, "a both-way relation is set for the cleanup check (%d, %d)", simSideToPlayer(side), simPlayerToSide(side));
+                                gRelSideCleanup = side;
                             }
+                        }
+                        if (KEROSENE_API_HAS(gD, ped_forget_player)) {
+                            const uint64_t foe2 = simAddPedAt(7.f, 0.f, 100.f);
+                            KeroHandle f2{}; f2.a = foe2; f2.b = 0xBEEF;
+                            simCombatSet(foe2, me3, true);
+                            simHurtBy(foe2, me3);
+                            int32_t rc = gD->ped_forget_player(gD->context, f2);
+                            int32_t hurt = -1; gD->ped_hurt_by_player(gD->context, f2, &hurt);
+                            CHECK(rc == KEROSENE_OK && !simInCombat(foe2, me3) && hurt == 0, "ped_forget_player clears the fight on the player and the damage record (rc %d, in combat %d, hurt %d)", rc, simInCombat(foe2, me3), hurt);
+                            rc = gD->ped_forget_player(gD->context, ph);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_forget_player refuses the player's own ped (rc %d)", rc);
+                            rc = gD->ped_forget_player(gD->context, gone);
+                            CHECK(rc == KEROSENE_BAD_HANDLE, "ped_forget_player on a gone ped is BAD_HANDLE (rc %d)", rc);
+                            simSetInVehicle(foe2, true);
+                            rc = gD->ped_forget_player(gD->context, f2);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_forget_player refuses a ped in a vehicle (rc %d)", rc);
+                            simSetInVehicle(foe2, false);
+                        } else {
                             simGroupRelationClear();
                         }
                     }
@@ -1052,6 +1076,12 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
         std::vector<uint64_t> present;
         addons::reap(present);
         CHECK(true, "reap with the module gone does not crash");
+        if (gRelSideCleanup) {   // 1.15: worldCleanup resets BOTH relation directions with the player's group.
+            CHECK(simSideToPlayer(gRelSideCleanup) == KEROSENE_REL_NEUTRAL && simPlayerToSide(gRelSideCleanup) == KEROSENE_REL_NEUTRAL,
+                  "addon cleanup resets both directions with the player's group to NEUTRAL (side->player %d, player->side %d)", simSideToPlayer(gRelSideCleanup), simPlayerToSide(gRelSideCleanup));
+            gRelSideCleanup = 0;
+            simGroupRelationClear();
+        }
         const int before = gA.ticks;
         frames(3);
         CHECK(gA.ticks == before, "a gone addon is no longer ticked");

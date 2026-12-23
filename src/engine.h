@@ -203,6 +203,7 @@ int parachuteState(Handle p);                       // GET_PED_PARACHUTE_STATE; 
 // Tasks
 void clearTasks(Handle p, bool immediately);
 bool clearTasksGuarded(Handle p);                   // CLEAR_PED_TASKS, fault-guarded; false when it faults or is off
+int forgetPlayerGuarded(Handle p, Handle player);   // 0 ok; 1..3 the guarded native that failed (clear, forget, clear damage)
 void fight(Handle p, Handle target);
 bool fightGuarded(Handle p, Handle target);         // TASK_COMBAT_PED, fault-guarded; false when refused or off
 void follow(Handle p, Handle leader, Vec3 offset, float pace);  // pace: 1 walk, 2 run, 3 sprint
