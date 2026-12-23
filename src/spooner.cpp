@@ -2574,6 +2574,11 @@ std::string status() {
 //  public
 // ============================================================================================
 bool active() { return g_on; }
+bool position(Vector3* out) {  // 1.16 (freecam_pos): the Spooner Mode script camera's place, false when off
+    if (!g_on || !out) return false;
+    *out = g_cam.pos;
+    return true;
+}
 
 void off() {
     if (g_on) leave();

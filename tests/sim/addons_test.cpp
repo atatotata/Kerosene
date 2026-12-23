@@ -874,7 +874,19 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         CHECK(!goneSeen && sawNew, "vanished entries are dropped and the walk keeps going (%u after drop, gone seen %d, new seen %d)", q1n, goneSeen, sawNew);
                         simOnlyVehicle(0);
                     }
-                    {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
+                    {   // World API 1.16: freecam_pos reports the active creator / free camera position; none is on here.
+                CHECK(KEROSENE_API_HAS(gD, freecam_pos), "the API table has freecam_pos (ABI 1.%u)", gD->abi_minor);
+                if (KEROSENE_API_HAS(gD, freecam_pos)) {
+                    KeroVec3 fp{9.f, 9.f, 9.f};
+                    int32_t rc = gD->freecam_pos(gD->context, &fp);
+                    // Spooner Mode and Detached Freecam are both off in this sim state: the documented non-error
+                    // "no free camera" result, with *out zeroed rather than left as it was.
+                    CHECK(rc == KEROSENE_NOT_FOUND && fp.x == 0.f && fp.y == 0.f && fp.z == 0.f, "freecam_pos with no free camera says NOT_FOUND and zeroes out (rc %d, %.1f %.1f %.1f)", rc, fp.x, fp.y, fp.z);
+                    rc = gD->freecam_pos(gD->context, nullptr);
+                    CHECK(rc == KEROSENE_BAD_ARG, "freecam_pos without out is BAD_ARG (rc %d)", rc);
+                }
+            }
+            {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
                         CHECK(KEROSENE_API_HAS(gD, ped_targets_player), "the API table has ped_targets_player (ABI 1.%u)", gD->abi_minor);
                         if (KEROSENE_API_HAS(gD, ped_targets_player)) {
                             const uint64_t me2 = simPlayerPed();

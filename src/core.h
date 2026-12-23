@@ -665,9 +665,9 @@ uint64_t testLocked();   // the locked ped's reference (first half), 0 for none
 int testInFlight();
 }  // namespace aimassist
 // Whether these hook-side features have the camera or the player now (their whole API is in kerosene.h).
-namespace freecam { bool active(); }
+namespace freecam { bool active(); bool position(Vector3* out); }  // position: false when off
 namespace noclip { bool active(); }
-namespace spooner { bool active(); }
+namespace spooner { bool active(); bool position(Vector3* out); }  // position: the Spooner Mode camera, false when off
 // Speedometer: the speed of the vehicle you're in, on screen (speedometer.cpp).
 namespace speedometer {
 void load();       // settings.ini: speedo_on, speedo_units, speedo_pos
