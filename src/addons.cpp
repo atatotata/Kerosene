@@ -1354,6 +1354,21 @@ int32_t KEROSENE_CALL api_player_pos(void* ctx, KeroVec3* out) {
     return KEROSENE_OK;
 }
 
+// 1.16 (fork ABI minor 16): the creator / free camera position, for addons that follow the view instead of the player.
+// Spooner Mode camera first, then Detached Freecam / Ghost Observer (freecam::position falls back to the character's
+// own position in no-clip). Positions already in memory: no natives. KEROSENE_NOT_FOUND is not an error: no free
+// camera is active, *out is zeroed.
+int32_t KEROSENE_CALL api_freecam_pos(void* ctx, KeroVec3* out) {
+    Addon* a = byContext(ctx);
+    if (out) out->x = out->y = out->z = 0.f;  // zeroed on every failure
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out) return KEROSENE_BAD_ARG;
+    Vector3 p{};
+    if (!spooner::position(&p) && !freecam::position(&p)) return KEROSENE_NOT_FOUND;
+    out->x = p.x; out->y = p.y; out->z = p.z;
+    return KEROSENE_OK;
+}
+
 int32_t KEROSENE_CALL api_wanted_get(void* ctx) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4733,6 +4748,7 @@ void fillApi(Addon& a) {
     t.ped_hurt_by_player = api_ped_hurt_by_player;
     t.player_side_relation_ex = api_player_side_relation_ex;
     t.ped_forget_player = api_ped_forget_player;
+    t.freecam_pos = api_freecam_pos;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

@@ -7,12 +7,20 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 15 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 16 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`freecam_pos`** (World API fork ABI minor 16; appended after `ped_forget_player`;
+  `KEROSENE_ADDON_ABI_MINOR` is 16, existing fields and their layout untouched): `freecam_pos(ctx, &out)` gives the
+  position of the active creator / free camera so an addon can follow the view instead of the player — the Spooner
+  Mode camera (`spooner.cpp` `g_cam.pos`) while Spooner Mode is on, otherwise Detached Freecam / Ghost Observer
+  (`freecam::position`; the character's own position while its no-clip fallback is in use). Both are positions the
+  host already holds in memory: no natives; UI fiber, read-only. `OK` with `*out` = that position; `NOT_FOUND`
+  when no free camera is active (a non-error: the player is on the gameplay camera); `BAD_ARG` (null out, nothing
+  written); `NOT_ACTIVE`. `*out` is zeroed on every failure when out is not null.
 - **`ped_clear_tasks`, `player_ped`, `ped_hurt_by_player`, `player_side_relation_ex`, `ped_forget_player`** (World API fork ABI minor 15;
   appended after `ped_targets_player`; `KEROSENE_ADDON_ABI_MINOR` is 15, existing fields and their layout untouched):
   - `ped_clear_tasks(ped)`: guarded `CLEAR_PED_TASKS` (not the immediate variant) for a living ped the addon can

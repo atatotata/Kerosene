@@ -607,6 +607,7 @@ void recoverAfterReload();
 void shutdown();                  // DllMain detach: the game window's messages stop coming to us (no natives)
 bool browserShown();              // 0.12.0: the object browser is open (Spooner Mode on, the menu closed)
 bool hudHidden();                 // 0.14.1: Hide HUD is on (nothing Spooner Mode draws)
+bool position(Vector3* out);       // 1.16 (freecam_pos): the Spooner Mode camera's position, false when off
 }  // namespace spooner
 // Noclip: fly you (or the vehicle you're in) through everything; really moves you (noclip.cpp).
 namespace noclip {
