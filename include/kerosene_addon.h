@@ -1585,8 +1585,8 @@ typedef struct KeroseneApiV1 {
     /* player_ped (fork ABI 1.15, minor 15): appended after ped_clear_tasks. UI fiber only, read-only. *out is set to
      * the zero handle first; on success it receives the player's ped handle. Returns KEROSENE_OK, KEROSENE_BAD_ARG
      * (out is NULL), KEROSENE_BAD_HANDLE (no living player ped) or KEROSENE_NOT_ACTIVE. The handle is the same one
-     * ped_info, ped_targets_player and the ped_* calls accept; it is not a target you may task (ped_fight with the
-     * player's ped as target is refused). */
+     * ped_info, ped_targets_player and the ped_* calls accept; ped_fight accepts it as the
+     * target. Do not give the player's own ped orders. */
     int32_t(KEROSENE_CALL* player_ped)(void* ctx, KeroHandle* out);
 
     /* ped_hurt_by_player (fork ABI 1.15, minor 15): appended after player_ped. UI fiber only, read-only. Sets *out to
