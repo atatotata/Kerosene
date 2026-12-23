@@ -25,11 +25,11 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
     target; the addon must not.
   - `ped_hurt_by_player(ped, out)`: read-only; 1 when the game records damage on the ped from the player's ped
     (guarded `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)`, the native core's Super Punch and
-    punch-rules code already call), else 0; zero on every failure. Sticky: it does not say when the hit happened and
-    the record is never cleared by Kerosene; near misses or splash the game does not attribute to the player may
-    not count. Sticky: it does not say when the hit happened; Kerosene never clears the record, but core code does
-    clear damage records itself (the guard reclaim in Bodyguards, sandbox helpers), and dead or downed peds give
-    `BAD_HANDLE`, so a lethal hit cannot be read back. `OK`, `BAD_ARG` (null out), `BAD_HANDLE` (gone, dead, not a
+    punch-rules code already call), else 0; zero on every failure. It does not say when the hit happened; Kerosene
+    never clears the record itself, but core code (the guard reclaim in Bodyguards, sandbox helpers) and
+    `ped_forget_player` do clear damage records, and dead or downed peds give `BAD_HANDLE`, so a lethal hit cannot
+    be read back; near misses or splash the game does not attribute to the player may not count. `OK`, `BAD_ARG`
+    (null out), `BAD_HANDLE` (gone, dead, not a
     ped or the player's ped), `NOT_ACTIVE`, `ERROR` (no player ped, or the native faulted / is unavailable).
   - `player_side_relation_ex(side, side_to_player, player_to_side)`: same validation and ownership as
     `player_side_relation` (unchanged), but each direction is written separately: the side's attitude to the

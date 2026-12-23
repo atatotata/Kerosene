@@ -1588,17 +1588,19 @@ int32_t KEROSENE_CALL api_player_side_relation_ex(void* ctx, uint32_t side, int3
 
 // 1.15: core's reclaim of a guard that turned on the player (bodyguards.cpp reclaim), minus the side reset:
 // CLEAR_PED_TASKS_IMMEDIATELY, PED::_REMOVE_TARGET(ped, player), CLEAR_ENTITY_LAST_DAMAGE_ENTITY. Living, on-foot,
-// non-player ped only; refuses a ped in an unsafe state (climbing, vaulting, downed, or more than 1.5 m off the
-// ground) because an immediate task clear there is not proven safe. Resets ped_hurt_by_player to 0.
+// non-player ped only; refuses a ped in a vehicle or using one (getting in or out), and a ped in an unsafe state for
+// an immediate clear (climbing, vaulting, downed, ragdoll, in the air; bodyguards.cpp uses the same guards before
+// acting on a guard). No height rule: GET_ENTITY_HEIGHT_ABOVE_GROUND is not proven to measure the surface underfoot
+// (roofs, bridges), and inAir/isRagdoll already cover falls. Resets ped_hurt_by_player to 0.
 int32_t KEROSENE_CALL api_ped_forget_player(void* ctx, KeroHandle ped) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     const engine::Handle p = toEngineHandle(ped);
     if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     if (engine::ped::isPlayer(p)) return KEROSENE_BAD_ARG;
-    if (engine::ped::inAnyVehicle(p)) return KEROSENE_BAD_ARG;  // on foot only (clearTasks in core is immediate only on foot)
-    if (engine::ped::isClimbing(p) || engine::ped::isVaulting(p) || engine::ped::isDown(p) ||
-        engine::ped::heightAboveGround(p) > 1.5f)
+    if (engine::ped::inAnyVehicle(p) || engine::ped::vehicleUsing(p).valid()) return KEROSENE_BAD_ARG;  // on foot only
+    if (engine::ped::isClimbing(p) || engine::ped::isVaulting(p) || engine::ped::isDown(p) || engine::ped::isRagdoll(p) ||
+        engine::entity::inAir(p))
         return KEROSENE_BAD_ARG;
     const engine::Handle player = engine::world::player();
     if (!engine::entity::exists(player) || !engine::entity::isPed(player) || engine::entity::isDead(player) ||

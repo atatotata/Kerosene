@@ -220,6 +220,8 @@ int simPlayerToSide(uint32_t side);
 void simGroupRelationClear();
 static uint32_t gRelSideCleanup = 0;  // 1.15: side left related both ways for the addon-cleanup test after addons::reap
 void simVanish(uint64_t id);
+void simSetRagdoll(uint64_t ped, bool on);
+void simUsingVehicle(uint64_t ped, uint64_t veh);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
 
@@ -976,6 +978,15 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                             rc = gD->ped_forget_player(gD->context, f2);
                             CHECK(rc == KEROSENE_BAD_ARG, "ped_forget_player refuses a ped in a vehicle (rc %d)", rc);
                             simSetInVehicle(foe2, false);
+                            simSetRagdoll(foe2, true);
+                            rc = gD->ped_forget_player(gD->context, f2);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_forget_player refuses a ragdoll ped (rc %d)", rc);
+                            simSetRagdoll(foe2, false);
+                            const uint64_t car2 = simAddVehicleAt(7.f, 12.f, 100.f);
+                            simUsingVehicle(foe2, car2);
+                            rc = gD->ped_forget_player(gD->context, f2);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_forget_player refuses a ped using a vehicle (getting in or out, rc %d)", rc);
+                            simUsingVehicle(foe2, 0);
                         } else {
                             simGroupRelationClear();
                         }
