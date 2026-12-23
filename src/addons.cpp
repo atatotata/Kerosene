@@ -1354,9 +1354,6 @@ int32_t KEROSENE_CALL api_player_pos(void* ctx, KeroVec3* out) {
     return KEROSENE_OK;
 }
 
-namespace freecam { bool position(Vector3* out); }  // host camera features (core.h; addons.cpp does not include core.h)
-namespace spooner { bool position(Vector3* out); }
-
 // 1.16 (fork ABI minor 16): the creator / free camera position, for addons that follow the view instead of the player.
 // Spooner Mode camera first, then Detached Freecam / Ghost Observer (freecam::position falls back to the character's
 // own position in no-clip). Positions already in memory: no natives. KEROSENE_NOT_FOUND is not an error: no free
