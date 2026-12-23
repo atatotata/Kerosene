@@ -30,6 +30,9 @@ double g_simTime = 100.0;
 // World API 1.13 peds_near_wide test (addons_test.cpp): GET_PED_NEARBY_PEDS returns this list for the queried ped
 // instead of every ped in the world. Empty/unlisted ped: the old all-peds answer.
 std::map<uint64_t, std::vector<uint64_t>> g_simNearbyPeds;
+static std::map<uint64_t, uint64_t> g_simUsing;  // ped -> vehicle it is getting in or out of (GET_VEHICLE_PED_IS_USING override; ped_forget_player test)
+static std::map<std::pair<uint32_t, uint32_t>, int32_t> g_groupRel;  // SET_RELATIONSHIP_BETWEEN_GROUPS (from, to) -> level
+static std::set<uint64_t> g_simInVeh;                                 // peds IS_PED_IN_ANY_VEHICLE reports as sitting in a vehicle
 // When set, GET_PED_NEARBY_VEHICLES returns only this vehicle (peds_near_wide vehicle-occupant test).
 uint64_t g_simOnlyVehicle = 0;
 static std::string g_root = getenv("KEROSENE_SIM_ROOT") ? getenv("KEROSENE_SIM_ROOT") : "run/";
@@ -625,7 +628,7 @@ uint64_t* nativeCall() {
     else if (n == "_0x0AB768C90340657C") { if (!g_simRefuseSwitch && alive(E(1)) && W[E(1)].kind == 0) { g_playerPed = E(1); g_ret[0] = 1; } }
     else if (n == "IS_PED_RUNNING_MOBILE_PHONE_TASK") g_ret[0] = g_simPhone && E(0) == g_playerPed;
     else if (n == "GET_PLAYER_INDEX") g_ret[0] = 0;
-    else if (n == "GET_VEHICLE_PED_IS_USING") retEnt(E(0) == PLAYER && alive(g_playerVeh) ? g_playerVeh : 0);
+    else if (n == "GET_VEHICLE_PED_IS_USING") retEnt(E(0) == PLAYER && alive(g_playerVeh) ? g_playerVeh : (g_simUsing.count(E(0)) && alive(g_simUsing[E(0)]) ? g_simUsing[E(0)] : 0));
     else if (n == "DOES_ENTITY_EXIST") g_ret[0] = alive(E(0));
     else if (n == "IS_ENTITY_A_PED") g_ret[0] = alive(E(0)) && W[E(0)].kind == 0;
     else if (n == "IS_ENTITY_A_VEHICLE") g_ret[0] = alive(E(0)) && W[E(0)].kind == 1;
@@ -671,6 +674,9 @@ uint64_t* nativeCall() {
     else if (n == "TASK_FOLLOW_TO_OFFSET_OF_ENTITY" || n == "CLEAR_PED_TASKS" || n == "TASK_STAND_STILL") dropCombat(E(0));
     else if (n == "HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED") g_ret[0] = g_hurtBy.count(E(0)) && !g_hurtBy[E(0)].empty();
     else if (n == "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY") g_ret[0] = g_hurtBy.count(E(0)) && g_hurtBy[E(0)].count(E(2));
+    else if (n == "SET_RELATIONSHIP_BETWEEN_GROUPS") g_groupRel[{uint32_t(E(1)), uint32_t(E(2))}] = int32_t(E(0));  // (level, from, to)
+    else if (n == "IS_PED_IN_ANY_VEHICLE" && g_simInVeh.count(E(0))) g_ret[0] = 1;
+    else if (n == "ADD_RELATIONSHIP_GROUP") { uint32_t* cell = (uint32_t*)E(1); if (cell) cell[0] = 0; }  // no game hash: createSide falls back to joaat(name)
     else if (n == "CLEAR_ENTITY_LAST_DAMAGE_ENTITY") g_hurtBy.erase(E(0));
     else if (n == "IS_PED_IN_MELEE_COMBAT") g_ret[0] = g_simMelee && E(0) == g_playerPed;
     else if (n == "GET_MELEE_TARGET_FOR_PED") retEnt(g_simMelee && E(0) == g_playerPed ? g_simMeleeTarget : 0);
@@ -696,7 +702,7 @@ uint64_t* nativeCall() {
     else if (n == "SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP") { if (!E(2)) g_shield[E(0)] = uint32_t(E(3)); else g_shield.erase(E(0)); }
     else if (n == "_SET_PED_LAW_BEHAVIOUR") g_law[E(0)] = int(E(2));
     else if (n == "GET_CURRENT_TARGET_FOR_PED") retEnt(g_lawTarget.count(E(0)) ? g_lawTarget[E(0)] : g_target.count(E(0)) ? g_target[E(0)] : 0);
-    else if (n == "_REMOVE_TARGET") { if (g_lawTarget.count(E(0)) && g_lawTarget[E(0)] == E(2)) g_lawTarget.erase(E(0)); }
+    else if (n == "_REMOVE_TARGET") { if (g_lawTarget.count(E(0)) && g_lawTarget[E(0)] == E(2)) g_lawTarget.erase(E(0)); auto it = g_target.find(E(0)); if (it != g_target.end() && it->second == E(2)) g_target.erase(it); }
     else if (n == "IS_PED_FACING_PED") g_ret[0] = g_facing.count({E(0), E(2)});
     else if (n == "IS_ENTITY_IN_AIR") g_ret[0] = (E(0) == g_playerPed && g_simInAir) || (E(0) == g_playerVeh && g_simCarAir);
     else if (n == "IS_ENTITY_IN_WATER") g_ret[0] = E(0) == g_playerVeh && g_simCarWater;
@@ -5280,6 +5286,16 @@ void simCombatSet(uint64_t ped, uint64_t target, bool on) {  // IS_PED_IN_COMBAT
     else g_combat.erase({ped, target});
 }
 void simVanish(uint64_t id) { W.erase(id); g_hp.erase(id); }  // the entity is gone (peds_near_wide drop test)
+void simSetRagdoll(uint64_t ped, bool on) { if (on) g_simRagdoll.insert(ped); else g_simRagdoll.erase(ped); }
+void simUsingVehicle(uint64_t ped, uint64_t veh) { if (veh) g_simUsing[ped] = veh; else g_simUsing.erase(ped); }
+bool simInCombat(uint64_t ped, uint64_t target) { return g_combat.count({ped, target}) != 0; }  // ped_clear_tasks test
+void simHurtBy(uint64_t victim, uint64_t attacker) { g_hurtBy[victim].insert(attacker); }      // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY (ped_hurt_by_player test)
+void simHurtClear(uint64_t victim) { g_hurtBy.erase(victim); }
+void simSetInVehicle(uint64_t ped, bool on) { if (on) g_simInVeh.insert(ped); else g_simInVeh.erase(ped); }  // IS_PED_IN_ANY_VEHICLE (ped_clear_tasks test)
+int simGroupRelation(uint32_t from, uint32_t to) { auto it = g_groupRel.find({from, to}); return it == g_groupRel.end() ? -1 : it->second; }  // SET_RELATIONSHIP_BETWEEN_GROUPS
+int simSideToPlayer(uint32_t side) { return simGroupRelation(side, relOf(g_playerPed)); }   // your side's level towards the player's group
+int simPlayerToSide(uint32_t side) { return simGroupRelation(relOf(g_playerPed), side); }   // the player's group's level towards your side
+void simGroupRelationClear() { g_groupRel.clear(); }
 uint64_t simLastEntity(int kind) { uint64_t last = 0; for (auto& [id, e] : W) if (e.kind == kind && alive(id) && id > last) last = id; return last; }
 
 
@@ -5397,6 +5413,15 @@ static void fillHarness(WsHarness& h) {
 
 int main() {
     for (auto& n : kNDB) g_ndb[n.id] = &n;
+    {   // Natives the sim stubs for side relations even if the generated table does not list them.
+        static const NDB kSimExtraNdb[] = {
+            {0xD6A6DBC9C781CF9Aull, "ADD_RELATIONSHIP_GROUP", 2, "sim"},
+            {0x54C6C25D4945DBBBull, "REMOVE_RELATIONSHIP_GROUP", 1, "sim"},
+            {0xC8A5C85240DA1476ull, "SET_RELATIONSHIP_BETWEEN_GROUPS", 3, "sim"},
+            {0xC2735C01B8F8163Dull, "_REMOVE_TARGET", 2, "sim"},
+        };
+        for (auto& n : kSimExtraNdb) if (!g_ndb.count(n.id)) g_ndb[n.id] = &n;
+    }
     if (const char* phase = getenv("KEROSENE_SIM_TRAINING")) {
         Ent player;
         player.model = PLAYER_KEY;

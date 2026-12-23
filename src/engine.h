@@ -150,6 +150,7 @@ bool remove(Handle& e);                             // true when it is gone
 uint64_t model(Handle e);                           // the game's 64-bit model key
 bool damagedByAnyPed(Handle e);
 bool damagedBy(Handle victim, Handle attacker);
+bool damagedByGuarded(Handle victim, Handle attacker, int& out);  // 1 hurt by attacker, 0 not, false when unavailable or faulted (read-only)
 void clearDamage(Handle e);                         // forget who last hurt it
 void shieldFrom(Handle e, uint32_t side);           // nobody in that relationship group can hurt it
 bool setCanClimb(Handle e, bool on);                // SET_CAN_CLIMB_ON_ENTITY (fault-guarded)
@@ -202,6 +203,7 @@ int parachuteState(Handle p);                       // GET_PED_PARACHUTE_STATE; 
 // Tasks
 void clearTasks(Handle p, bool immediately);
 bool clearTasksGuarded(Handle p);                   // CLEAR_PED_TASKS, fault-guarded; false when it faults or is off
+int forgetPlayerGuarded(Handle p, Handle player);   // 0 ok; 1..3 the guarded native that failed (clear, forget, clear damage)
 void fight(Handle p, Handle target);
 bool fightGuarded(Handle p, Handle target);         // TASK_COMBAT_PED, fault-guarded; false when refused or off
 void follow(Handle p, Handle leader, Vec3 offset, float pace);  // pace: 1 walk, 2 run, 3 sprint

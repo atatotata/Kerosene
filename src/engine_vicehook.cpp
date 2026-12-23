@@ -564,6 +564,19 @@ bool remove(H& e) {
 uint64_t model(H e) { return game::modelOf(E(e)); }
 bool damagedByAnyPed(H e) { return ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED(E(e)) != FALSE; }
 bool damagedBy(H v, H a) { return ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(E(v), E(a), TRUE, FALSE) != FALSE; }
+// 1.15 ped_hurt_by_player: same read, fault-guarded and read-only (never clears the game's record). out = 0 on failure.
+bool damagedByGuarded(H v, H a, int& out) {
+    constexpr uint64_t kId = 0xEEBC537984918413ull;  // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY
+    out = 0;
+    if (!nativeUsable(kId)) return false;
+    KEROSENE_TRY {
+        out = ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(E(v), E(a), TRUE, FALSE) != FALSE ? 1 : 0;
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kId, "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY");
+        return false;
+    }
+}
 void clearDamage(H e) { ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(E(e)); }
 void shieldFrom(H e, uint32_t side) { ENTITY::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP(E(e), FALSE, side); }
 }  // namespace entity
@@ -803,6 +816,24 @@ bool clearTasksGuarded(H p) {
         nativeFaulted(kId, "CLEAR_PED_TASKS");
         return false;
     }
+}
+// 1.15 ped_forget_player: the reclaim sequence core uses for a guard that turned on the player
+// (bodyguards.cpp reclaim), minus the side reset (the addon owns its sides): CLEAR_PED_TASKS_IMMEDIATELY (on foot),
+// PED::_REMOVE_TARGET(ped, player), CLEAR_ENTITY_LAST_DAMAGE_ENTITY. Every native is fault-guarded.
+// Returns 0 when all three ran, otherwise the step that failed (1 clear, 2 forget target, 3 clear damage).
+int forgetPlayerGuarded(H p, H m) {
+    constexpr uint64_t kClear = 0x834CDF67555CB075ull;   // CLEAR_PED_TASKS_IMMEDIATELY
+    constexpr uint64_t kForget = 0xC2735C01B8F8163Dull;  // PED::_REMOVE_TARGET
+    constexpr uint64_t kDamage = 0xB23102F044E65382ull;  // CLEAR_ENTITY_LAST_DAMAGE_ENTITY
+    if (!p.valid() || !m.valid()) return 1;
+    if (!nativeUsable(kClear) || !nativeUsable(kForget) || !nativeUsable(kDamage)) return 1;
+    KEROSENE_TRY { vh::invoke<void>(kClear, E(p), FALSE, FALSE); }
+    KEROSENE_EXCEPT { nativeFaulted(kClear, "CLEAR_PED_TASKS_IMMEDIATELY"); return 1; }
+    KEROSENE_TRY { vh::invoke<void>(kForget, E(p), E(m)); }
+    KEROSENE_EXCEPT { nativeFaulted(kForget, "_REMOVE_TARGET"); return 2; }
+    KEROSENE_TRY { vh::invoke<void>(kDamage, E(p)); }
+    KEROSENE_EXCEPT { nativeFaulted(kDamage, "CLEAR_ENTITY_LAST_DAMAGE_ENTITY"); return 3; }
+    return 0;
 }
 void fight(H p, H target) { TASK::TASK_COMBAT_PED(E(p), E(target), 0, 0, 0, 0); }
 bool fightGuarded(H p, H target) {
