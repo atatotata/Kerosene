@@ -210,6 +210,14 @@ uint64_t simAddVehicleAt(float x, float y, float z);
 void simSeatDriver(uint64_t veh, uint64_t ped);
 void simOnlyVehicle(uint64_t veh);
 void simCombatSet(uint64_t ped, uint64_t target, bool on);
+// World API 1.15 test helpers (sim.cpp): combat state read, damage record, "in a vehicle", group relations.
+bool simInCombat(uint64_t ped, uint64_t target);
+void simHurtBy(uint64_t victim, uint64_t attacker);
+void simHurtClear(uint64_t victim);
+void simSetInVehicle(uint64_t ped, bool on);
+int simSideToPlayer(uint32_t side);
+int simPlayerToSide(uint32_t side);
+void simGroupRelationClear();
 void simVanish(uint64_t id);
 static char gTyped[200] = "";
 static void KEROSENE_CALL onTyped(void*, const char* v) { snprintf(gTyped, sizeof gTyped, "%s", v); }
@@ -881,6 +889,71 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                             KeroHandle gone{}; gone.a = 0xDEADBEEF00ull; gone.b = 0xBEEF;
                             out = 5; rc = gD->ped_targets_player(gD->context, gone, &out);
                             CHECK(rc == KEROSENE_BAD_HANDLE && out == 0, "a gone handle is BAD_HANDLE and *out is zeroed (rc %d, out %d)", rc, out);
+                        }
+                    {   // World API 1.15: ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex.
+                        const uint64_t me3 = simPlayerPed();
+                        const uint64_t pal = simAddPedAt(5.f, 0.f, 100.f);
+                        const uint64_t other = simAddPedAt(6.f, 0.f, 100.f);
+                        KeroHandle ph{}; ph.a = me3; ph.b = 0xBEEF;
+                        KeroHandle ah{}; ah.a = pal; ah.b = 0xBEEF;
+                        KeroHandle oh{}; oh.a = other; oh.b = 0xBEEF;
+                        KeroHandle gone{}; gone.a = 0xDEADBEEF11ull; gone.b = 0xBEEF;
+                        CHECK(KEROSENE_API_HAS(gD, ped_clear_tasks) && KEROSENE_API_HAS(gD, player_ped) && KEROSENE_API_HAS(gD, ped_hurt_by_player) && KEROSENE_API_HAS(gD, player_side_relation_ex), "the API table has the 1.15 calls (ABI 1.%u)", gD->abi_minor);
+                        if (KEROSENE_API_HAS(gD, player_ped)) {
+                            KeroHandle pp{}; pp.a = 123; pp.b = 456;
+                            int32_t rc = gD->player_ped(gD->context, &pp);
+                            CHECK(rc == KEROSENE_OK && pp.a == me3, "player_ped returns the player's ped (rc %d, handle %llX, player %llX)", rc, (unsigned long long)pp.a, (unsigned long long)me3);
+                            rc = gD->player_ped(gD->context, nullptr);
+                            CHECK(rc == KEROSENE_BAD_ARG, "player_ped with a null out is BAD_ARG (rc %d)", rc);
+                        }
+                        if (KEROSENE_API_HAS(gD, ped_clear_tasks)) {
+                            simCombatSet(other, pal, true);
+                            int32_t rc = gD->ped_clear_tasks(gD->context, oh);
+                            CHECK(rc == KEROSENE_OK && !simInCombat(other, pal), "ped_clear_tasks clears a ped's combat task (rc %d, in combat %d)", rc, simInCombat(other, pal));
+                            rc = gD->ped_clear_tasks(gD->context, ph);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_clear_tasks refuses the player's own ped (rc %d)", rc);
+                            rc = gD->ped_clear_tasks(gD->context, gone);
+                            CHECK(rc == KEROSENE_BAD_HANDLE, "ped_clear_tasks on a gone ped is BAD_HANDLE (rc %d)", rc);
+                            simCombatSet(pal, other, true);
+                            simSetInVehicle(pal, true);
+                            rc = gD->ped_clear_tasks(gD->context, ah);
+                            CHECK(rc == KEROSENE_BAD_ARG && simInCombat(pal, other), "ped_clear_tasks refuses a ped sitting in a vehicle and leaves its task alone (rc %d)", rc);
+                            simSetInVehicle(pal, false);
+                            simCombatSet(pal, other, false);
+                        }
+                        if (KEROSENE_API_HAS(gD, ped_hurt_by_player)) {
+                            simHurtClear(pal);
+                            int32_t out = -1; int32_t rc = gD->ped_hurt_by_player(gD->context, ah, &out);
+                            CHECK(rc == KEROSENE_OK && out == 0, "an untouched ped is not reported as hurt by the player (rc %d, out %d)", rc, out);
+                            simHurtBy(pal, me3);
+                            out = -1; rc = gD->ped_hurt_by_player(gD->context, ah, &out);
+                            CHECK(rc == KEROSENE_OK && out == 1, "a ped damaged by the player reports it (rc %d, out %d)", rc, out);
+                            out = 3; rc = gD->ped_hurt_by_player(gD->context, ah, nullptr);
+                            CHECK(rc == KEROSENE_BAD_ARG, "ped_hurt_by_player with a null out is BAD_ARG (rc %d)", rc);
+                            out = 6; rc = gD->ped_hurt_by_player(gD->context, gone, &out);
+                            CHECK(rc == KEROSENE_BAD_HANDLE && out == 0, "ped_hurt_by_player on a gone ped is BAD_HANDLE and *out zeroed (rc %d, out %d)", rc, out);
+                            out = 6; rc = gD->ped_hurt_by_player(gD->context, ph, &out);
+                            CHECK(rc == KEROSENE_BAD_HANDLE && out == 0, "ped_hurt_by_player on the player's ped is BAD_HANDLE and *out zeroed (rc %d, out %d)", rc, out);
+                            simHurtClear(pal);
+                        }
+                        if (KEROSENE_API_HAS(gD, player_side_relation_ex)) {
+                            simGroupRelationClear();
+                            const uint32_t side = gD->side_create(gD->context, "pwrel15");
+                            CHECK(side != 0, "side_create gives a side for the relation test (%08X)", side);
+                            if (side) {
+                                int32_t rc = gD->player_side_relation_ex(gD->context, side, KEROSENE_REL_RESPECT, KEROSENE_REL_NEUTRAL);
+                                CHECK(rc == KEROSENE_OK, "player_side_relation_ex accepts two separate levels (rc %d)", rc);
+                                CHECK(simSideToPlayer(side) == KEROSENE_REL_RESPECT && simPlayerToSide(side) == KEROSENE_REL_NEUTRAL, "the side is RESPECT towards the player while the player's group is NEUTRAL towards the side (%d, %d)", simSideToPlayer(side), simPlayerToSide(side));
+                                rc = gD->player_side_relation_ex(gD->context, side, KEROSENE_REL_COMPANION, KEROSENE_REL_NEUTRAL);
+                                CHECK(rc == KEROSENE_OK && simSideToPlayer(side) == KEROSENE_REL_COMPANION && simPlayerToSide(side) == KEROSENE_REL_NEUTRAL, "the two directions are written independently (%d, %d)", simSideToPlayer(side), simPlayerToSide(side));
+                                rc = gD->player_side_relation_ex(gD->context, side, 9, KEROSENE_REL_NEUTRAL);
+                                CHECK(rc == KEROSENE_BAD_ARG, "a bad side-to-player level is BAD_ARG (rc %d)", rc);
+                                rc = gD->player_side_relation_ex(gD->context, side, KEROSENE_REL_RESPECT, -1);
+                                CHECK(rc == KEROSENE_BAD_ARG, "a bad player-to-side level is BAD_ARG (rc %d)", rc);
+                                rc = gD->player_side_relation_ex(gD->context, 0x1234u, KEROSENE_REL_RESPECT, KEROSENE_REL_NEUTRAL);
+                                CHECK(rc == KEROSENE_BAD_ARG, "a side the addon does not own is BAD_ARG (rc %d)", rc);
+                            }
+                            simGroupRelationClear();
                         }
                     }
                 }

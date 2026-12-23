@@ -150,6 +150,7 @@ bool remove(Handle& e);                             // true when it is gone
 uint64_t model(Handle e);                           // the game's 64-bit model key
 bool damagedByAnyPed(Handle e);
 bool damagedBy(Handle victim, Handle attacker);
+bool damagedByGuarded(Handle victim, Handle attacker, int& out);  // 1 hurt by attacker, 0 not, false when unavailable or faulted (read-only)
 void clearDamage(Handle e);                         // forget who last hurt it
 void shieldFrom(Handle e, uint32_t side);           // nobody in that relationship group can hurt it
 bool setCanClimb(Handle e, bool on);                // SET_CAN_CLIMB_ON_ENTITY (fault-guarded)

@@ -7,18 +7,41 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 14 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 15 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`ped_clear_tasks`, `player_ped`, `ped_hurt_by_player`, `player_side_relation_ex`** (World API fork ABI minor 15;
+  appended after `ped_targets_player`; `KEROSENE_ADDON_ABI_MINOR` is 15, existing fields and their layout untouched):
+  - `ped_clear_tasks(ped)`: guarded `CLEAR_PED_TASKS` (not the immediate variant) for a living ped the addon can
+    task, so a combat task left on a fighter can be dropped without touching relationship groups. Refuses the
+    player's own ped and any ped sitting in a vehicle (`KEROSENE_BAD_ARG`), so it cannot empty a vehicle; `OK`,
+    `BAD_HANDLE` (gone, dead, not a ped), `NOT_ACTIVE`, `ERROR` (native faulted or unavailable).
+  - `player_ped(out)`: the player's ped handle (`*out` zeroed first). The table had no player-ped accessor before
+    (only `player_pos`). `OK`, `BAD_ARG` (null out), `BAD_HANDLE` (no living player ped), `NOT_ACTIVE`. `ped_fight`
+    still accepts any taskable target and refuses only dying/gone ones, so an addon can task the player's ped as a
+    target; the addon must not.
+  - `ped_hurt_by_player(ped, out)`: read-only; 1 when the game records damage on the ped from the player's ped
+    (guarded `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)`, the native core's Super Punch and
+    punch-rules code already call), else 0; zero on every failure. Sticky: it does not say when the hit happened and
+    the record is never cleared by Kerosene; near misses or splash the game does not attribute to the player may
+    not count. `OK`, `BAD_ARG` (null out), `BAD_HANDLE` (gone, dead, not a ped or the player's ped), `NOT_ACTIVE`,
+    `ERROR` (no player ped, or the native faulted / is unavailable).
+  - `player_side_relation_ex(side, side_to_player, player_to_side)`: same validation and ownership as
+    `player_side_relation` (unchanged), but each direction is written separately: the side's attitude to the
+    player's relationship group and the player's group's attitude to the side. `OK` when both writes succeed,
+    `ERROR` when either fails (`BAD_ARG` for a bad level, an unowned side or the player's own group). Writing the
+    player's side `NEUTRAL` while the side stays `RESPECT`/`COMPANION` keeps the sides friendly towards the player
+    without the player's group treating them as friendly targets (the game's friendly-target / crosshair checks
+    read the player's own attitude).
 - **`ped_targets_player`** (World API fork ABI minor 14; appended after `peds_near_wide`): `ped_targets_player(ped,
   out)` sets `*out` to 1 when the ped is in combat with the player's ped and 0 otherwise (UI fiber, read-only), using
   the guarded `IS_PED_IN_COMBAT(ped, playerPed)` route core already uses (Bodyguards defence, `ped_info` IN_COMBAT);
   `GET_CURRENT_TARGET_FOR_PED` is never called. Returns `KEROSENE_OK`, `KEROSENE_BAD_ARG` (null out),
   `KEROSENE_BAD_HANDLE` (gone, dead or not a ped), `KEROSENE_NOT_ACTIVE`, `KEROSENE_ERROR` (no player ped); `*out` is
-  zero on every failure. `KEROSENE_ADDON_ABI_MINOR` is 14; existing fields and their layout are untouched.
+  zero on every failure. `KEROSENE_ADDON_ABI_MINOR` is 14 (15 from the next round); existing fields are untouched.
 - **`peds_near_wide`** (World API fork ABI minor 13; appended after `spawn_boat_crew_model`): a wider
   `peds_near(pos, radius, out, cap)` with the same arguments, UI-fiber rule and output rules (an all-zero `pos`
   means the player, entries within `radius` of `pos`, nearest first, at most `cap`). `peds_near` only reads the

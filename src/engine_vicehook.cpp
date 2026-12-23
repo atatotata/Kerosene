@@ -564,6 +564,19 @@ bool remove(H& e) {
 uint64_t model(H e) { return game::modelOf(E(e)); }
 bool damagedByAnyPed(H e) { return ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED(E(e)) != FALSE; }
 bool damagedBy(H v, H a) { return ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(E(v), E(a), TRUE, FALSE) != FALSE; }
+// 1.15 ped_hurt_by_player: same read, fault-guarded and read-only (never clears the game's record). out = 0 on failure.
+bool damagedByGuarded(H v, H a, int& out) {
+    constexpr uint64_t kId = 0xEEBC537984918413ull;  // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY
+    out = 0;
+    if (!nativeUsable(kId)) return false;
+    KEROSENE_TRY {
+        out = ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(E(v), E(a), TRUE, FALSE) != FALSE ? 1 : 0;
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kId, "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY");
+        return false;
+    }
+}
 void clearDamage(H e) { ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY(E(e)); }
 void shieldFrom(H e, uint32_t side) { ENTITY::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP(E(e), FALSE, side); }
 }  // namespace entity
