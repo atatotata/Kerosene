@@ -42,8 +42,8 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   - `ped_forget_player(ped)`: core's reclaim sequence for a guard that turned on the player (`bodyguards.cpp`
     reclaim) without the side reset: guarded `CLEAR_PED_TASKS_IMMEDIATELY`, guarded `PED::_REMOVE_TARGET(ped, player)`
     and guarded `CLEAR_ENTITY_LAST_DAMAGE_ENTITY(ped)`. Living, non-player, on-foot ped only; `BAD_ARG` for the
-    player's ped, a ped in a vehicle, or an unsafe immediate clear (climbing, vaulting, downed, more than 1.5 m above
-    ground); `BAD_HANDLE` gone/dead/not a ped; `ERROR` no living player ped or a native fault. An order may follow in
+    player's ped, a ped in a vehicle or getting in or out of one, or an unsafe immediate clear
+    (climbing, vaulting, downed, ragdolling or in the air); `BAD_HANDLE` gone/dead/not a ped; `ERROR` no living player ped or a native fault. An order may follow in
     the same tick; `ped_hurt_by_player` reads 0 afterwards.
 - **`ped_targets_player`** (World API fork ABI minor 14; appended after `peds_near_wide`): `ped_targets_player(ped,
   out)` sets `*out` to 1 when the ped is in combat with the player's ped and 0 otherwise (UI fiber, read-only), using
