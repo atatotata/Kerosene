@@ -1402,6 +1402,35 @@ int32_t KEROSENE_CALL api_wanted_state_get(void* ctx, KeroWantedStateV1* out) {
     return KEROSENE_OK;
 }
 
+// 1.18 (fork ABI minor 18): the police search area read from the police heat records (expected to match the search
+// circle, unverified in game). UI fiber only; read-only; keeps the same record watch as wanted_state_get.
+int32_t KEROSENE_CALL api_heat_area_get(void* ctx, KeroHeatAreaV1* out) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    if (!out || (out->size && out->size < sizeof(KeroHeatAreaV1))) return KEROSENE_BAD_ARG;
+    KeroHeatAreaV1 r{};
+    r.size = sizeof(KeroHeatAreaV1);
+    uint32_t hf = 0;
+    heat::wantedHeat(engine::world::wantedLevel(), engine::world::wantedScore(), &hf);
+    const heat::Area ar = heat::heatArea();
+    r.tier = ar.tier;
+    r.records = ar.records;
+    r.valid_records = ar.validRecords;
+    r.flags = ((ar.looking || (hf & heat::kHeatLooking)) ? uint32_t(KEROSENE_HEAT_AREA_LOOKING) : 0u) |
+              ((ar.unsupported || (hf & heat::kHeatUnsupported)) ? uint32_t(KEROSENE_HEAT_AREA_UNSUPPORTED) : 0u);
+    if (ar.valid) {
+        r.centre.x = ar.x;
+        r.centre.y = ar.y;
+        r.centre.z = ar.z;
+        r.radius = ar.radius;
+        r.player_inside = ar.inside ? 1 : 0;
+        r.player_distance = ar.distance;
+    }
+    *out = r;
+    if (ar.unsupported) return KEROSENE_UNSUPPORTED;
+    return ar.valid ? KEROSENE_OK : KEROSENE_NOT_FOUND;
+}
+
 uint32_t KEROSENE_CALL api_peds_near(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap) {
     Addon* a = byContext(ctx);
     if (!a) return 0;
@@ -1658,6 +1687,24 @@ int32_t KEROSENE_CALL api_ped_go_to(void* ctx, KeroHandle ped, KeroVec3 at, floa
     if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
     if (!(speed > 0.f)) return KEROSENE_BAD_ARG;
     return engine::ped::goToCoord(p, toVec(at), speed) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
+int32_t KEROSENE_CALL api_ped_vehicle_combat(void* ctx, KeroHandle ped, int32_t on) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::ped::isPlayer(p)) return KEROSENE_BAD_ARG;
+    using F = engine::combat::Flag;
+    std::vector<F> onFlags, offFlags;
+    if (on != 0) {
+        onFlags = {F::DoDrivebys, F::UseVehicle};
+        offFlags = {F::LeaveVehicles};
+    } else {
+        onFlags = {F::LeaveVehicles};
+        offFlags = {F::DoDrivebys, F::UseVehicle};
+    }
+    return engine::combat::attributes(p, onFlags, offFlags) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
 int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t preset) {
@@ -4749,6 +4796,8 @@ void fillApi(Addon& a) {
     t.player_side_relation_ex = api_player_side_relation_ex;
     t.ped_forget_player = api_ped_forget_player;
     t.freecam_pos = api_freecam_pos;
+    t.ped_vehicle_combat = api_ped_vehicle_combat;
+    t.heat_area_get = api_heat_area_get;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
