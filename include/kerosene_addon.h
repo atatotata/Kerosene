@@ -240,30 +240,6 @@ typedef struct KeroWantedStateV1 {
     uint32_t flags;
 } KeroWantedStateV1;
 
-/* Flags for KeroHeatAreaV1.flags and heat_area_get (fork ABI 1.18, minor 18).
- * KEROSENE_HEAT_AREA_LOOKING: no area is known yet; the police-record look is under way or comes next.
- * KEROSENE_HEAT_AREA_UNSUPPORTED: heat is not available on this game build (heat_area_get returns KEROSENE_UNSUPPORTED). */
-enum {
-    KEROSENE_HEAT_AREA_LOOKING = 1,
-    KEROSENE_HEAT_AREA_UNSUPPORTED = 2
-};
-/* What the police (heat) records currently say about the police search area (fork ABI 1.18, minor 18). This is read
- * from fields of the game's heat records that no game observation has confirmed yet: the centre is read from
- * record+0x100 (x, y, z; the notes' copy+0xD0) and the radius from record+0x110 (copy+0xE0). It is EXPECTED TO MATCH
- * THE SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME; treat it as a hypothesis. The z value is range-checked but
- * its meaning is not evidenced and it is not used for the inside test (2D distance only). */
-typedef struct KeroHeatAreaV1 {
-    uint32_t size;            /* sizeof(KeroHeatAreaV1); in: 0 or at least the struct size */
-    KeroVec3 centre;          /* x, y from record+0x100; z from record+0x108 (checked finite/in range, unused) */
-    float radius;             /* metres, record+0x110; plausible range 20..2000 */
-    int32_t tier;             /* heat tier 1..6 of the chosen record; 0 when no area is known */
-    int32_t records;          /* police records known now; valid_records = those holding a plausible area */
-    int32_t valid_records;
-    int32_t player_inside;    /* 1 when the player is within radius of the centre, 2D distance; else 0 */
-    float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
-    uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
-} KeroHeatAreaV1;
-
 /* (ABI 1.3) KEROSENE_EVENT_NAMED: every string is UTF-8, NUL-terminated, valid only during the callback (copy what you
  * keep). json_get reads values out of the JSON. */
 typedef struct KeroNamedEventV1 {
@@ -814,6 +790,30 @@ typedef struct KeroBodyModelInfoV1 {
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
 /* Pass api->context as the first argument of every call. Callbacks run on the UI fiber and must not wait. */
+/* Flags for KeroHeatAreaV1.flags and heat_area_get (fork ABI 1.18, minor 18).
+ * KEROSENE_HEAT_AREA_LOOKING: no area is known yet; the police-record look is under way or comes next.
+ * KEROSENE_HEAT_AREA_UNSUPPORTED: heat is not available on this game build (heat_area_get returns KEROSENE_UNSUPPORTED). */
+enum {
+    KEROSENE_HEAT_AREA_LOOKING = 1,
+    KEROSENE_HEAT_AREA_UNSUPPORTED = 2
+};
+/* What the police (heat) records currently say about the police search area (fork ABI 1.18, minor 18). This is read
+ * from fields of the game's heat records that no game observation has confirmed yet: the centre is read from
+ * record+0x100 (x, y, z; the notes' copy+0xD0) and the radius from record+0x110 (copy+0xE0). It is EXPECTED TO MATCH
+ * THE SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME; treat it as a hypothesis. The z value is range-checked but
+ * its meaning is not evidenced and it is not used for the inside test (2D distance only). */
+typedef struct KeroHeatAreaV1 {
+    uint32_t size;            /* sizeof(KeroHeatAreaV1); in: 0 or at least the struct size */
+    KeroVec3 centre;          /* x, y from record+0x100; z from record+0x108 (checked finite/in range, unused) */
+    float radius;             /* metres, record+0x110; plausible range 20..2000 */
+    int32_t tier;             /* heat tier 1..6 of the chosen record; 0 when no area is known */
+    int32_t records;          /* police records known now; valid_records = those holding a plausible area */
+    int32_t valid_records;
+    int32_t player_inside;    /* 1 when the player is within radius of the centre, 2D distance; else 0 */
+    float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
+    uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
+} KeroHeatAreaV1;
+
 typedef struct KeroseneApiV1 {
     uint32_t size;
     uint32_t abi_major;
