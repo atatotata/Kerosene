@@ -1501,8 +1501,7 @@ bool createPed(uint64_t key, Vec3 at, float heading, H* out) {
 
 // ---- combat ----------------------------------------------------------------------------------
 namespace combat {
-void apply(H h, const Style& s) {
-    const builds::BuildData& t = table();
+void apply(H h, const Style& s) {    const builds::BuildData& t = table();
     const Entity p = E(h);
     if (int v = t.ability[int(s.ability)]; v >= 0) PED::SET_PED_COMBAT_ABILITY(p, v);
     if (int v = t.movement[int(s.movement)]; v >= 0) PED::SET_PED_COMBAT_MOVEMENT(p, v);
@@ -1514,6 +1513,22 @@ void apply(H h, const Style& s) {
         if (int id = t.flag[int(f)]; id >= 0) PED::SET_PED_COMBAT_ATTRIBUTES(p, id, FALSE);
     for (const auto& fv : s.floats)
         if (int id = t.fl[int(fv.first)]; id >= 0) PED::SET_COMBAT_FLOAT(p, id, fv.second);
+}
+bool attributes(H h, const std::vector<Flag>& on, const std::vector<Flag>& off) {
+    // 1.17 (ped_vehicle_combat): only the named combat-attribute flags, through this build's own ids; nothing else
+    // in the ped's combat style is touched. Fault-guarded as a whole: a fault leaves the remaining flags unwritten.
+    constexpr uint64_t kAttribute = 0xF86A1FE660886B8Cull;  // SET_PED_COMBAT_ATTRIBUTES
+    if (!nativeUsable(kAttribute)) return false;
+    const builds::BuildData& t = table();
+    KEROSENE_TRY {
+        for (Flag f : on) { const int id = t.flag[int(f)]; if (id >= 0) vh::invoke<void>(kAttribute, E(h), id, TRUE); }
+        for (Flag f : off) { const int id = t.flag[int(f)]; if (id >= 0) vh::invoke<void>(kAttribute, E(h), id, FALSE); }
+        return true;
+    }
+    KEROSENE_EXCEPT {
+        nativeFaulted(kAttribute, "SET_PED_COMBAT_ATTRIBUTES");
+        return false;
+    }
 }
 int flag(H p, Flag f) {
     const int id = table().flag[int(f)];

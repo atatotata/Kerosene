@@ -5286,6 +5286,7 @@ void simCombatSet(uint64_t ped, uint64_t target, bool on) {  // IS_PED_IN_COMBAT
     else g_combat.erase({ped, target});
 }
 void simVanish(uint64_t id) { W.erase(id); g_hp.erase(id); }  // the entity is gone (peds_near_wide drop test)
+int simCombatAttr(uint64_t ped, int id) { int v = -1; for (auto& k : g_calls) if (k.name == "SET_PED_COMBAT_ATTRIBUTES" && k.cells[0] == ped && int(k.cells[2]) == id) v = int(k.cells[3]); return v; }  // last value written (ped_vehicle_combat test)
 void simSetRagdoll(uint64_t ped, bool on) { if (on) g_simRagdoll.insert(ped); else g_simRagdoll.erase(ped); }
 void simUsingVehicle(uint64_t ped, uint64_t veh) { if (veh) g_simUsing[ped] = veh; else g_simUsing.erase(ped); }
 bool simInCombat(uint64_t ped, uint64_t target) { return g_combat.count({ped, target}) != 0; }  // ped_clear_tasks test
