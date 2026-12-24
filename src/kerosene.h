@@ -385,6 +385,15 @@ void tick(double now);
 // job only stamps the watch and gets the last answer the UI fiber published (tick, every frame).
 const uint32_t kHeatLooking = 1u, kHeatUnsupported = 2u;
 int wantedHeat(int wanted, int score, uint32_t* flags);
+// World API heat_area_get (fork ABI 1.18): the police search area read from the police records known now.
+// UI fiber only (reads the records the tick keeps). HYPOTHESIS, unverified in game: centre = record+0x100 (x, y, z),
+// radius = record+0x110; expected to match the search circle the minimap draws. Flags mirror wantedHeat's.
+struct Area {
+    bool valid = false, unsupported = false, looking = false, inside = false;
+    float x = 0.f, y = 0.f, z = 0.f, radius = 0.f, distance = 0.f;
+    int tier = 0, records = 0, validRecords = 0, differ = 0;
+};
+Area heatArea();
 #if !(defined(_WIN32) && defined(_MSC_VER))
 void setTestMemory(const void* p, size_t n);  // simulator only: the memory the search goes through
 #endif

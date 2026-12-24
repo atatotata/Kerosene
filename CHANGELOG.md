@@ -7,12 +7,30 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 17 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 18 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`heat_area_get`** (World API fork ABI minor 18; appended after `ped_vehicle_combat`; `KEROSENE_ADDON_ABI_MINOR` is
+  18, existing fields and their layout untouched): `heat_area_get(ctx, &out)` returns the police search area from the
+  heat records the `wanted_state_get` watch already knows (no new scan, no writes, no memory search; the records are
+  re-checked with the same record test and read with the existing fault-guarded `peek`). `KeroHeatAreaV1` holds
+  `centre`, `radius`, `tier`, `records`, `valid_records`, `player_inside` (2D distance to the centre), `player_distance`
+  and `flags`. **The centre (record+0x100 x, y, z) and radius (record+0x110) are a hypothesis from one heat in
+  research/heat/NOTES.md: expected to match the search circle the minimap draws, unverified in game**; z is only
+  range-checked and not used for the inside test. Records with non-finite values, out-of-world coordinates, a centre at
+  (0,0) or a radius outside 20..2000 m are ignored; with several usable records the one containing the player wins,
+  else the nearest centre. Returns `OK`; `NOT_FOUND` when no usable area is known (`KEROSENE_HEAT_AREA_LOOKING` while a
+  look is under way); `UNSUPPORTED` off game build 1.0.2.1; `BAD_ARG` (null out or too-small size, nothing written);
+  `NOT_ACTIVE`. UI fiber only. One log report (a changed one at most every 2 s, an unchanged one every 10 s) shows the
+  chosen area (x/y/z, radius, tier, player distance, inside yes/no) and the raw values of the first 4 validated
+  records, used or rejected, with each field's reject reason (`unreadable` when the guarded read fails, plus
+  non-finite / out of world bounds / centre at (0,0) / radius outside 20..2000) so wrong offsets and disagreeing
+  records appear in the log; when every record is rejected it also dumps the first record's bytes 0xE0..0x12F as
+  32-bit hex words with their float value (one word per guarded read, once per distinct record per session, at most
+  4 records), to find the real offsets from one game log and compare against the minimap.
 - **`ped_vehicle_combat`** (World API fork ABI minor 17; appended after `freecam_pos`; `KEROSENE_ADDON_ABI_MINOR` is
   17, existing fields and their layout untouched): `ped_vehicle_combat(ctx, ped, on)` sets the game's combat
   attributes behind firing from a vehicle on a living ped that is not the player's own: `on != 0` turns `DoDrivebys`
