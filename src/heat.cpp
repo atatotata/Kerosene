@@ -506,6 +506,16 @@ std::string areaNum(float f) {  // safe for non-finite or huge values
     else std::snprintf(b, sizeof b, "%.5g", double(f));
     return b;
 }
+void logLines(const char* prefix, const std::string& text) {  // one log call per line: util::log cuts at 1024 characters
+    size_t from = 0;
+    while (from <= text.size()) {
+        const size_t nl = text.find('\n', from);
+        const size_t to = nl == std::string::npos ? text.size() : nl;
+        if (to > from) util::log("%s %s", prefix, text.substr(from, to - from).c_str());
+        prefix = "heat: area";
+        from = to + 1;
+    }
+}
 AreaProbe areaProbe(uintptr_t rec, uint32_t tierRaw, const Vector3& pp, bool havePlayer) {
     constexpr float kAreaRadiusMin = 20.f, kAreaRadiusMax = 2000.f, kAreaXYMax = 20000.f, kAreaZMax = 5000.f;
     const size_t kOff[4] = {0x100, 0x104, 0x108, 0x110};
@@ -615,7 +625,7 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
             dumped.insert(firstAt);
             char head[160];
             std::snprintf(head, sizeof head, "\n  raw words of the first record, bytes 0xE0..0x12F (hypothesis offsets +0x100 x/y/z and +0x110 radius):");
-            msg += head;
+            std::string dump = head;
             for (int w = 0; w < 20; ++w) {
                 const size_t off = 0xE0 + size_t(w) * 4;
                 uint32_t bits = 0;
@@ -627,8 +637,9 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
                 } else {
                     std::snprintf(wb, sizeof wb, "\n    +0x%02X: unreadable", unsigned(off));
                 }
-                msg += wb;
+                dump += wb;
             }
+            logLines("heat: area", dump);  // once per record, so never behind the rate limit below
         }
     }
     // Rate limit: a changed report at most every 2 s, an unchanged one every 10 s.
@@ -638,8 +649,8 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
     if (now - g_logAt >= (changed ? 2.0 : 10.0)) {
         g_logSig = msg;
         g_logAt = now;
-        util::log("heat: area (hypothesis: record+0x100 x,y,z and record+0x110 radius; expected to match the search circle, "
-                  "unverified in game): %s", msg.c_str());
+        logLines("heat: area (hypothesis: record+0x100 x,y,z and record+0x110 radius; expected to match the search circle, "
+                 "unverified in game):", msg);
     }
     return a;
 }
