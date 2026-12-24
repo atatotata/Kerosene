@@ -22,11 +22,14 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   research/heat/NOTES.md: expected to match the search circle the minimap draws, unverified in game**; z is only
   range-checked and not used for the inside test. Records with non-finite values, out-of-world coordinates, a centre at
   (0,0) or a radius outside 20..2000 m are ignored; with several usable records the one containing the player wins,
-  else the nearest centre. Returns `OK`; `NOT_FOUND` when no usable area is known (`KEROSENE_HEAT_AREA_LOOKING` while a
-  look is under way); `UNSUPPORTED` off game build 1.0.2.1; `BAD_ARG` (null out or too-small size, nothing written);
-  `NOT_ACTIVE`. UI fiber only. One log report (a changed one at most every 2 s, an unchanged one every 10 s) shows the
-  chosen area (x/y/z, radius, tier, player distance, inside yes/no) and the raw values of the first 4 validated
-  records, used or rejected, with each field's reject reason (`unreadable` when the guarded read fails, plus
+  else the nearest centre. Returns `OK`; `NOT_FOUND` when no usable area is known (`records` and `valid_records` are still
+  filled; `KEROSENE_HEAT_AREA_LOOKING` while a look is running or will start); `UNSUPPORTED` off game build 1.0.2.1;
+  `BAD_ARG` (null out or too-small size, nothing written);
+  `NOT_ACTIVE`. UI fiber only. One log report (a changed one at most every 2 s, judged without the player's distance
+  so a moving player does not force a log; an unchanged one every 10 s) shows the chosen area and how many usable
+  records disagree; the log shows the chosen area (x/y/z, radius, tier, player distance, inside yes/no) and the raw
+  values of the first 4 validated records, used or rejected, with each field's reject reason (`unreadable` when the
+  guarded read fails, plus
   non-finite / out of world bounds / centre at (0,0) / radius outside 20..2000) so wrong offsets and disagreeing
   records appear in the log; when every record is rejected it also dumps the first record's bytes 0xE0..0x12F as
   32-bit hex words with their float value (one word per guarded read, once per distinct record per session, at most

@@ -542,7 +542,7 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
     }
     const double now = util::now();
     const bool watched = now - g_wantAt.load() < kWantWatch;
-    a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
+    a.looking = busy() || (g_recs.empty() && watched && (g_wantPositive || now < g_wantPositiveUntil));  // 0.1.18: only when a look runs or will start under the wanted/score rules (as wantedTick)
     a.records = int(g_recs.size());
     if (g_recs.empty()) return a;
     // HYPOTHESIS (research/heat/NOTES.md, one heat only): the record is copy-0x30, so the notes' copy+0xD0 x, y and
@@ -576,7 +576,7 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
         }
         if (nlines < 4) { lines[nlines].at = r.at; lines[nlines].pr = pr; lines[nlines].used = false; ++nlines; }
     }
-    std::string msg;
+    std::string msg, sig;  // sig: the change check, WITHOUT the player distance (a moving player must not force a log every 2 s)
     if (have) {
         a.valid = true; a.inside = bestContains; a.x = bx; a.y = by; a.z = bz; a.radius = br; a.tier = btier;
         a.distance = std::sqrt(bestD2);
@@ -594,10 +594,23 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
                       areaNum(bx).c_str(), areaNum(by).c_str(), areaNum(bz).c_str(), areaNum(br).c_str(), btier,
                       double(a.distance), bestContains ? "inside" : "outside", a.records, validated, a.validRecords);
         msg = sum;
+        if (differ > 0) {
+            char df[96];
+            std::snprintf(df, sizeof df, "; %d usable record(s) disagree", differ);
+            msg += df;
+        }
+        char sg[320];
+        std::snprintf(sg, sizeof sg, "have|%d|%d|%d|%d|%.0f,%.0f,%.0f,%.0f|t%d",
+                      a.records, validated, a.validRecords, bestContains ? 1 : 0,
+                      double(bx), double(by), double(bz), double(br), btier);
+        sig = sg;
     } else {
         char sum[160];
         std::snprintf(sum, sizeof sum, "no usable area; %d record(s) known, %d read now, %d usable", a.records, validated, a.validRecords);
         msg = sum;
+        char sg[96];
+        std::snprintf(sg, sizeof sg, "none|%d|%d|%d", a.records, validated, a.validRecords);
+        sig = sg;
     }
     // Raw values of each validated record (first 4), used or rejected, so wrong offsets and disagreeing records show.
     for (int i = 0; i < nlines; ++i) {
@@ -611,6 +624,13 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
                       i + 1, reinterpret_cast<void*>(lines[i].at), sx.c_str(), sy.c_str(), sz.c_str(), sr.c_str(),
                       pr.tier, areaRejectText(pr.reject), lines[i].used ? " (chosen)" : "");
         msg += ln;
+        // Change signature part for this record: raw values rounded to 1 m, reject code, used flag, unreadable flags, tier.
+        char sgl[160];
+        std::snprintf(sgl, sizeof sgl, "|%d:%.0f,%.0f,%.0f,%.0f;r%d;u%d;t%d;o%d%d%d%d",
+                      i + 1, pr.ok[0] ? double(pr.v[0]) : 0.0, pr.ok[1] ? double(pr.v[1]) : 0.0,
+                      pr.ok[2] ? double(pr.v[2]) : 0.0, pr.ok[3] ? double(pr.v[3]) : 0.0,
+                      pr.reject, lines[i].used ? 1 : 0, pr.tier, pr.ok[0] ? 1 : 0, pr.ok[1] ? 1 : 0, pr.ok[2] ? 1 : 0, pr.ok[3] ? 1 : 0);
+        sig += sgl;
     }
     if (validated > nlines) {
         char more[96];
@@ -642,12 +662,12 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
             logLines("heat: area", dump);  // once per record, so never behind the rate limit below
         }
     }
-    // Rate limit: a changed report at most every 2 s, an unchanged one every 10 s.
+    // Rate limit: a changed report (signature without the player distance) at most every 2 s, an unchanged one every 10 s.
     static double g_logAt = -1e9;
     static std::string g_logSig;
-    const bool changed = msg != g_logSig;
+    const bool changed = sig != g_logSig;
     if (now - g_logAt >= (changed ? 2.0 : 10.0)) {
-        g_logSig = msg;
+        g_logSig = sig;
         g_logAt = now;
         logLines("heat: area (hypothesis: record+0x100 x,y,z and record+0x110 radius; expected to match the search circle, "
                  "unverified in game):", msg);
