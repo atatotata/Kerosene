@@ -491,7 +491,6 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
     a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
     a.records = int(g_recs.size());
     if (g_recs.empty()) return a;
-namespace {
 // 1.18 (heat_area_get) helpers. Offsets are a hypothesis (see the comment in heatArea); every read is fault-guarded.
 struct AreaProbe {
     bool ok[4] = {};        // x (+0x100), y (+0x104), z (+0x108), radius (+0x110), each read on its own
@@ -535,7 +534,6 @@ AreaProbe areaProbe(uintptr_t rec, uint32_t tierRaw, const Vector3& pp, bool hav
     pr.contains = havePlayer && pr.d2 <= r * r;
     return pr;
 }
-}  // namespace
 
 Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
     Area a;
