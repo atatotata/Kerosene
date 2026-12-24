@@ -10,8 +10,9 @@
 //                                   items, worn), then the records matching ITEM (hash with or without 0x, or a catalog
 //                                   name), or with no ITEM: totals, the first 15 records, the items with more than one
 //                                   record, and the native counts for the first 3 distinct items. Writes see_wardrobe.csv.
-//   see wardrobe watch on [SECONDS] read-only watcher (default 1.0 s, clamped 0.2..10), polls every interval and logs
-//   see wardrobe watch off         only changes with a timestamp: added, removed, worn 0->1 / 1->0, qty X->Y, slot
+//   see wardrobe watch on [SECONDS] read-only watcher (default 1.0 s, clamped 0.2..10), reads the records every
+//   see wardrobe watch off         interval (one walk in flight, next walk due one interval after it completed) and logs
+//                                   only changes with a timestamp: added, removed, worn 0->1 / 1->0, qty X->Y, slot
 //                                   changed (and item changed); summary on watch off / stop.
 //   see wardrobe remove ITEM yes    EXPERIMENTAL: remove ONE owned record of ITEM through the game's own removal code.
 //                                   Needs the literal third argument yes. Refuses unless the player is alive/ready, no
@@ -27,8 +28,21 @@
 // children, 256 per character node and 8192 per wardrobe). Record: +0x00 GUID (16 bytes), +0x10 item, +0x14 parent
 // GUID, +0x24 slot, +0x28 worn byte, +0x30 quantity (u32), +0x38 child count. The character is picked as wardrobe.cpp
 // does: VI_GET_PERSCHAR_CHARACTER_HASH (0xD058819F Lucia, else Jason), with the body item (0x28B9713F male /
-// 0xF31883A7 female) as backup. The work runs in tick() on the UI fiber, only when a command has asked for it (dump
-// pending, watch timer due, remove pending or verify timer due); nothing runs by itself and there are no waits anywhere.
+// 0xF31883A7 female) as backup.
+//
+// The traversal is incremental: one small state machine (Walk), one walk in flight at a time. It resolves the ped,
+// inventory id, character hash and wardrobe GUID roots, then walks root children -> character nodes -> wardrobe nodes
+// -> record children, spending at most kPollBudget (112, adjustable) guarded native reads per tick() frame on the UI
+// fiber and keeping its place between frames. A 2,750-record wardrobe therefore takes ~25+ frames (about 1 s at
+// 30 fps) instead of one 60+ ms frame; nothing ever runs a full walk inside one frame. When a walk completes it
+// yields the same Snap as before and the owner (dump, watch poll, remove pre-read, remove verify) goes on exactly as
+// a synchronous snapshot used to. The player-ready check is at the start of the walk and the ped handle is recorded
+// there: a walk whose ped changed or is gone mid-walk aborts (logged) with a failed snapshot. Watch schedules its next
+// walk one interval after the previous walk COMPLETED (a slow walk never piles up); a dump, remove or verify asked
+// for while another walk is in flight waits for that walk to finish first (dump / remove background reads; a remove
+// stays Pending until its walk is done, and the verify read starts only after kVerifyDelay). The work runs in tick()
+// on the UI fiber, only when a command has asked for it (dump pending, watch timer due, remove pending or verify
+// timer due); nothing runs by itself and there are no waits anywhere.
 //
 // The removal (static RE on build 1.0.2.1, from another lane; research/weapons/NOTES.md): the game's
 // _REMOVE_WEAPON_FROM_PED_BY_GUID native (0x6E7EEB7AAE3C48EA) is a thin wrapper over the generic internal removal
@@ -82,6 +96,7 @@ constexpr int kClimbMax = 8;              // wardrobe.cpp load(): the climb from
 constexpr uint32_t kMaxRootKids = 64;     // wardrobe.cpp load(): root children looked at
 constexpr uint32_t kMaxCharKids = 256;    // wardrobe.cpp load(): character node children looked at
 constexpr uint32_t kMaxWardrobeKids = 8192;  // wardrobe.cpp load(): wardrobe records looked at
+constexpr int kPollBudget = 112;  // one incremental walk: guarded native reads spent per tick() frame (adjustable)
 constexpr size_t kDumpFirstRecords = 15;  // dump with no filter: records listed in full
 constexpr int kDumpCountItems = 3;        // dump with no filter: distinct items that get native count queries
 constexpr size_t kMaxLogMatches = 256;    // dump with a filter: matching records listed in the log
@@ -255,7 +270,7 @@ std::string countsText(const Counts& c, uint32_t slot) {
                      optInt(c.countTrue).c_str(), slot, g.c_str());
 }
 
-// ---- the snapshot: the load() traversal of wardrobe.cpp, guarded ----
+// ---- the snapshot: the load() traversal of wardrobe.cpp, guarded, spread over frames as one incremental walk ----
 struct Snap {
     bool ok = false;
     bool faulted = false;
@@ -271,139 +286,287 @@ struct Snap {
     std::vector<Rec> recs;
 };
 
-bool snapshot(Snap* out) {
-    *out = Snap{};
-    const Ped me = game::me();
-    out->ped = me;
-    if (!game::exists(me)) {
-        out->why = "the player ped doesn't exist";
-        return false;
-    }
-    int inv = -1;
-    if (!see::call(kGetInventoryId, "_INVENTORY_GET_INVENTORY_ID_FROM_PED", &inv, me)) {
-        out->faulted = true;
-        out->why = "_INVENTORY_GET_INVENTORY_ID_FROM_PED is unavailable or faulted";
-        return false;
-    }
-    out->inv = inv;
-    if (inv == 0 || inv == -1) {
-        out->why = util::fmt("no story-character inventory (inventory id %d): the ped you are isn't Jason or Lucia?", inv);
-        return false;
-    }
-    int ch = 0;
-    if (see::call(kCharHash, "VI_GET_PERSCHAR_CHARACTER_HASH", &ch, me)) out->charHash = uint32_t(ch);
-    // A hash that didn't answer only costs the label: the body item below still tells Jason from Lucia.
-    alignas(16) uint64_t zero[4] = {}, g[4] = {};
-    BOOL ok = FALSE;
-    if (!see::call(kGuidFromItem, "INVENTORY_GET_GUID_FROM_ITEMID", &ok, inv, zero, kWardrobeItem, kWardrobeSlot, g)) {
-        out->faulted = true;
-        out->why = "INVENTORY_GET_GUID_FROM_ITEMID is unavailable or faulted";
-        return false;
-    }
-    if (!ok) {
-        out->why = "no wardrobe (0x350BCC77 in slot 0x3DABBFA7) in this character's inventory";
-        return false;
-    }
-    uint64_t cur[2] = {g[0], g[1]};
-    alignas(16) uint8_t buf[128] = {};
-    for (int up = 0; up < kClimbMax; ++up) {  // climb from the wardrobe to the root, as load() does
-        const int r = getRecord(inv, cur, buf);
-        if (r < 0) {
-            out->faulted = true;
-            out->why = "INVENTORY_GET_INVENTORY_ITEM is unavailable or faulted";
-            return false;
-        }
-        if (r == 0) break;
-        uint64_t parent[2] = {};
-        memcpy(parent, buf + 0x14, 16);
-        if (!(parent[0] | parent[1])) break;
-        cur[0] = parent[0], cur[1] = parent[1];
-    }
-    const int rootRead = getRecord(inv, cur, buf);
-    if (rootRead <= 0) {
-        out->faulted = rootRead < 0;
-        out->why = rootRead < 0 ? "INVENTORY_GET_INVENTORY_ITEM is unavailable or faulted" : "the inventory root record couldn't be read";
-        return false;
-    }
-    struct Candidate {
-        uint32_t slot = 0;
-        int bodyMale = -1;
-        uint64_t charGuid[2] = {0, 0}, wardrobeGuid[2] = {0, 0};
-        std::vector<Rec> recs;
-    };
+enum class WalkOwner { None, Watch, Dump, Remove, Verify };
+enum class WStage { Init, Inventory, CharHash, GuidLookup, Climb, RootRead, RootKids, CharKids, WardrobeKids, Finish, Done };
+
+struct Candidate {
+    uint32_t slot = 0;
+    int bodyMale = -1;
+    uint64_t charGuid[2] = {0, 0}, wardrobeGuid[2] = {0, 0};
+    std::vector<Rec> recs;
+};
+
+// One walk in flight (at most). Every stage that reads spends one of the frame's kPollBudget guarded native reads;
+// Init, Finish and the "done with this node" transitions cost none. The traversal order, bounds and the resulting
+// Snap are exactly those of the single-call snapshot this used to be.
+struct Walk {
+    bool active = false;
+    WalkOwner owner = WalkOwner::None;
+    uint32_t filter = 0;  // dump: the ITEM filter the request carried (0: no filter)
+    std::string filterName;
+    WStage stage = WStage::Init;
+    Snap snap;
+    Ped ped{};
+    uint64_t cur[2] = {0, 0};  // the node whose children are being read
+    int climbUp = 0;
+    uint32_t rootKids = 0, rootIdx = 0;
+    Candidate cand;
     std::vector<Candidate> cands;
-    alignas(16) uint8_t cbuf[128] = {}, wbuf[128] = {}, ebuf[128] = {};
-    const uint32_t rootKids = std::min<uint32_t>(u32at(buf, 0x38), kMaxRootKids);
-    for (uint32_t i = 0; i < rootKids; ++i) {
-        const int cr = getChild(inv, cur, i, cbuf);
+    uint32_t cKids = 0, cIdx = 0;
+    uint64_t wguid[2] = {0, 0};
+    uint32_t wKids = 0, wIdx = 0;
+    alignas(16) uint8_t buf[128] = {}, cbuf[128] = {}, wbuf[128] = {}, ebuf[128] = {};
+};
+Walk g_walk;
+
+// The owners' completion handlers (defined below with dump, watch and remove).
+void completeDump(double now, uint32_t filter, const std::string& filterName, const Snap& s);
+void completeWatch(double now, const Snap& s);
+void completeRemoveRequest(double now, const Snap& s);
+void completeVerify(double now, const Snap& s);
+void stopWatch(bool announce);
+
+void walkFail(bool faulted, const std::string& why) {
+    g_walk.snap.ok = false;
+    g_walk.snap.faulted = faulted;
+    g_walk.snap.why = why;
+    g_walk.stage = WStage::Done;
+}
+
+// One step: a transition that needs no native, or one guarded native read (used++). Leaves the stage unchanged
+// only when the frame's budget is spent.
+void walkStep(int& used) {
+    Walk& w = g_walk;
+    Snap& out = w.snap;
+    switch (w.stage) {
+    case WStage::Init: {
+        const Ped me = game::me();
+        w.ped = me;  // the ped this walk reads; a walk whose ped changes or is gone aborts
+        out.ped = me;
+        if (!game::exists(me)) {
+            walkFail(false, "the player ped doesn't exist");
+            return;
+        }
+        w.stage = WStage::Inventory;
+        return;
+    }
+    case WStage::Inventory: {
+        if (used >= kPollBudget) return;
+        ++used;
+        int inv = -1;
+        if (!see::call(kGetInventoryId, "_INVENTORY_GET_INVENTORY_ID_FROM_PED", &inv, w.ped)) {
+            walkFail(true, "_INVENTORY_GET_INVENTORY_ID_FROM_PED is unavailable or faulted");
+            return;
+        }
+        out.inv = inv;
+        if (inv == 0 || inv == -1) {
+            walkFail(false, util::fmt("no story-character inventory (inventory id %d): the ped you are isn't Jason or Lucia?", inv));
+            return;
+        }
+        w.stage = WStage::CharHash;
+        return;
+    }
+    case WStage::CharHash: {
+        if (used >= kPollBudget) return;
+        ++used;
+        int ch = 0;
+        if (see::call(kCharHash, "VI_GET_PERSCHAR_CHARACTER_HASH", &ch, w.ped)) out.charHash = uint32_t(ch);
+        // A hash that didn't answer only costs the label: the body item below still tells Jason from Lucia.
+        w.stage = WStage::GuidLookup;
+        return;
+    }
+    case WStage::GuidLookup: {
+        if (used >= kPollBudget) return;
+        ++used;
+        alignas(16) uint64_t zero[4] = {}, g[4] = {};
+        BOOL ok = FALSE;
+        if (!see::call(kGuidFromItem, "INVENTORY_GET_GUID_FROM_ITEMID", &ok, out.inv, zero, kWardrobeItem, kWardrobeSlot, g)) {
+            walkFail(true, "INVENTORY_GET_GUID_FROM_ITEMID is unavailable or faulted");
+            return;
+        }
+        if (!ok) {
+            walkFail(false, "no wardrobe (0x350BCC77 in slot 0x3DABBFA7) in this character's inventory");
+            return;
+        }
+        w.cur[0] = g[0], w.cur[1] = g[1];
+        w.climbUp = 0;
+        w.stage = WStage::Climb;
+        return;
+    }
+    case WStage::Climb: {  // climb from the wardrobe to the root, as load() does: up to kClimbMax record reads
+        if (used >= kPollBudget) return;
+        ++used;
+        const int r = getRecord(out.inv, w.cur, w.buf);
+        if (r < 0) {
+            walkFail(true, "INVENTORY_GET_INVENTORY_ITEM is unavailable or faulted");
+            return;
+        }
+        if (r == 0) { w.stage = WStage::RootRead; return; }
+        uint64_t parent[2] = {};
+        memcpy(parent, w.buf + 0x14, 16);
+        ++w.climbUp;
+        if (!(parent[0] | parent[1])) { w.stage = WStage::RootRead; return; }
+        w.cur[0] = parent[0], w.cur[1] = parent[1];
+        if (w.climbUp >= kClimbMax) w.stage = WStage::RootRead;
+        return;
+    }
+    case WStage::RootRead: {
+        if (used >= kPollBudget) return;
+        ++used;
+        const int rootRead = getRecord(out.inv, w.cur, w.buf);
+        if (rootRead <= 0) {
+            walkFail(rootRead < 0, rootRead < 0 ? "INVENTORY_GET_INVENTORY_ITEM is unavailable or faulted" : "the inventory root record couldn't be read");
+            return;
+        }
+        w.rootKids = std::min<uint32_t>(u32at(w.buf, 0x38), kMaxRootKids);
+        w.rootIdx = 0;
+        w.stage = WStage::RootKids;
+        return;
+    }
+    case WStage::RootKids: {
+        if (w.rootIdx >= w.rootKids) { w.stage = WStage::Finish; return; }
+        if (used >= kPollBudget) return;
+        ++used;
+        const int cr = getChild(out.inv, w.cur, w.rootIdx, w.cbuf);
         if (cr < 0) {
-            out->faulted = true;
-            out->why = "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted";
-            return false;
+            walkFail(true, "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted");
+            return;
         }
-        if (cr == 0 || u32at(cbuf, 0x10) != kCharacterItem) continue;
-        ++out->characterNodes;
-        Candidate cand;
-        cand.slot = u32at(cbuf, 0x24);
-        memcpy(cand.charGuid, cbuf, 16);
-        const uint32_t cKids = std::min<uint32_t>(u32at(cbuf, 0x38), kMaxCharKids);
-        for (uint32_t j = 0; j < cKids; ++j) {
-            const int wr = getChild(inv, cand.charGuid, j, wbuf);
-            if (wr < 0) {
-                out->faulted = true;
-                out->why = "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted";
-                return false;
-            }
-            if (wr == 0 || u32at(wbuf, 0x10) != kWardrobeItem) continue;
-            ++out->wardrobes;
-            uint64_t wguid[2] = {};
-            memcpy(wguid, wbuf, 16);
-            if (!(cand.wardrobeGuid[0] | cand.wardrobeGuid[1])) cand.wardrobeGuid[0] = wguid[0], cand.wardrobeGuid[1] = wguid[1];
-            const uint32_t wKids = std::min<uint32_t>(u32at(wbuf, 0x38), kMaxWardrobeKids);
-            for (uint32_t n = 0; n < wKids; ++n) {
-                const int er = getChild(inv, wguid, n, ebuf);
-                if (er < 0) {
-                    out->faulted = true;
-                    out->why = "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted";
-                    return false;
-                }
-                if (er == 0) continue;
-                Rec rec;
-                memcpy(rec.guid, ebuf, 16);
-                rec.item = u32at(ebuf, 0x10);
-                rec.slot = u32at(ebuf, 0x24);
-                rec.worn = ebuf[0x28] != 0;
-                rec.qty = u32at(ebuf, 0x30);
-                rec.kids = u32at(ebuf, 0x38);
-                if (rec.item == kMale) cand.bodyMale = 1;
-                else if (rec.item == kFemale) cand.bodyMale = 0;
-                cand.recs.push_back(rec);
-            }
+        if (cr == 0 || u32at(w.cbuf, 0x10) != kCharacterItem) { ++w.rootIdx; return; }
+        ++out.characterNodes;
+        w.cand = Candidate{};
+        w.cand.slot = u32at(w.cbuf, 0x24);
+        memcpy(w.cand.charGuid, w.cbuf, 16);
+        w.cKids = std::min<uint32_t>(u32at(w.cbuf, 0x38), kMaxCharKids);
+        w.cIdx = 0;
+        w.stage = WStage::CharKids;
+        return;
+    }
+    case WStage::CharKids: {
+        if (w.cIdx >= w.cKids) {  // this character node is done
+            w.cands.push_back(std::move(w.cand));
+            w.cand = Candidate{};
+            ++w.rootIdx;
+            w.stage = WStage::RootKids;
+            return;
         }
-        cands.push_back(std::move(cand));
+        if (used >= kPollBudget) return;
+        ++used;
+        const int wr = getChild(out.inv, w.cand.charGuid, w.cIdx, w.wbuf);
+        if (wr < 0) {
+            walkFail(true, "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted");
+            return;
+        }
+        if (wr == 0 || u32at(w.wbuf, 0x10) != kWardrobeItem) { ++w.cIdx; return; }
+        ++out.wardrobes;
+        memcpy(w.wguid, w.wbuf, 16);
+        if (!(w.cand.wardrobeGuid[0] | w.cand.wardrobeGuid[1])) {
+            w.cand.wardrobeGuid[0] = w.wguid[0];
+            w.cand.wardrobeGuid[1] = w.wguid[1];
+        }
+        w.wKids = std::min<uint32_t>(u32at(w.wbuf, 0x38), kMaxWardrobeKids);
+        w.wIdx = 0;
+        w.stage = WStage::WardrobeKids;
+        return;
     }
-    if (cands.empty()) {
-        out->why = "the inventory root has no character node (0x4F31C2D3)";
-        return false;
+    case WStage::WardrobeKids: {
+        if (w.wIdx >= w.wKids) {  // this wardrobe is done
+            ++w.cIdx;
+            w.stage = WStage::CharKids;
+            return;
+        }
+        if (used >= kPollBudget) return;
+        ++used;
+        const int er = getChild(out.inv, w.wguid, w.wIdx, w.ebuf);
+        if (er < 0) {
+            walkFail(true, "_INVENTORY_GET_INVENTORY_ITEM_CHILD is unavailable or faulted");
+            return;
+        }
+        if (er == 0) { ++w.wIdx; return; }
+        Rec rec;
+        memcpy(rec.guid, w.ebuf, 16);
+        rec.item = u32at(w.ebuf, 0x10);
+        rec.slot = u32at(w.ebuf, 0x24);
+        rec.worn = w.ebuf[0x28] != 0;
+        rec.qty = u32at(w.ebuf, 0x30);
+        rec.kids = u32at(w.ebuf, 0x38);
+        if (rec.item == kMale) w.cand.bodyMale = 1;
+        else if (rec.item == kFemale) w.cand.bodyMale = 0;
+        w.cand.recs.push_back(rec);
+        ++w.wIdx;
+        return;
     }
-    // The character the ped is: hash first (Lucia 0xD058819F, else Jason), body item as the backup, first otherwise.
-    const int wantMale = out->charHash == kLucia ? 0 : 1;
-    size_t pick = 0;
-    for (size_t k = 0; k < cands.size(); ++k)
-        if (cands[k].bodyMale == wantMale) { pick = k; break; }
-    const Candidate& c = cands[pick];
-    out->characterSlot = c.slot;
-    out->bodyMale = c.bodyMale;
-    memcpy(out->charGuid, c.charGuid, 16);
-    memcpy(out->wardrobeGuid, c.wardrobeGuid, 16);
-    out->recs = c.recs;
-    if (out->charHash == kLucia) out->label = "Lucia";
-    else if (out->charHash == kJason) out->label = "Jason";
-    else if (c.bodyMale == 1) out->label = "Jason (body item)";
-    else if (c.bodyMale == 0) out->label = "Lucia (body item)";
-    else out->label = "unknown";
-    out->ok = true;
-    return true;
+    case WStage::Finish: {
+        if (w.cands.empty()) {
+            walkFail(false, "the inventory root has no character node (0x4F31C2D3)");
+            return;
+        }
+        // The character the ped is: hash first (Lucia 0xD058819F, else Jason), body item as the backup, first otherwise.
+        const int wantMale = out.charHash == kLucia ? 0 : 1;
+        size_t pick = 0;
+        for (size_t k = 0; k < w.cands.size(); ++k)
+            if (w.cands[k].bodyMale == wantMale) { pick = k; break; }
+        Candidate& c = w.cands[pick];
+        out.characterSlot = c.slot;
+        out.bodyMale = c.bodyMale;
+        memcpy(out.charGuid, c.charGuid, 16);
+        memcpy(out.wardrobeGuid, c.wardrobeGuid, 16);
+        out.recs = std::move(c.recs);
+        if (out.charHash == kLucia) out.label = "Lucia";
+        else if (out.charHash == kJason) out.label = "Jason";
+        else if (c.bodyMale == 1) out.label = "Jason (body item)";
+        else if (c.bodyMale == 0) out.label = "Lucia (body item)";
+        else out.label = "unknown";
+        out.ok = true;
+        w.stage = WStage::Done;
+        return;
+    }
+    case WStage::Done:
+        return;
+    }
+}
+
+void cancelWalk() { g_walk = Walk{}; }
+
+void startWalk(WalkOwner owner) {
+    g_walk = Walk{};
+    g_walk.active = true;
+    g_walk.owner = owner;
+    g_walk.stage = WStage::Init;
+}
+
+void completeWalk(double now) {
+    const WalkOwner owner = g_walk.owner;
+    g_walk.active = false;
+    g_walk.owner = WalkOwner::None;
+    const Snap s = std::move(g_walk.snap);
+    const uint32_t filter = g_walk.filter;
+    const std::string filterName = g_walk.filterName;
+    g_walk = Walk{};  // the next walk starts from a clean machine; the owner handlers never start one themselves
+    switch (owner) {
+    case WalkOwner::Dump: completeDump(now, filter, filterName, s); break;
+    case WalkOwner::Remove: completeRemoveRequest(now, s); break;
+    case WalkOwner::Verify: completeVerify(now, s); break;
+    case WalkOwner::Watch: completeWatch(now, s); break;
+    default: break;
+    }
+}
+
+// Advances the walk in flight by at most kPollBudget guarded native reads this frame, then hands a completed
+// result to its owner. A walk whose player ped changed or is gone mid-walk is aborted first (logged).
+void advanceWalk(double now) {
+    if (!g_walk.active) return;
+    if (g_walk.stage != WStage::Init && g_walk.stage != WStage::Done) {
+        const Ped me = game::me();
+        if (me != g_walk.ped || !game::exists(g_walk.ped)) {
+            util::log("see: wardrobe: walk: aborted: the player ped changed or is gone mid-walk (%016llX%016llX -> %016llX%016llX)",
+                      (unsigned long long)g_walk.ped.a, (unsigned long long)g_walk.ped.b, (unsigned long long)me.a, (unsigned long long)me.b);
+            walkFail(false, "the player ped changed or is gone mid-walk");
+        }
+    }
+    int used = 0;
+    while (g_walk.active && g_walk.stage != WStage::Done && used < kPollBudget) walkStep(used);
+    if (g_walk.active && g_walk.stage == WStage::Done) completeWalk(now);
 }
 
 // ---- ITEM arguments: hex with or without 0x, or a catalog name ----
@@ -491,12 +654,10 @@ see::Sample playerSample() {
 }
 
 // ---- dump ----
-void doDump(double now) {
-    g_dumpPending = false;
-    const uint32_t filter = g_dumpItem;
-    const std::string filterName = g_dumpName;
-    Snap s;
-    if (!snapshot(&s)) {
+// Runs when the dump's walk completes: same totals, log lines and CSV rows as the synchronous dump; `filter` /
+// `filterName` are the ITEM the dump was queued with.
+void completeDump(double now, uint32_t filter, const std::string& filterName, const Snap& s) {
+    if (!s.ok) {
         util::log("see: wardrobe: dump %.3f: failed: %s%s", now, s.why.c_str(),
                   s.faulted ? " (a native faulted and is off for the session)" : "");
         return;
@@ -583,6 +744,7 @@ void stopWatch(bool announce) {
         if (announce) util::log("see: wardrobe: watch is not on");
         return;
     }
+    if (g_walk.active && g_walk.owner == WalkOwner::Watch) cancelWalk();  // a walk in flight is dropped with the watch
     g_watch = false;
     g_prev.clear();
     g_watchSeeded = false;
@@ -590,16 +752,12 @@ void stopWatch(bool announce) {
               g_polls, g_seedTotal, g_lastTotal, g_adds, g_removes, g_changes);
 }
 
-void pollWatch(double now) {
-    g_watchNext = now + g_watchInterval;  // the next poll is due one interval from now whatever this one finds
-    std::string extra;
-    if (!see::playerReady()) {
-        if (!throttled("watch:player", now, kWarnEvery, &extra))
-            util::log("see: wardrobe: watch %.3f: waiting: the player ped isn't alive/ready%s", now, extra.c_str());
-        return;
-    }
-    Snap s;
-    if (!snapshot(&s)) {
+// Runs when a watch walk completes: the next walk is due one interval after this completion (a slow walk never
+// piles up), then the same baseline / diff logging as the synchronous poll.
+void completeWatch(double now, const Snap& s) {
+    g_watchNext = now + g_watchInterval;
+    if (!s.ok) {
+        std::string extra;
         if (!throttled("watch:fail:" + s.why, now, kWarnEvery, &extra))
             util::log("see: wardrobe: watch %.3f: no snapshot: %s%s%s", now, s.why.c_str(),
                       s.faulted ? " (a native faulted and is off for the session)" : "", extra.c_str());
@@ -685,36 +843,49 @@ void writeTestRow(const Before& b, const std::string& txResult, const std::strin
                                        csvSafe(recordGone).c_str(), csvSafe(outcome).c_str(), csvSafe(faultNote).c_str()));
 }
 
-void runRemove(double now) {
-    g_removeState = RemoveState::None;
+// The remove asks for a walk after these refusal checks (no snapshot needed); the remove stays Pending while the
+// walk reads the records, and completeRemoveRequest() below runs the pick and the call on the finished snapshot.
+void startRemoveRequest(double now) {
     const uint32_t item = g_removeItem;
     const std::string name = g_removeLabel;
     if (g_removeFaulted) {
+        g_removeState = RemoveState::None;
         util::log("see: wardrobe: remove: refused: a call faulted earlier this session; remove is off until restart");
         return;
     }
     if (!see::playerReady()) {
+        g_removeState = RemoveState::None;
         util::log("see: wardrobe: remove: refused: the player ped isn't alive/ready");
         return;
     }
     if (item == kMale || item == kFemale) {
+        g_removeState = RemoveState::None;
         util::log("see: wardrobe: remove: refused: %08X (%s) is a body/base item", item, name.c_str());
         return;
     }
     if (item == kWardrobeItem) {
+        g_removeState = RemoveState::None;
         util::log("see: wardrobe: remove: refused: %08X is the wardrobe item itself", item);
         return;
     }
     const int mission = weatherfix::missionNow();
     if (mission == 1) {
+        g_removeState = RemoveState::None;
         util::log("see: wardrobe: remove: refused: a mission or activity is running (weatherfix::missionNow() = 1)");
         return;
     }
     if (mission < 0)
         util::log("see: wardrobe: remove: note: whether a mission runs can't be checked on this build (weatherfix::missionNow() = %d); continuing",
                   mission);
-    Snap s;
-    if (!snapshot(&s)) {
+    startWalk(WalkOwner::Remove);
+}
+
+// Runs when the remove's walk completes. Every refusal returns with the remove state back to None, as before.
+void completeRemoveRequest(double now, const Snap& s) {
+    g_removeState = RemoveState::None;
+    const uint32_t item = g_removeItem;
+    const std::string name = g_removeLabel;
+    if (!s.ok) {
         util::log("see: wardrobe: remove: refused: %s%s", s.why.c_str(), s.faulted ? " (a native faulted and is off for the session)" : "");
         return;
     }
@@ -781,11 +952,11 @@ void runRemove(double now) {
     g_removeState = RemoveState::Verifying;
 }
 
-void finishRemove(double now) {
+// Runs when the verify walk completes (started kVerifyDelay after the call): same log line and CSV row as before.
+void completeVerify(double now, const Snap& s) {
     g_removeState = RemoveState::None;
     const Before b = g_before;
-    Snap s;
-    if (!snapshot(&s)) {
+    if (!s.ok) {
         util::log("see: wardrobe: remove: after %.0f ms (status %s): verification couldn't read the wardrobe: %s%s", kVerifyDelay * 1000.0,
                   b.tx.c_str(), s.why.c_str(), s.faulted ? " (a native faulted and is off for the session)" : "");
         writeTestRow(b, b.tx, "n/a", "-1", "-1", "unverified", s.why);
@@ -813,14 +984,46 @@ void finishRemove(double now) {
 }
 
 // ---- module entry points ----
+// Starts the next walk when none is in flight: dump first, then a pending remove (refusal checks then walk), a due
+// verify read, and finally a due watch poll. A request that arrives while another walk is in flight simply waits
+// for that walk to finish; the walk in flight gets at most kPollBudget native reads this tick.
+void startNextWalk(double now) {
+    if (g_walk.active) return;
+    if (g_dumpPending) {
+        g_dumpPending = false;
+        startWalk(WalkOwner::Dump);
+        g_walk.filter = g_dumpItem;
+        g_walk.filterName = g_dumpName;
+        return;
+    }
+    if (g_removeState == RemoveState::Pending) {
+        startRemoveRequest(now);
+        return;
+    }
+    if (g_removeState == RemoveState::Verifying && now >= g_removeVerifyAt) {
+        startWalk(WalkOwner::Verify);
+        return;
+    }
+    if (g_watch && now >= g_watchNext) {
+        if (!see::playerReady()) {
+            std::string extra;
+            if (!throttled("watch:player", now, kWarnEvery, &extra))
+                util::log("see: wardrobe: watch %.3f: waiting: the player ped isn't alive/ready%s", now, extra.c_str());
+            g_watchNext = now + g_watchInterval;
+            return;
+        }
+        startWalk(WalkOwner::Watch);
+    }
+}
+
 void tick(double now) {
-    if (g_dumpPending) doDump(now);
-    if (g_removeState == RemoveState::Pending) runRemove(now);
-    else if (g_removeState == RemoveState::Verifying && now >= g_removeVerifyAt) finishRemove(now);
-    if (g_watch && now >= g_watchNext) pollWatch(now);
+    if (!g_walk.active) startNextWalk(now);
+    if (g_walk.active) advanceWalk(now);
 }
 
 void stop() {
+    const WalkOwner inFlight = g_walk.active ? g_walk.owner : WalkOwner::None;
+    cancelWalk();  // a walk in flight is dropped here; the per-owner messages below say what was lost
     if (g_removeState == RemoveState::Pending) {
         util::log("see: wardrobe: stop: pending remove of %08X (%s) cancelled before it ran", g_removeItem, g_removeLabel.c_str());
         g_removeState = RemoveState::None;
@@ -833,13 +1036,17 @@ void stop() {
         g_dumpPending = false;
         util::log("see: wardrobe: stop: pending dump cancelled");
     }
+    if (inFlight == WalkOwner::Dump) util::log("see: wardrobe: stop: a dump walk was cancelled before it completed (no CSV rows written)");
     stopWatch(false);
     g_csv.flush();
     g_testCsv.flush();
 }
 
 void commandStatus() {
-    const std::string dp = g_dumpPending ? util::fmt("pending %08X (%s)", g_dumpItem, g_dumpName.c_str()) : std::string("none");
+    std::string dp = "none";
+    if (g_dumpPending) dp = util::fmt("pending %08X (%s)", g_dumpItem, g_dumpName.c_str());
+    else if (g_walk.active && g_walk.owner == WalkOwner::Dump)
+        dp = util::fmt("running %08X (%s)", g_walk.filter, g_walk.filterName.c_str());
     std::string rm = "none";
     if (g_removeState == RemoveState::Pending) rm = util::fmt("pending %08X (%s), runs on the next tick", g_removeItem, g_removeLabel.c_str());
     else if (g_removeState == RemoveState::Verifying)
@@ -888,6 +1095,7 @@ void command(const see::Args& args) {
                 sec = v;
             }
             g_watchInterval = std::min(kMaxWatch, std::max(kMinWatch, sec));
+            if (g_walk.active && g_walk.owner == WalkOwner::Watch) cancelWalk();  // restart from a fresh baseline
             g_watch = true;
             g_watchNext = 0;  // first poll on the next tick
             g_prev.clear();
