@@ -1660,6 +1660,24 @@ int32_t KEROSENE_CALL api_ped_go_to(void* ctx, KeroHandle ped, KeroVec3 at, floa
     return engine::ped::goToCoord(p, toVec(at), speed) ? KEROSENE_OK : KEROSENE_ERROR;
 }
 
+int32_t KEROSENE_CALL api_ped_vehicle_combat(void* ctx, KeroHandle ped, int32_t on) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p)) return KEROSENE_BAD_HANDLE;
+    if (engine::ped::isPlayer(p)) return KEROSENE_BAD_ARG;
+    using F = engine::combat::Flag;
+    std::vector<F> onFlags, offFlags;
+    if (on != 0) {
+        onFlags = {F::DoDrivebys, F::UseVehicle};
+        offFlags = {F::LeaveVehicles};
+    } else {
+        onFlags = {F::LeaveVehicles};
+        offFlags = {F::DoDrivebys, F::UseVehicle};
+    }
+    return engine::combat::attributes(p, onFlags, offFlags) ? KEROSENE_OK : KEROSENE_ERROR;
+}
+
 int32_t KEROSENE_CALL api_ped_combat_style(void* ctx, KeroHandle ped, int32_t preset) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4749,6 +4767,7 @@ void fillApi(Addon& a) {
     t.player_side_relation_ex = api_player_side_relation_ex;
     t.ped_forget_player = api_ped_forget_player;
     t.freecam_pos = api_freecam_pos;
+    t.ped_vehicle_combat = api_ped_vehicle_combat;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

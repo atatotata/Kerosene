@@ -210,6 +210,7 @@ uint64_t simAddVehicleAt(float x, float y, float z);
 void simSeatDriver(uint64_t veh, uint64_t ped);
 void simOnlyVehicle(uint64_t veh);
 void simCombatSet(uint64_t ped, uint64_t target, bool on);
+int simCombatAttr(uint64_t ped, int id);
 // World API 1.15 test helpers (sim.cpp): combat state read, damage record, "in a vehicle", group relations.
 bool simInCombat(uint64_t ped, uint64_t target);
 void simHurtBy(uint64_t victim, uint64_t attacker);
@@ -884,6 +885,26 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                     CHECK(rc == KEROSENE_NOT_FOUND && fp.x == 0.f && fp.y == 0.f && fp.z == 0.f, "freecam_pos with no free camera says NOT_FOUND and zeroes out (rc %d, %.1f %.1f %.1f)", rc, fp.x, fp.y, fp.z);
                     rc = gD->freecam_pos(gD->context, nullptr);
                     CHECK(rc == KEROSENE_BAD_ARG, "freecam_pos without out is BAD_ARG (rc %d)", rc);
+                }
+            }
+            {   // World API 1.17: ped_vehicle_combat sets / clears the drive-by attributes (build 1794606036 ids:
+                // DoDrivebys 61, LeaveVehicles 75, UseVehicle 115) and refuses the player's own ped.
+                CHECK(KEROSENE_API_HAS(gD, ped_vehicle_combat), "the API table has ped_vehicle_combat (ABI 1.%u)", gD->abi_minor);
+                if (KEROSENE_API_HAS(gD, ped_vehicle_combat)) {
+                    const uint64_t shooter = simAddPedAt(5.f, 0.f, 101.f);
+                    KeroHandle sh{}; sh.a = shooter; sh.b = 0xBEEF;
+                    int32_t rc = gD->ped_vehicle_combat(gD->context, sh, 1);
+                    CHECK(rc == KEROSENE_OK && simCombatAttr(shooter, 61) == 1 && simCombatAttr(shooter, 115) == 1 && simCombatAttr(shooter, 75) == 0,
+                          "ped_vehicle_combat(on) turns DoDrivebys and UseVehicle on, LeaveVehicles off (rc %d, 61 %d, 115 %d, 75 %d)", rc, simCombatAttr(shooter, 61), simCombatAttr(shooter, 115), simCombatAttr(shooter, 75));
+                    rc = gD->ped_vehicle_combat(gD->context, sh, 0);
+                    CHECK(rc == KEROSENE_OK && simCombatAttr(shooter, 61) == 0 && simCombatAttr(shooter, 115) == 0 && simCombatAttr(shooter, 75) == 1,
+                          "ped_vehicle_combat(off) turns DoDrivebys and UseVehicle off, LeaveVehicles on (rc %d, 61 %d, 115 %d, 75 %d)", rc, simCombatAttr(shooter, 61), simCombatAttr(shooter, 115), simCombatAttr(shooter, 75));
+                    KeroHandle meH{}; meH.a = simPlayerPed(); meH.b = 0xBEEF;
+                    rc = gD->ped_vehicle_combat(gD->context, meH, 1);
+                    CHECK(rc == KEROSENE_BAD_ARG && simCombatAttr(simPlayerPed(), 61) < 0, "ped_vehicle_combat refuses the player's ped and writes nothing (rc %d, attr %d)", rc, simCombatAttr(simPlayerPed(), 61));
+                    KeroHandle gone{}; gone.a = 0xDEADBEEF00ull; gone.b = 0xBEEF;
+                    rc = gD->ped_vehicle_combat(gD->context, gone, 1);
+                    CHECK(rc == KEROSENE_BAD_HANDLE, "ped_vehicle_combat on a gone ped is BAD_HANDLE (rc %d)", rc);
                 }
             }
             {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.

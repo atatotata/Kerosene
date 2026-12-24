@@ -376,6 +376,7 @@ struct Style {
     std::vector<std::pair<Float, float>> floats;
 };
 void apply(Handle p, const Style& s);
+bool attributes(Handle p, const std::vector<Flag>& on, const std::vector<Flag>& off);  // only these flags via SET_PED_COMBAT_ATTRIBUTES (fault-guarded); false when the native is unusable or faults
 void attribute(Handle p, int attribute, bool on);  // SET_PED_COMBAT_ATTRIBUTES (fault-guarded)
 void sphereDefensiveArea(Handle p, Vec3 at, float radius, bool p3, bool p4, bool p5);  // fault-guarded
 int flag(Handle p, Flag f);       // 1 or 0 as the game holds it; -1: this build has no id for it
