@@ -478,6 +478,85 @@ bool* faceIcon() { return &g_faceIcon; }
 bool* carIcon() { return &g_carIcon; }
 void iconsChanged() { icons(); }
 
+Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
+    Area a;
+    if (getGameVersion() != KEROSENE_GAME_BUILD) {
+        a.unsupported = true;
+        return a;
+    }
+    const double now = util::now();
+    const bool watched = now - g_wantAt.load() < kWantWatch;
+    a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
+    a.records = int(g_recs.size());
+    if (g_recs.empty()) return a;
+    // HYPOTHESIS (research/heat/NOTES.md, one heat only): the record is copy-0x30, so the notes' copy+0xD0 x, y and
+    // copy+0xE0 radius are record+0x100 and record+0x110. Expected to match the search circle the minimap draws,
+    // unverified in game. kRecordSize (0xD8) is what isRecord checks; these fields sit past it and are read with
+    // the same fault-guarded peek, inside the record's own allocation (the record is larger; the fields are at
+    // +0x100..+0x117).
+    constexpr size_t kAreaPosOff = 0x100, kAreaRadiusOff = 0x110;
+    constexpr float kAreaRadiusMin = 20.f, kAreaRadiusMax = 2000.f, kAreaXYMax = 20000.f, kAreaZMax = 5000.f;
+    const Ped me = game::me();
+    const bool havePlayer = game::exists(me);
+    const Vector3 pp = havePlayer ? game::coords(me) : Vector3{};
+    bool have = false, bestContains = false, inside = false;
+    float bx = 0.f, by = 0.f, bz = 0.f, br = 0.f, bd = 0.f, bestD2 = 0.f;
+    int btier = 0;
+    for (const Rec& r : g_recs) {
+        uint32_t tier = 0;
+        if (!isRecord(r.at, &tier)) continue;  // the game ended this record since the list was made
+        float p[3];
+        float rad = 0.f;
+        if (!peek(r.at + kAreaPosOff, p, sizeof p) || !peek(r.at + kAreaRadiusOff, &rad, sizeof rad)) continue;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(rad)) continue;
+        if (std::fabs(p[0]) > kAreaXYMax || std::fabs(p[1]) > kAreaXYMax || std::fabs(p[2]) > kAreaZMax) continue;
+        if (std::fabs(p[0]) < 1.f && std::fabs(p[1]) < 1.f) continue;  // (0,0): never a real search centre
+        if (rad < kAreaRadiusMin || rad > kAreaRadiusMax) continue;
+        ++a.validRecords;
+        const float dx = pp.x - p[0], dy = pp.y - p[1];  // 2D: z is not used for the inside test
+        const float d2 = havePlayer ? dx * dx + dy * dy : 0.f;
+        const bool contains = havePlayer && d2 <= rad * rad;
+        if (!have || (contains && !bestContains) || (contains == bestContains && d2 < bestD2)) {
+            have = true;
+            bestContains = contains;
+            bx = p[0]; by = p[1]; bz = p[2]; br = rad; btier = tierOf(tier); bestD2 = d2;
+            bestD2 = d2;
+        }
+    }
+    if (!have) return a;
+    // Any other usable record that disagrees with the chosen area (more than 1 m / 1 m radius different).
+    for (const Rec& r : g_recs) {
+        uint32_t tier = 0;
+        if (!isRecord(r.at, &tier)) continue;
+        float p[3];
+        float rad = 0.f;
+        if (!peek(r.at + kAreaPosOff, p, sizeof p) || !peek(r.at + kAreaRadiusOff, &rad, sizeof rad)) continue;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(rad)) continue;
+        if (std::fabs(p[0]) > kAreaXYMax || std::fabs(p[1]) > kAreaXYMax || std::fabs(p[2]) > kAreaZMax) continue;
+        if (std::fabs(p[0]) < 1.f && std::fabs(p[1]) < 1.f) continue;
+        if (rad < kAreaRadiusMin || rad > kAreaRadiusMax) continue;
+        if (std::fabs(p[0] - bx) > 1.f || std::fabs(p[1] - by) > 1.f || std::fabs(rad - br) > 1.f) ++a.differ;
+    }
+    a.valid = true; a.inside = bestContains; a.x = bx; a.y = by; a.z = bz; a.radius = br; a.tier = btier;
+    a.distance = std::sqrt(bestD2);
+    // One line for the next game log, to compare with the minimap circle: on change, at most every 10 s while it stays the same.
+    static double g_logAt = -1e9;
+    static std::string g_logSig;
+    char sig[96];
+    std::snprintf(sig, sizeof sig, "%.0f,%.0f,%.0f,%.0f,%d,%d", double(bx), double(by), double(bz), double(br), btier, bestContains ? 1 : 0);
+    if (g_logSig != sig || now - g_logAt >= 10.0) {
+        g_logSig = sig;
+        g_logAt = now;
+        util::log("heat: area (hypothesis: record+0x100 x,y,z and record+0x110 radius; expected to match the search circle, "
+                  "unverified in game): x %.1f y %.1f z %.1f radius %.1f tier %d, player %.1f m away, %s; %d record(s) known, "
+                  "%d with a usable area%s",
+                  double(bx), double(by), double(bz), double(br), btier, double(a.distance), bestContains ? "inside" : "outside",
+                  a.records, a.validRecords,
+                  a.differ > 0 ? "; other usable record(s) disagree" : "");
+    }
+    return a;
+}
+
 int wantedHeat(int wanted, int score, uint32_t* flags) {
     if (getGameVersion() != KEROSENE_GAME_BUILD) {  // no police records to read on this build: no look is started
         if (flags) *flags = kHeatUnsupported;

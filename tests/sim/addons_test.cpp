@@ -907,6 +907,26 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                     CHECK(rc == KEROSENE_BAD_HANDLE, "ped_vehicle_combat on a gone ped is BAD_HANDLE (rc %d)", rc);
                 }
             }
+            {   // World API 1.18: heat_area_get. The heat record search is not stubbed in the sim (no records in its
+                // memory), so this checks the contract: bad arguments, and "no usable area" with the flags.
+                CHECK(KEROSENE_API_HAS(gD, heat_area_get), "the API table has heat_area_get (ABI 1.%u)", gD->abi_minor);
+                if (KEROSENE_API_HAS(gD, heat_area_get)) {
+                    int32_t rc = gD->heat_area_get(gD->context, nullptr);
+                    CHECK(rc == KEROSENE_BAD_ARG, "heat_area_get without out is BAD_ARG (rc %d)", rc);
+                    KeroHeatAreaV1 ha{};
+                    ha.size = 4;
+                    rc = gD->heat_area_get(gD->context, &ha);
+                    CHECK(rc == KEROSENE_BAD_ARG && ha.size == 4, "heat_area_get with a too-small size is BAD_ARG and writes nothing (rc %d, size %u)", rc, ha.size);
+                    KeroHeatAreaV1 hb{};
+                    rc = gD->heat_area_get(gD->context, &hb);
+                    CHECK((rc == KEROSENE_NOT_FOUND || rc == KEROSENE_UNSUPPORTED) && hb.size == sizeof(KeroHeatAreaV1) && hb.player_inside == 0,
+                          "heat_area_get with no police records is NOT_FOUND (or UNSUPPORTED) and zeroes the area (rc %d, size %u, flags %u)", rc, hb.size, hb.flags);
+                    if (rc == KEROSENE_NOT_FOUND)
+                        CHECK((hb.flags & KEROSENE_HEAT_AREA_LOOKING) != 0 || hb.records == 0, "heat_area_get NOT_FOUND says whether a look is under way (flags %u, records %d)", hb.flags, hb.records);
+                    else
+                        CHECK((hb.flags & KEROSENE_HEAT_AREA_UNSUPPORTED) != 0, "heat_area_get UNSUPPORTED sets the flag (flags %u)", hb.flags);
+                }
+            }
             {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
                         CHECK(KEROSENE_API_HAS(gD, ped_targets_player), "the API table has ped_targets_player (ABI 1.%u)", gD->abi_minor);
                         if (KEROSENE_API_HAS(gD, ped_targets_player)) {
