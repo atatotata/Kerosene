@@ -24,9 +24,13 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   (0,0) or a radius outside 20..2000 m are ignored; with several usable records the one containing the player wins,
   else the nearest centre. Returns `OK`; `NOT_FOUND` when no usable area is known (`KEROSENE_HEAT_AREA_LOOKING` while a
   look is under way); `UNSUPPORTED` off game build 1.0.2.1; `BAD_ARG` (null out or too-small size, nothing written);
-  `NOT_ACTIVE`. UI fiber only. One rate-limited log line (on change, at most every 10 s) records the offsets read,
-  x/y/z, radius, tier, player distance, inside yes/no and whether usable records disagree, to compare against the
-  minimap in the next game log.
+  `NOT_ACTIVE`. UI fiber only. One log report (a changed one at most every 2 s, an unchanged one every 10 s) shows the
+  chosen area (x/y/z, radius, tier, player distance, inside yes/no) and the raw values of the first 4 validated
+  records, used or rejected, with each field's reject reason (`unreadable` when the guarded read fails, plus
+  non-finite / out of world bounds / centre at (0,0) / radius outside 20..2000) so wrong offsets and disagreeing
+  records appear in the log; when every record is rejected it also dumps the first record's bytes 0xE0..0x12F as
+  32-bit hex words with their float value (one word per guarded read, once per distinct record per session, at most
+  4 records), to find the real offsets from one game log and compare against the minimap.
 - **`ped_vehicle_combat`** (World API fork ABI minor 17; appended after `freecam_pos`; `KEROSENE_ADDON_ABI_MINOR` is
   17, existing fields and their layout untouched): `ped_vehicle_combat(ctx, ped, on)` sets the game's combat
   attributes behind firing from a vehicle on a living ped that is not the player's own: `on != 0` turns `DoDrivebys`

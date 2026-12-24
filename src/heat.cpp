@@ -45,6 +45,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cstdio>
+#include <set>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -489,70 +491,168 @@ Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
     a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
     a.records = int(g_recs.size());
     if (g_recs.empty()) return a;
+namespace {
+// 1.18 (heat_area_get) helpers. Offsets are a hypothesis (see the comment in heatArea); every read is fault-guarded.
+struct AreaProbe {
+    bool ok[4] = {};        // x (+0x100), y (+0x104), z (+0x108), radius (+0x110), each read on its own
+    float v[4] = {};
+    int tier = 0, reject = 0;
+    float d2 = 0.f;
+    bool contains = false;
+};
+const char* areaRejectText(int r) {
+    switch (r) {
+    case 0: return "ok";
+    case 1: return "unreadable";
+    case 2: return "non-finite";
+    case 3: return "out of world bounds";
+    case 4: return "centre at (0,0)";
+    case 5: return "radius outside 20..2000";
+    default: return "?";
+    }
+}
+std::string areaNum(float f) {  // safe for non-finite or huge values
+    if (!std::isfinite(f)) return std::isnan(f) ? "nan" : "inf";
+    char b[32];
+    if (std::fabs(f) < 1.0e6f) std::snprintf(b, sizeof b, "%.2f", double(f));
+    else std::snprintf(b, sizeof b, "%.5g", double(f));
+    return b;
+}
+AreaProbe areaProbe(uintptr_t rec, uint32_t tierRaw, const Vector3& pp, bool havePlayer) {
+    constexpr float kAreaRadiusMin = 20.f, kAreaRadiusMax = 2000.f, kAreaXYMax = 20000.f, kAreaZMax = 5000.f;
+    const size_t kOff[4] = {0x100, 0x104, 0x108, 0x110};
+    AreaProbe pr;
+    for (int i = 0; i < 4; ++i) pr.ok[i] = peek(rec + kOff[i], &pr.v[i], sizeof(float));
+    pr.tier = tierOf(tierRaw);
+    if (!pr.ok[0] || !pr.ok[1] || !pr.ok[2] || !pr.ok[3]) { pr.reject = 1; return pr; }
+    const float x = pr.v[0], y = pr.v[1], z = pr.v[2], r = pr.v[3];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(r)) { pr.reject = 2; return pr; }
+    if (std::fabs(x) > kAreaXYMax || std::fabs(y) > kAreaXYMax || std::fabs(z) > kAreaZMax) { pr.reject = 3; return pr; }
+    if (std::fabs(x) < 1.f && std::fabs(y) < 1.f) { pr.reject = 4; return pr; }
+    if (r < kAreaRadiusMin || r > kAreaRadiusMax) { pr.reject = 5; return pr; }
+    const float dx = pp.x - x, dy = pp.y - y;  // 2D: z is not used for the inside test
+    pr.d2 = havePlayer ? dx * dx + dy * dy : 0.f;
+    pr.contains = havePlayer && pr.d2 <= r * r;
+    return pr;
+}
+}  // namespace
+
+Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
+    Area a;
+    if (getGameVersion() != KEROSENE_GAME_BUILD) {
+        a.unsupported = true;
+        return a;
+    }
+    const double now = util::now();
+    const bool watched = now - g_wantAt.load() < kWantWatch;
+    a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
+    a.records = int(g_recs.size());
+    if (g_recs.empty()) return a;
     // HYPOTHESIS (research/heat/NOTES.md, one heat only): the record is copy-0x30, so the notes' copy+0xD0 x, y and
     // copy+0xE0 radius are record+0x100 and record+0x110. Expected to match the search circle the minimap draws,
-    // unverified in game. kRecordSize (0xD8) is what isRecord checks; these fields sit past it and are read with
-    // the same fault-guarded peek, inside the record's own allocation (the record is larger; the fields are at
-    // +0x100..+0x117).
-    constexpr size_t kAreaPosOff = 0x100, kAreaRadiusOff = 0x110;
-    constexpr float kAreaRadiusMin = 20.f, kAreaRadiusMax = 2000.f, kAreaXYMax = 20000.f, kAreaZMax = 5000.f;
+    // unverified in game. kRecordSize (0xD8) is what isRecord checks. That the allocation extends past 0xD8 is NOT
+    // evidenced (the notes show a 16-byte allocator header in front of the record, nothing about its size), so every
+    // read past 0xD8 goes through the fault-guarded peek and a failed read just skips that value/record.
     const Ped me = game::me();
     const bool havePlayer = game::exists(me);
     const Vector3 pp = havePlayer ? game::coords(me) : Vector3{};
-    bool have = false, bestContains = false, inside = false;
-    float bx = 0.f, by = 0.f, bz = 0.f, br = 0.f, bd = 0.f, bestD2 = 0.f;
+    bool have = false, bestContains = false;
+    float bx = 0.f, by = 0.f, bz = 0.f, br = 0.f, bestD2 = 0.f;
     int btier = 0;
+    struct Line { uintptr_t at; AreaProbe pr; bool used; };
+    Line lines[4];
+    int nlines = 0, validated = 0;
+    uintptr_t firstAt = 0;
     for (const Rec& r : g_recs) {
-        uint32_t tier = 0;
-        if (!isRecord(r.at, &tier)) continue;  // the game ended this record since the list was made
-        float p[3];
-        float rad = 0.f;
-        if (!peek(r.at + kAreaPosOff, p, sizeof p) || !peek(r.at + kAreaRadiusOff, &rad, sizeof rad)) continue;
-        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(rad)) continue;
-        if (std::fabs(p[0]) > kAreaXYMax || std::fabs(p[1]) > kAreaXYMax || std::fabs(p[2]) > kAreaZMax) continue;
-        if (std::fabs(p[0]) < 1.f && std::fabs(p[1]) < 1.f) continue;  // (0,0): never a real search centre
-        if (rad < kAreaRadiusMin || rad > kAreaRadiusMax) continue;
-        ++a.validRecords;
-        const float dx = pp.x - p[0], dy = pp.y - p[1];  // 2D: z is not used for the inside test
-        const float d2 = havePlayer ? dx * dx + dy * dy : 0.f;
-        const bool contains = havePlayer && d2 <= rad * rad;
-        if (!have || (contains && !bestContains) || (contains == bestContains && d2 < bestD2)) {
-            have = true;
-            bestContains = contains;
-            bx = p[0]; by = p[1]; bz = p[2]; br = rad; btier = tierOf(tier); bestD2 = d2;
-            bestD2 = d2;
+        uint32_t tierRaw = 0;
+        if (!isRecord(r.at, &tierRaw)) continue;  // the game ended this record since the list was made
+        const AreaProbe pr = areaProbe(r.at, tierRaw, pp, havePlayer);
+        if (firstAt == 0) firstAt = r.at;
+        ++validated;
+        if (pr.reject == 0) {
+            ++a.validRecords;
+            if (!have || (pr.contains && !bestContains) || (pr.contains == bestContains && pr.d2 < bestD2)) {
+                have = true;
+                bestContains = pr.contains;
+                bx = pr.v[0]; by = pr.v[1]; bz = pr.v[2]; br = pr.v[3]; btier = pr.tier; bestD2 = pr.d2;
+            }
+        }
+        if (nlines < 4) { lines[nlines].at = r.at; lines[nlines].pr = pr; lines[nlines].used = false; ++nlines; }
+    }
+    std::string msg;
+    if (have) {
+        a.valid = true; a.inside = bestContains; a.x = bx; a.y = by; a.z = bz; a.radius = br; a.tier = btier;
+        a.distance = std::sqrt(bestD2);
+        bool marked = false;
+        int differ = 0;
+        for (int i = 0; i < nlines; ++i) {
+            Line& ln = lines[i];
+            if (ln.pr.reject != 0) continue;
+            if (!marked && ln.pr.v[0] == bx && ln.pr.v[1] == by && ln.pr.v[2] == bz && ln.pr.v[3] == br) { ln.used = true; marked = true; }
+            if (std::fabs(ln.pr.v[0] - bx) > 1.f || std::fabs(ln.pr.v[1] - by) > 1.f || std::fabs(ln.pr.v[3] - br) > 1.f) ++differ;
+        }
+        a.differ = differ;
+        char sum[320];
+        std::snprintf(sum, sizeof sum, "x %s y %s z %s radius %s tier %d, player %.1f m away, %s; %d record(s) known, %d read now, %d usable",
+                      areaNum(bx).c_str(), areaNum(by).c_str(), areaNum(bz).c_str(), areaNum(br).c_str(), btier,
+                      double(a.distance), bestContains ? "inside" : "outside", a.records, validated, a.validRecords);
+        msg = sum;
+    } else {
+        char sum[160];
+        std::snprintf(sum, sizeof sum, "no usable area; %d record(s) known, %d read now, %d usable", a.records, validated, a.validRecords);
+        msg = sum;
+    }
+    // Raw values of each validated record (first 4), used or rejected, so wrong offsets and disagreeing records show.
+    for (int i = 0; i < nlines; ++i) {
+        const AreaProbe& pr = lines[i].pr;
+        const std::string sx = pr.ok[0] ? areaNum(pr.v[0]) : std::string("unreadable");
+        const std::string sy = pr.ok[1] ? areaNum(pr.v[1]) : std::string("unreadable");
+        const std::string sz = pr.ok[2] ? areaNum(pr.v[2]) : std::string("unreadable");
+        const std::string sr = pr.ok[3] ? areaNum(pr.v[3]) : std::string("unreadable");
+        char ln[400];
+        std::snprintf(ln, sizeof ln, "\n  record %d at %p: +0x100 x %s, +0x104 y %s, +0x108 z %s, +0x110 radius %s; tier %d: %s%s",
+                      i + 1, reinterpret_cast<void*>(lines[i].at), sx.c_str(), sy.c_str(), sz.c_str(), sr.c_str(),
+                      pr.tier, areaRejectText(pr.reject), lines[i].used ? " (chosen)" : "");
+        msg += ln;
+    }
+    if (validated > nlines) {
+        char more[96];
+        std::snprintf(more, sizeof more, "\n  (+%d more record(s) not shown)", validated - nlines);
+        msg += more;
+    }
+    // Every record rejected: dump the first record's bytes 0xE0..0x12F as 32-bit words (hex and float), one word per
+    // guarded peek, once per distinct record per session (at most 4 records), to find the real offsets from one log.
+    if (!have && firstAt != 0) {
+        static std::set<uintptr_t> dumped;
+        if (dumped.find(firstAt) == dumped.end() && dumped.size() < 4) {
+            dumped.insert(firstAt);
+            char head[160];
+            std::snprintf(head, sizeof head, "\n  raw words of the first record, bytes 0xE0..0x12F (hypothesis offsets +0x100 x/y/z and +0x110 radius):");
+            msg += head;
+            for (int w = 0; w < 20; ++w) {
+                const size_t off = 0xE0 + size_t(w) * 4;
+                uint32_t bits = 0;
+                char wb[96];
+                if (peek(firstAt + off, &bits, sizeof bits)) {
+                    float fv = 0.f;
+                    std::memcpy(&fv, &bits, sizeof fv);
+                    std::snprintf(wb, sizeof wb, "\n    +0x%02X: %08X (%s)", unsigned(off), unsigned(bits), areaNum(fv).c_str());
+                } else {
+                    std::snprintf(wb, sizeof wb, "\n    +0x%02X: unreadable", unsigned(off));
+                }
+                msg += wb;
+            }
         }
     }
-    if (!have) return a;
-    // Any other usable record that disagrees with the chosen area (more than 1 m / 1 m radius different).
-    for (const Rec& r : g_recs) {
-        uint32_t tier = 0;
-        if (!isRecord(r.at, &tier)) continue;
-        float p[3];
-        float rad = 0.f;
-        if (!peek(r.at + kAreaPosOff, p, sizeof p) || !peek(r.at + kAreaRadiusOff, &rad, sizeof rad)) continue;
-        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(rad)) continue;
-        if (std::fabs(p[0]) > kAreaXYMax || std::fabs(p[1]) > kAreaXYMax || std::fabs(p[2]) > kAreaZMax) continue;
-        if (std::fabs(p[0]) < 1.f && std::fabs(p[1]) < 1.f) continue;
-        if (rad < kAreaRadiusMin || rad > kAreaRadiusMax) continue;
-        if (std::fabs(p[0] - bx) > 1.f || std::fabs(p[1] - by) > 1.f || std::fabs(rad - br) > 1.f) ++a.differ;
-    }
-    a.valid = true; a.inside = bestContains; a.x = bx; a.y = by; a.z = bz; a.radius = br; a.tier = btier;
-    a.distance = std::sqrt(bestD2);
-    // One line for the next game log, to compare with the minimap circle: on change, at most every 10 s while it stays the same.
+    // Rate limit: a changed report at most every 2 s, an unchanged one every 10 s.
     static double g_logAt = -1e9;
     static std::string g_logSig;
-    char sig[96];
-    std::snprintf(sig, sizeof sig, "%.0f,%.0f,%.0f,%.0f,%d,%d", double(bx), double(by), double(bz), double(br), btier, bestContains ? 1 : 0);
-    if (g_logSig != sig || now - g_logAt >= 10.0) {
-        g_logSig = sig;
+    const bool changed = msg != g_logSig;
+    if (now - g_logAt >= (changed ? 2.0 : 10.0)) {
+        g_logSig = msg;
         g_logAt = now;
         util::log("heat: area (hypothesis: record+0x100 x,y,z and record+0x110 radius; expected to match the search circle, "
-                  "unverified in game): x %.1f y %.1f z %.1f radius %.1f tier %d, player %.1f m away, %s; %d record(s) known, "
-                  "%d with a usable area%s",
-                  double(bx), double(by), double(bz), double(br), btier, double(a.distance), bestContains ? "inside" : "outside",
-                  a.records, a.validRecords,
-                  a.differ > 0 ? "; other usable record(s) disagree" : "");
+                  "unverified in game): %s", msg.c_str());
     }
     return a;
 }
