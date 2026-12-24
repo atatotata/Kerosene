@@ -480,17 +480,6 @@ bool* faceIcon() { return &g_faceIcon; }
 bool* carIcon() { return &g_carIcon; }
 void iconsChanged() { icons(); }
 
-Area heatArea() {  // World API heat_area_get (fork ABI 1.18): UI fiber only
-    Area a;
-    if (getGameVersion() != KEROSENE_GAME_BUILD) {
-        a.unsupported = true;
-        return a;
-    }
-    const double now = util::now();
-    const bool watched = now - g_wantAt.load() < kWantWatch;
-    a.looking = busy() || g_recs.empty() || (watched && (g_wantPositive || now < g_wantPositiveUntil));
-    a.records = int(g_recs.size());
-    if (g_recs.empty()) return a;
 // 1.18 (heat_area_get) helpers. Offsets are a hypothesis (see the comment in heatArea); every read is fault-guarded.
 struct AreaProbe {
     bool ok[4] = {};        // x (+0x100), y (+0x104), z (+0x108), radius (+0x110), each read on its own
