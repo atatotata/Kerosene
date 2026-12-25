@@ -728,6 +728,14 @@ bool isShootingGuarded(H p) {
     __try { return vh::invoke<BOOL>(kId, E(p)) != FALSE; }
     __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "IS_PED_SHOOTING"); return false; }
 }
+// IS_PED_DOING_DRIVEBY as the SDK's natives.h has it (0xE4070D404D3F7933). Read-only, fault-guarded like
+// isShootingGuarded: false when the ped is invalid, the native is unusable, or the call faults.
+bool isDoingDriveByGuarded(H p) {
+    constexpr uint64_t kId = 0xE4070D404D3F7933ull;  // IS_PED_DOING_DRIVEBY, SDK natives.h
+    if (!p.valid() || !nativeUsable(kId)) return false;
+    __try { return vh::invoke<BOOL>(kId, E(p)) != FALSE; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "IS_PED_DOING_DRIVEBY"); return false; }
+}
 // _REMOVE_PED_WEAPONS_OF_TYPE(ped, carry class): the game's own remove for everything a ped carries of one class
 // (3 long gun, 2 handgun, 1 one-of-a-kind), as weapons.cpp clearKind calls it. Worker fiber only, as clearKind is.
 bool removeWeaponsOfTypeGuarded(H p, int carryClass) {

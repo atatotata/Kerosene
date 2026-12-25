@@ -290,6 +290,12 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Changed
 
+- **`ped_give_weapon` equip on a ped seated in a vehicle now logs what the game really holds**: the equip step is the
+  same `SET_CURRENT_PED_WEAPON` as on foot (nothing else is used or documented for a seat; on foot unchanged). For a
+  seated ped, one log line per requested weapon hash per 1 s (8 round-robin slots) records the ped, vehicle,
+  requested hash, the held hash before and after the equip (polled at most 8 frames; the ped is re-checked after
+  each wait and a ped gone during the wait returns `KEROSENE_BAD_HANDLE`) and a fault-guarded `IS_PED_DOING_DRIVEBY`
+  read. Diagnostic only, not yet tested in game; no ABI or header change.
 - **`ped_give_weapon` accepts a ped the addon itself spawned with `spawn_ped`**: besides the World API peds and
   adopted peds it already accepted, a living ped from the addon's own `spawned` list is accepted too, so an addon
   can arm peds it created with the simple spawn calls. Every other ownership check is unchanged.
