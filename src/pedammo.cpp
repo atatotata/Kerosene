@@ -14,9 +14,10 @@
 //     edge, anything else 4/s). Rounds are whole; the remainder is carried to the next poll;
 //   * at 0, with KEROSENE_AMMO_STRIP_WHEN_EMPTY, the entry is "spent": the ped's carry class for that gun is removed
 //     with _REMOVE_PED_WEAPONS_OF_TYPE (posted to the worker, as weapons.cpp clearKind runs it) and the ped falls
-//     back to its other guns, melee or unarmed. A spent entry is never refilled for the same gun by a set: untrack
-//     it first (a set without KEROSENE_AMMO_FINITE, or untrack()) to resupply that gun. Without the flag the count
-//     just sits at 0 for the addon to act on.
+//     back to its other guns, melee or unarmed. A set of 0 with the flag is spent at once (the next poll strips it).
+//     A spent entry is never refilled for the same gun by a set: untrack it first (a set without
+//     KEROSENE_AMMO_FINITE, or untrack()) to resupply that gun. Without the flag the count just sits at 0 for the
+//     addon to act on.
 // It is an estimate: the rates are typical ones, a gun fired once per poll edge costs 1, and a resupply the addon does
 // not report through ped_ammo_set is invisible. Nothing here runs for peds that are not tracked.
 #include "kerosene.h"
@@ -147,6 +148,7 @@ int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, 
         weapon = engine::ped::heldWeapon(ped);
         if (!isGun(weapon)) weapon = 0;  // no gun in hand yet: wait for one (a knife or empty hands names no gun)
     }
+    Entry* cur = e;
     if (e) {
         // H2: an entry that ran out and was stripped for this same gun stays spent; a set does not revive it. Untrack
         // first (set without KEROSENE_AMMO_FINITE, or untrack()) to resupply the same gun.
@@ -166,6 +168,17 @@ int32_t set(engine::Handle ped, uint32_t weapon, int32_t total, uint32_t flags, 
         g_entries.push_back({ped, owner, weapon, total, flags,
                              weapon ? int(weapons::fireClass(weapon)) : int(weapons::kFireOther), 0.0, now,
                              false, false, false, 0.0});
+        cur = &g_entries.back();
+    }
+    // A finite set of 0 with the strip flag is dry already: spent for this gun like an entry that fired its last
+    // round, so the next poll strips it through the same postStrip path (and a later set for the same gun cannot
+    // revive it). A set without the flag keeps its 0 count as before. weapon == 0 (no gun in hand yet) is left
+    // unstripped here; tick() marks it spent once a gun appears in hand.
+    if (weapon && total <= 0 && (flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY)) {
+        cur->rounds = 0;
+        cur->stripped = true;
+        cur->posted = false;
+        cur->retryAt = 0.0;
     }
     // A ped's normal setting: it reloads, it just doesn't get a bottomless clip. The only value passed here.
     engine::ped::setInfiniteClipGuarded(ped, false);
@@ -236,6 +249,12 @@ void tick(double now) {
             e.lastPoll = now;
         }
         if (e.rounds <= 0) {  // empty: the count sits at 0 until resupplied; a strip not yet queued is retried
+            // A set at 0 with the strip flag (also one made before a gun was in hand) is dry like an entry that fired
+            // its last round: strip it through the same path (set() already marks it; this covers weapon == 0 sets).
+            if (!e.stripped && e.weapon != 0 && (e.flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY)) {
+                e.stripped = true;
+                e.retryAt = 0.0;
+            }
             if (e.stripped && !e.posted && now >= e.retryAt) postStrip(e, now);
             ++i;
             continue;

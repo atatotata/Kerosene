@@ -323,6 +323,16 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Fixed
 
+- **Finite ped ammo: a set of 0 rounds with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` now strips the gun**: `ped_ammo_set`
+  with FINITE|STRIP at 0 used to leave the entry unstripped at 0 (only a poll after firing the last round marked it
+  spent). It is now marked spent at once and the next poll removes the gun's carry class through the same strip job
+  (also when the set named no gun hash and a gun appears in hand later). A set for a spent, stripped entry of the
+  same gun still does not revive it; sets without STRIP, untracking and the one entry per (owner, ped) rule are
+  unchanged. Not verified in game.
+- **Seated `ped_give_weapon` diagnostic wait runs only when it logs**: `api_ped_give_weapon` waited up to 8 frames on
+  every in-vehicle equip give even when its seated-equip log line was rate-limited. The wait now runs only when a
+  line will really be logged; the equip call and the on-foot path are unchanged, and a ped deleted during the wait
+  still returns `KEROSENE_BAD_HANDLE`. Not verified in game.
 - **World API placement checked `AVOID_ROOF` on the ring fallback near the player**: when the ring search found no
   valid candidate, the fallback (including the 1.5-4 m scatter and `spawn_ped_placed`'s nudge) skipped the roof /
   interior check and could return a point over 6 m above or below the player or in another interior when the player

@@ -2709,19 +2709,8 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
         const engine::Handle veh = engine::ped::vehicleUsing(p);
         const uint32_t heldBefore = engine::ped::heldWeapon(p);
         engine::ped::setCurrentWeapon(p, weapon_hash);
-        uint32_t heldAfter = engine::ped::heldWeapon(p);
-        for (int i = 0; i < 8 && heldAfter != weapon_hash; ++i) {
-            WAIT(0);
-            if (!engine::entity::exists(p)) break;  // the ped was deleted while waiting: stop reading it
-            heldAfter = engine::ped::heldWeapon(p);
-        }
-        // The addon record lives in g_addons for the life of the process (entries are never erased), but it may
-        // have been switched off / unloaded while waiting: look it up again, exactly like a fresh call.
-        a = byContext(ctx);
-        if (!a) return KEROSENE_NOT_ACTIVE;
-        if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;  // gone during the wait: same code as a gone ped at entry
-        const bool driveby = engine::ped::isDoingDriveByGuarded(p);
-        const double now = util::now();
+        // The wait for the game to apply the equip (up to 8 frames) runs only when this call will really log a line
+        // (one per requested hash per 1 s). A rate-limited call returns at once; the equip call itself is unchanged.
         Addon::SeatedEquipSlot* slot = nullptr;
         for (auto& s : a->seatedEquipLog)
             if (s.hash == weapon_hash) {
@@ -2733,8 +2722,23 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
             slot->hash = weapon_hash;
             slot->at = -1e9;
         }
-        if (now - slot->at >= 1.0) {
-            slot->at = now;
+        const double now0 = util::now();
+        if (now0 - slot->at >= 1.0) {
+            uint32_t heldAfter = engine::ped::heldWeapon(p);
+            for (int i = 0; i < 8 && heldAfter != weapon_hash; ++i) {
+                WAIT(0);
+                if (!engine::entity::exists(p)) break;  // the ped was deleted while waiting: stop reading it
+                heldAfter = engine::ped::heldWeapon(p);
+            }
+            // The addon record lives in g_addons for the life of the process (entries are never erased), but it may
+            // have been switched off / unloaded while waiting: look it up again, exactly like a fresh call.
+            a = byContext(ctx);
+            if (!a) return KEROSENE_NOT_ACTIVE;
+            // Gone during the wait: same code as a gone ped at entry. On the addon side KEROSENE_BAD_HANDLE is not a
+            // failed give of this weapon hash (Ped War's weaponGiveAttempt does not count it towards the blacklist).
+            if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;
+            const bool driveby = engine::ped::isDoingDriveByGuarded(p);
+            slot->at = util::now();
             util::log("addon %s: ped_give_weapon seated equip: ped %016llX%016llX vehicle %016llX%016llX requested %08X, held %08X before, %08X after, driveby %d",
                       a->info.id, (unsigned long long)p.a, (unsigned long long)p.b, (unsigned long long)veh.a,
                       (unsigned long long)veh.b, weapon_hash, heldBefore, heldAfter, driveby ? 1 : 0);
