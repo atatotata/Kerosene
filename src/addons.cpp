@@ -2733,6 +2733,25 @@ int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapo
     return pedammo::set(p, w, total, flags, a);  // OK, or LIMIT when this addon's tracking cap is full
 }
 
+// 1.19 (fork ABI minor 19): remove every weapon a ped carries in the game's carry class of weapon_hash (3 long gun,
+// 2 handgun, 1 one-of-a-kind: the whole class, not only that one gun). Built on engine::ped::removeWeaponsOfTypeGuarded
+// (the guarded _REMOVE_PED_WEAPONS_OF_TYPE call pedammo's strip already uses), not a new native. The addon only holds
+// weapon hashes, so the host resolves the carry class with carry::weaponClass (0 not limited and -1 unknown are
+// KEROSENE_BAD_ARG: the game's removal only takes the three classes). Worker fiber only, as that removal is.
+int32_t KEROSENE_CALL api_ped_remove_weapon_class(void* ctx, KeroHandle ped, uint32_t weapon_hash) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
+    if (!weapon_hash) return KEROSENE_BAD_ARG;
+    // Same fiber rule as ped_give_weapon and ped_ammo_set: the removal is worker-fiber work.
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    const int cls = carry::weaponClass(weapon_hash);  // 3 long gun, 2 handgun, 1 one-of-a-kind, 0 not limited, -1 unknown
+    if (cls < 1 || cls > 3) return KEROSENE_BAD_ARG;   // not limited / unknown: nothing this removal may take
+    if (!engine::ped::removeWeaponsOfTypeGuarded(p, cls)) return KEROSENE_ERROR;
+    return KEROSENE_OK;
+}
+
 int32_t KEROSENE_CALL api_item_give(void* ctx, uint32_t item, int32_t count) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4872,6 +4891,7 @@ void fillApi(Addon& a) {
     t.freecam_pos = api_freecam_pos;
     t.ped_vehicle_combat = api_ped_vehicle_combat;
     t.heat_area_get = api_heat_area_get;
+    t.ped_remove_weapon_class = api_ped_remove_weapon_class;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {

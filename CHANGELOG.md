@@ -7,12 +7,25 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ## Unreleased
 
-**World API ABI minor 18 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
+**World API ABI minor 19 on top of upstream v0.14.5-alpha (all official 1.2 and 1.3 fields precede the fork tail): removing a ped's weapons of a carry class (`ped_remove_weapon_class`, the guarded `_REMOVE_PED_WEAPONS_OF_TYPE`), crew spawning with an explicit crew model (`spawn_vehicle_crew_model`, `spawn_air_crew_model`, `spawn_boat_crew_model`), the wanted state (`wanted_state_get`: the wanted stars, the law's wanted score and the red heat stars, with an on-demand look for the police records while it is polled), the Model Changer ped catalog with body-copy state (`body_shape_model_count`, `body_shape_model_info`) and exact body-control copying from the nearest live NPC of a chosen catalog model onto the story character (`body_shape_copy_from_model`), a configurable per-addon owned-ped cap (`world_ped_limit`, default 48, 8..512 in Addon Settings > Limits > Max World Peds), exact absolute body-control copying from another living human ped onto the story character being played (`body_shape_copy_*`), per-model Body Shape profiles for non-story human player models (`body_shape_*`) and a remembered Model Changer takeover with Auto-Resume (`takeover_*`).**
 
 **Crew spawning with a chosen crew model for addons; Wanted state for addons (stars, law wanted score, red heat stars); Model catalog body copy onto the story character; exact body copy onto Jason/Lucia; Body Shape for non-story models; remembered takeover and Auto-Resume.**
 
 ### Added
 
+- **`ped_remove_weapon_class`** (World API fork ABI minor 19; appended after `heat_area_get`;
+  `KEROSENE_ADDON_ABI_MINOR` is 19, existing fields and their layout untouched): `ped_remove_weapon_class(ctx, ped,
+  weapon_hash)` removes every weapon the ped carries in the game's carry class of `weapon_hash` (3 long gun, 2
+  handgun, 1 one-of-a-kind), the whole class rather than only that one gun, through the same guarded
+  `_REMOVE_PED_WEAPONS_OF_TYPE` call (`engine::ped::removeWeaponsOfTypeGuarded`) that pedammo's strip of an empty gun
+  already uses; no new native, nothing dropped or stored, body-carried weapons only. The addon passes a hash and the
+  host resolves its carry class with `carry::weaponClass` (0 not limited and -1 unknown are refused). The ped must be
+  alive and owned or spawned by the calling addon. Returns `OK`; `BAD_ARG` (`weapon_hash` 0, or a carry class other
+  than the three; nothing removed); `BAD_HANDLE` (gone, dead, not a ped, or not this addon's ped); `WRONG_FIBER`
+  outside the worker fiber (worker fiber only, like `ped_give_weapon`); `ERROR` (the removal native is unusable on
+  this game build or faulted); `NOT_ACTIVE`. Whether the game's own removal behaves for every NPC ped is **unverified
+  in game**; added for Ped War's tier upgrade, which removes an old long gun (or handgun) class from an owned fighter
+  before giving the new tier gun.
 - **`heat_area_get`** (World API fork ABI minor 18; appended after `ped_vehicle_combat`; `KEROSENE_ADDON_ABI_MINOR` is
   18, existing fields and their layout untouched): `heat_area_get(ctx, &out)` returns the police search area from the
   heat records the `wanted_state_get` watch already knows (no new scan, no writes, no memory search; the records are
