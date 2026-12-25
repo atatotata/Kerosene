@@ -314,19 +314,26 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   his feet; same-building evidence from the player's trusted interior id or a clear chest-height line plus an interior
   id or a roof overhead at the candidate (only finished shape probes count); standing room from a headroom probe and
   four 0.5 m wall rays; separation from live nearby peds and placements of the last 5 s on that floor instead of the
-  64-point outdoor memory. Phases: the requested ring (at most 24 of the 48 probes), then points around the player
-  out to the ring's reach with the clear distance relaxed 8 -> 5 -> 3 m (never under 3 m), then for war queries
-  confirmed street-level points outside within 60 m (AVOID_ROAD respected). Under a roof with a trusted interior id
-  the old pavement ring, ring fallback and scatter no longer accept anything; with a roof but the interior vote saying
-  outside (bridges, trees, awnings, id-0 buildings) the old search runs first and the indoor search follows it when it
-  failed (ally calls skip the old paths). `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64; Ped War ally calls set it)
-  skips the street fallback: indoor floor or `KEROSENE_NOT_FOUND`. One frame wait before every second full candidate
-  with addon and player re-checked; 48 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the
-  0.8 s cap when a street fallback may follow. Outdoor, road and water queries unchanged; hosts without the change
-  ignore the bit. Reject tally now splits `height`, `interior`, `no floor`, `blocked`; methods "indoor floor",
-  "indoor floor+cover", "indoor floor (open)", "indoor floor (near player, N m clear)", "street fallback",
-  "street fallback (open)". `tests/indoor_spawn_test.cpp` checks the pure rules (cl here: 156 passed, 0 failed); not
-  yet tested in game.
+  64-point outdoor memory. Phases: the requested ring (at most 24 of 60 probes), then near steps around the player,
+  each with its own probe share (12/12/6/6), outer bound (40/14/8/14 m) and sample offsets, clear distance relaxed
+  8 -> 5 -> 3 m (never under 3 m); a step that runs out of its probes moves on to the next. Only for the
+  roof-but-not-inside gate with `NO_STREET`, a fourth step (`level floor in view`) also accepts a confirmed floor at
+  the player's level with a finished clear chest line and normal standing-room checks, no roof needed (never when the
+  interior id is trusted). Then, for war queries, confirmed street-level points outside within 60 m (AVOID_ROAD
+  respected). Under a roof with a trusted interior id the old pavement ring, ring fallback and scatter no longer
+  accept anything; with a roof but the interior vote saying outside (bridges, trees, awnings, id-0 buildings) the old
+  search runs first and the indoor search follows it when it failed (ally calls skip the old paths); for that gate an
+  old-path point within 60 m whose surface is at least 2.2 m above a floor at the player's level found just under it
+  is rejected as `roof`. `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64; Ped War ally calls set it) skips the street
+  fallback: indoor floor or `KEROSENE_NOT_FOUND`. One frame wait before every second full candidate with addon and
+  player re-checked; 60 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the 0.8 s cap when a
+  street fallback may follow. Outdoor, road and water queries unchanged (the old-path roof check never runs for
+  them); hosts without the change ignore the bit. Reject tally now splits `height`, `interior`, `no floor`,
+  `blocked`; methods "indoor floor", "indoor floor+cover", "indoor floor (open)",
+  "indoor floor (near player, N m clear)", "level floor in view", "street fallback", "street fallback (open)".
+  `tests/indoor_spawn_test.cpp` checks the pure rules and a sampling simulation with the real helpers (empty 6x6 m
+  room and 3x15 m corridor, 4000 seeds each: 4000/4000 queries hit in both; cl here: 234 passed, 0 failed); not yet
+  tested in game.
 - **`ped_give_weapon` equip on a ped seated in a vehicle now logs what the game really holds**: the equip step is the
   same `SET_CURRENT_PED_WEAPON` as on foot (nothing else is used or documented for a seat; on foot unchanged). For a
   seated ped, one log line per requested weapon hash per 1 s (8 round-robin slots) records the ped, vehicle,

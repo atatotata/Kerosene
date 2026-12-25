@@ -1946,18 +1946,27 @@ ring would only find the roof, so the host looks for the player's own floor inst
   a headroom hit or an unanswered headroom probe is `blocked`, and so are three of four rays touching within 0.4 m (an
   unanswered ray counts as touching). `OUT_OF_SIGHT` and the hard `NEAR_COVER` check still apply.
 - **Phases.** 1. The requested ring around `centre` (same golden-angle geometry; `PREFER_COVER` scores up to six
-  candidates with the 12-probe cover budget). Phase 1 may spend at most 24 of the 48 probes. Methods "indoor floor",
-  "indoor floor+cover", "indoor floor (open)". 2. Nearer the player, out to the reach of the requested ring (centre
-  distance plus `max_radius`, capped at 40 m), in three clearance steps: `avoid_player`, then at most 5 m, then at most
-  3 m (never under 3 m); eight samples along the line toward `centre` and sixteen around the player per step. Method
-  "indoor floor (near player, N m clear)". 3. Street fallback, war queries only: 16 ring samples and 8 scatters within
-  60 m of the player on confirmed street-level ground (z=1000 probe and a probe started at feet + 1.5 m agree within
-  0.75 m, nearest vehicle node within 3 m of that height, collision reports no interior there, not in the player's own
-  interior, and with `AVOID_ROAD` not within 4 m of a vehicle node), respecting `min_separation` and `avoid_player`.
-  Method "street fallback" or "street fallback (open)". With `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64) phase 3 is
-  skipped and the answer is `KEROSENE_NOT_FOUND`. Older hosts ignore the bit.
+  candidates with the 12-probe cover budget, after which the engine probe counter is re-armed to what is left). Phase
+  1 may spend at most 24 of the 60 probes (36 are reserved for the near steps). Methods "indoor floor",
+  "indoor floor+cover", "indoor floor (open)". 2. Near steps around the player, each with its own probe share
+  (12/12/6/6), its own outer bound around the player (40/14/8/14 m; the line samples stay inside that bound too) and
+  its own angle and radius offsets (radius biased toward the inner edge); a step that runs out of its share moves on
+  to the next one. Three clearance steps: `avoid_player`, then at most 5 m, then at most 3 m (never under 3 m); eight
+  samples along the line toward `centre` and 16-24 around the player per step. Method
+  "indoor floor (near player, N m clear)". A fourth step exists only for the roof-but-not-inside gate (bridge,
+  awning, tree, building with no interior id) with `KEROSENE_SPAWN_NO_STREET_FALLBACK`: a confirmed floor at the
+  player's level with a finished clear chest-height line from the player and the normal headroom and wall checks, no
+  roof or interior id needed. Method "level floor in view"; it never applies when the interior id is trusted. In the
+  roof-but-not-inside gate the old search also rejects, as `roof`, a point within 60 m whose z=1000 surface lies at
+  least 2.2 m above a floor at the player's level found just under it. 3. Street fallback, war queries only: 16 ring
+  samples and 8 scatters within 60 m of the player on confirmed street-level ground (z=1000 probe and a probe started
+  at feet + 1.5 m agree within 0.75 m, nearest vehicle node within 3 m of that height, collision reports no interior
+  there, not in the player's own interior, and with `AVOID_ROAD` not within 4 m of a vehicle node), respecting
+  `min_separation` and `avoid_player`. Method "street fallback" or "street fallback (open)". With
+  `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64) phase 3 is skipped and the answer is `KEROSENE_NOT_FOUND`. Older hosts
+  ignore the bit.
 
-Cost indoors: 48 placement probes plus the 12-probe cover budget; the indoor phases stop 0.25 s before the 0.8 s query
+Cost indoors: 60 placement probes plus the 12-probe cover budget; the indoor phases stop 0.25 s before the 0.8 s query
 budget when a street fallback may follow; one `WAIT(0)` before every second full candidate (0..13 frame waits, at most
 14 with the existing collision waits), with the addon, the player's position and the building re-checked after each
 wait and the search stopping without placing if they changed; no collision waits. The reject tally adds `height`,

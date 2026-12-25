@@ -4,6 +4,7 @@
 #include "../src/indoor_spawn.h"
 #include "../include/kerosene_addon.h"
 
+#include <algorithm>
 #include <cstdio>
 
 static int g_fail = 0, g_pass = 0;
@@ -36,6 +37,51 @@ static EvidenceIn base() {
     in.roofZ = 16.f;
     in.floorZ = 13.f;
     return in;
+}
+
+// ---- deterministic simulation of the near-phase sampling with the real helpers ----
+// An empty room is a rectangle (half extents hx, hy) around the player (origin, feet at floor level): only points
+// inside it have the player's floor (outside, the low probe answers a lower surface = Height, a cheap reject that
+// spends no shape probe); no live peds, no remembered points. War query: ring 17.5..25 m around an anchor 20 m away
+// on +x, avoid_player 8 m, the seed-driven start angle and fraction computed as findSpawnPoint does. Inside the room
+// the first candidate spends 6 probes and passes (trusted interior id, empty room, full step share), so "hit" means
+// the samples of the near steps (indoor::kIndoorStepLineTries / kIndoorStepRingTries, nearStepBounds, nearRadius,
+// stepFrac, stepAngle, lineFrac, lineSide) landing at least once inside the room. Phase 1 cannot accept here: every
+// point of this room is under 8 m from the player.
+struct SimResult {
+    int queries = 0;
+    int hits = 0;
+};
+static bool roomFloor(float x, float y, float hx, float hy) { return std::fabs(x) < hx && std::fabs(y) < hy; }
+static SimResult simulateRoom(float hx, float hy, int seedFirst, int seedCount) {
+    SimResult r;
+    for (int sd = seedFirst; sd < seedFirst + seedCount; ++sd) {
+        const uint32_t seed = uint32_t(sd) * 2654435761u;
+        const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f;
+        const float startFrac = float(seed % 1000u) / 1000.f;
+        ++r.queries;
+        bool hit = false;
+        for (int step = 0; step < indoor::kIndoorAvoidSteps && !hit; ++step) {
+            float inner = 0.f, outer = 0.f;
+            if (!indoor::nearStepBounds(20.f, 25.f, 8.f, step, &inner, &outer)) continue;
+            const int lineTries = indoor::kIndoorStepLineTries[step];
+            const float hi = std::min(20.f, outer);
+            for (int k = 0; k < lineTries && !hit; ++k) {
+                const float d = inner + (hi - inner) * indoor::nearRadius(0.f, 1.f, indoor::lineFrac(lineTries, step, k));
+                const float side = indoor::lineSide(step, k);
+                if (roomFloor(d, side, hx, hy) && std::hypot(d, side) >= inner) hit = true;
+            }
+            const int ringTries = indoor::kIndoorStepRingTries[step];
+            for (int i = 0; i < ringTries && !hit; ++i) {
+                const float rad = indoor::nearRadius(inner, outer, indoor::stepFrac(startFrac, step, i));
+                const float ang = indoor::stepAngle(startAngle, step, i);
+                const float x = std::cos(ang) * rad, y = std::sin(ang) * rad;
+                if (roomFloor(x, y, hx, hy) && std::hypot(x, y) >= inner) hit = true;
+            }
+        }
+        if (hit) ++r.hits;
+    }
+    return r;
 }
 
 int main() {
@@ -105,16 +151,39 @@ int main() {
     // ---- budget and reserve ----
     CHECK(indoor::indoorDeadline(10.0, 0.8, 0.25, true) == 10.0 + 0.55);
     CHECK(indoor::indoorDeadline(10.0, 0.8, 0.25, false) == 10.0 + 0.8);
-    CHECK(indoor::indoorPhaseMaySpend(48, 24, 6));
-    CHECK(indoor::indoorPhaseMaySpend(30, 24, 6));
-    CHECK(!indoor::indoorPhaseMaySpend(29, 24, 6));
+    CHECK(indoor::indoorPhaseMaySpend(60, indoor::indoorPhase1Reserve(), 6));
+    CHECK(indoor::indoorPhaseMaySpend(42, indoor::indoorPhase1Reserve(), 6));
+    CHECK(!indoor::indoorPhaseMaySpend(41, indoor::indoorPhase1Reserve(), 6));
     CHECK(indoor::indoorPhaseMaySpend(6, 0, 6));
     CHECK(!indoor::indoorPhaseMaySpend(5, 0, 6));
-    // A phase-1 ring of 48 probes: 24 probes / 6 per candidate = 4 candidates, the rest (24) is left for phase 2.
-    CHECK(indoor::kIndoorProbeBudget == 48);
-    CHECK(indoor::kIndoorNearReserve == 24);
+    // 60 probes: phase 1 ring at most 24 (leave 36 for the near steps) = 4 candidates, steps 12/12/6/6.
+    CHECK(indoor::kIndoorProbeBudget == 60);
+    CHECK(indoor::indoorPhase1Reserve() == 36);
+    CHECK(indoor::kIndoorProbeStepCaps[0] == 12);
+    CHECK(indoor::kIndoorProbeStepCaps[1] == 12);
+    CHECK(indoor::kIndoorProbeStepCaps[2] == 6);
+    CHECK(indoor::kIndoorProbeStepCaps[3] == 6);
     CHECK(indoor::kIndoorProbesPerCandidate == 6);
     CHECK(indoor::kSpawnBudgetS == 0.8);
+    CHECK(indoor::stepReserveAfter(-1) == 36);
+    CHECK(indoor::stepReserveAfter(0) == 24);
+    CHECK(indoor::stepReserveAfter(1) == 12);
+    CHECK(indoor::stepReserveAfter(2) == 6);
+    CHECK(indoor::stepReserveAfter(3) == 0);
+    // Per-step share: a step that spends its own cap stops, and later steps keep their reserve.
+    CHECK(indoor::indoorStepMaySpend(60, 0, 0));
+    CHECK(indoor::indoorStepMaySpend(60, 6, 0));
+    CHECK(!indoor::indoorStepMaySpend(60, 12, 0));   // step 0 cap 12
+    CHECK(indoor::indoorStepMaySpend(24, 0, 1));
+    CHECK(indoor::indoorStepMaySpend(24, 6, 1));
+    CHECK(!indoor::indoorStepMaySpend(24, 12, 1));
+    CHECK(indoor::indoorStepMaySpend(12, 0, 2));
+    CHECK(!indoor::indoorStepMaySpend(12, 6, 2));    // step 2 cap 6: one full candidate
+    CHECK(indoor::indoorStepMaySpend(6, 0, 3));
+    CHECK(!indoor::indoorStepMaySpend(5, 0, 3));
+    CHECK(indoor::indoorStepMaySpend(11, 0, 3));     // last step still bounded by its own cap
+    CHECK(!indoor::indoorStepMaySpend(60, 0, 4));    // no step 4
+    CHECK(!indoor::indoorStepMaySpend(60, 0, -1));
 
     // ---- relaxed clear distance indoors: avoid_player, then 5 m, then 3 m, never below 3 m ----
     CHECK(indoor::relaxedAvoid(8.f, 0) == 8.f);
@@ -263,6 +332,74 @@ int main() {
     CHECK(!indoor::streetBlockedByRoad(false, true, 1.0f));
     CHECK(!indoor::streetBlockedByRoad(true, false, 1.0f));
 
+    // ---- near steps: each has its own outer bound, angles and fractions ----
+    {
+        float in = 0.f, out = 0.f;
+        CHECK(indoor::kIndoorStepCount == 4);
+        CHECK(indoor::nearOuterCap(0) == 40.f);
+        CHECK(indoor::nearOuterCap(1) == 14.f);
+        CHECK(indoor::nearOuterCap(2) == 8.f);
+        CHECK(indoor::nearOuterCap(3) == 14.f);
+        // War query: ring 17.5..25 m about a centre 20 m away, avoid 8 m.
+        CHECK(indoor::nearStepBounds(20.f, 25.f, 8.f, 0, &in, &out));
+        CHECK(in == 8.f && out == 40.f);
+        CHECK(indoor::nearStepBounds(20.f, 25.f, 8.f, 1, &in, &out));
+        CHECK(in == 5.f && out == 14.f);
+        CHECK(indoor::nearStepBounds(20.f, 25.f, 8.f, 2, &in, &out));
+        CHECK(in == 3.f && out == 8.f);
+        CHECK(indoor::nearStepBounds(20.f, 25.f, 8.f, 3, &in, &out));
+        CHECK(in == 3.f && out == 14.f);
+        // Ally call: ring 1..5 m about a centre 16 m away, avoid 8 m.
+        CHECK(indoor::nearStepBounds(16.f, 5.f, 8.f, 0, &in, &out));
+        CHECK(in == 8.f && out == 21.f);
+        CHECK(indoor::nearStepBounds(16.f, 5.f, 8.f, 1, &in, &out));
+        CHECK(in == 5.f && out == 14.f);
+        CHECK(indoor::nearStepBounds(16.f, 5.f, 8.f, 2, &in, &out));
+        CHECK(in == 3.f && out == 8.f);
+        // No ring when the bound is not wider than the clear distance by 1 m.
+        CHECK(indoor::nearStepBounds(0.f, 5.f, 8.f, 0, &in, &out) == false);
+        CHECK(indoor::nearStepBounds(0.f, 4.f, 3.f, 2, &in, &out));
+        CHECK(in == 3.f && out == 4.f);
+        // Steps do not repeat the same angles, fractions or line positions.
+        CHECK(indoor::stepAngle(1.f, 0, 0) == 1.f);
+        CHECK(std::fabs(indoor::stepAngle(1.f, 1, 0) - (1.f + indoor::kIndoorStepAngleShift)) < 1e-5f);
+        CHECK(indoor::stepFrac(0.f, 1, 0) != indoor::stepFrac(0.f, 0, 0));
+        CHECK(indoor::stepFrac(0.f, 2, 0) != indoor::stepFrac(0.f, 1, 0));
+        CHECK(indoor::stepFrac(0.9f, 3, 5) >= 0.f && indoor::stepFrac(0.9f, 3, 5) < 1.f);
+        CHECK(indoor::lineFrac(8, 0, 0) != indoor::lineFrac(8, 1, 0));
+        CHECK(indoor::lineFrac(8, 0, 0) >= 0.f && indoor::lineFrac(8, 0, 0) < 1.f);
+        CHECK(indoor::lineSide(0, 0) == 0.6f && indoor::lineSide(0, 1) == -0.6f);
+        CHECK(indoor::lineSide(1, 0) == -0.6f);
+        // Radius is biased toward the inner edge (frac^2).
+        CHECK(indoor::nearRadius(3.f, 8.f, 0.f) == 3.f);
+        CHECK(indoor::nearRadius(3.f, 8.f, 1.f) == 8.f);
+        CHECK(indoor::nearRadius(3.f, 8.f, 0.5f) == 3.f + 5.f * 0.25f);
+        CHECK(indoor::nearRadius(3.f, 8.f, -1.f) == 3.f);
+        CHECK(indoor::nearRadius(3.f, 8.f, 2.f) == 8.f);
+    }
+
+    // ---- level floor in view: only IndoorAfterOld with NO_STREET, never IndoorFirst ----
+    CHECK(indoor::levelFloorStepAllowed(Gate::IndoorAfterOld, true));
+    CHECK(!indoor::levelFloorStepAllowed(Gate::IndoorAfterOld, false));
+    CHECK(!indoor::levelFloorStepAllowed(Gate::IndoorFirst, true));
+    CHECK(!indoor::levelFloorStepAllowed(Gate::IndoorFirst, false));
+    CHECK(!indoor::levelFloorStepAllowed(Gate::Outdoor, true));
+    CHECK(indoor::levelFloorInView(true, true));
+    CHECK(!indoor::levelFloorInView(true, false));
+    CHECK(!indoor::levelFloorInView(false, true));
+    CHECK(!indoor::levelFloorInView(false, false));
+
+    // ---- old-path roof check for IndoorAfterOld: a roof over the player's own floor is rejected ----
+    CHECK(indoor::kOldRoofRange == 60.f);
+    CHECK(indoor::oldRoofAbovePlayerLevel(true, 10.f, 17.f, true, 13.f, 13.f));    // roof 4 m over his floor
+    CHECK(!indoor::oldRoofAbovePlayerLevel(true, 10.f, 13.1f, true, 13.f, 13.f));  // street at his level
+    CHECK(!indoor::oldRoofAbovePlayerLevel(true, 10.f, 15.f, true, 13.f, 13.f));   // only 2 m up: under kRoofClear
+    CHECK(!indoor::oldRoofAbovePlayerLevel(true, 10.f, 17.f, true, 4.f, 16.f));    // low floor is not his floor
+    CHECK(!indoor::oldRoofAbovePlayerLevel(true, 10.f, 17.f, false, 13.f, 13.f));  // low probe unanswered
+    CHECK(!indoor::oldRoofAbovePlayerLevel(true, 60.5f, 17.f, true, 13.f, 13.f));  // beyond 60 m: old acceptance
+    CHECK(indoor::oldRoofAbovePlayerLevel(true, 60.f, 17.f, true, 13.f, 13.f));
+    CHECK(!indoor::oldRoofAbovePlayerLevel(false, 10.f, 17.f, true, 13.f, 13.f));  // Outdoor / IndoorFirst never
+
     // ---- ring bounds around the player for the near phase ----
     {
         float in = 0.f, out = 0.f;
@@ -286,6 +423,19 @@ int main() {
         // Centre far away, small ring: out is dCentre + maxR inside the cap.
         CHECK(indoor::nearPlayerRing(30.f, 5.f, 8.f, 40.f, &in, &out));
         CHECK(in == 8.f && out == 35.f);
+    }
+
+    // ---- simulation: empty rooms, many seeds, real sampling helpers ----
+    {
+        const int kSeeds = 4000;
+        const SimResult sq = simulateRoom(3.f, 3.f, 1, kSeeds);      // 6 x 6 m, player in the centre
+        const SimResult cor = simulateRoom(1.5f, 7.5f, 1, kSeeds);   // 3 x 15 m corridor, player in the centre
+        const double sqPct = 100.0 * double(sq.hits) / double(sq.queries);
+        const double corPct = 100.0 * double(cor.hits) / double(cor.queries);
+        std::printf("sim 6x6 m room: %d of %d queries hit (%.1f%%)\n", sq.hits, sq.queries, sqPct);
+        std::printf("sim 3x15 m corridor: %d of %d queries hit (%.1f%%)\n", cor.hits, cor.queries, corPct);
+        CHECK(sq.hits * 100 >= sq.queries * 95);
+        CHECK(cor.hits * 100 >= cor.queries * 95);
     }
 
     // ---- World API 1.20: additive flag bit, no field changes ----

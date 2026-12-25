@@ -286,18 +286,20 @@ marked **N/A**, and say what to use instead.
   answers the roof), accepted within 1.5 m of his feet; evidence of the same building from his own interior id, or a
   clear chest-height line from him plus an interior id or a roof overhead at the candidate; standing room from one
   headroom probe and four wall/prop rays; separation from live nearby peds and placements of the last 5 s on that
-  floor. It tries the requested ring (at most 24 of its 48 probes), then points around the player out to the ring's
-  reach with the clear distance relaxed 8 -> 5 -> 3 m (never under 3 m), then, for war queries only, confirmed
-  street-level points outside within 60 m. `KEROSENE_SPAWN_NO_STREET_FALLBACK` (set by Ped War ally calls) drops that
-  last step, and the answer is KEROSENE_NOT_FOUND when nothing indoors qualifies. While the player is under a roof
-  with his interior id known, the old pavement ring no longer runs; with no interior id (bridges, trees, awnings,
-  buildings without one) the old search runs first and the indoor search only follows when it failed. Unverified in
-  game: whether the ground native honours a caller-chosen start height (if not it answers the roof and is rejected as
-  height) and whether the shape tests finish in the frame they are issued (a pending probe is never counted as clear
-  and shows as `blocked`). Limits: a floor more than 1.5 m from the player's feet, a room with no probe-visible
-  standing space and a neighbour behind a closed door without the same interior id get nothing; at most 48 probes
-  (+12 for cover) and up to 14 frames of waits per query; a small room may fit fewer peds than a wave asks for.
-  Details in `docs/ADDONS.md` (Placement).
+  floor. It tries the requested ring (at most 24 of its 60 probes), then near steps around the player with clear
+  distance relaxed 8 -> 5 -> 3 m (never under 3 m; each step has its own probe share and outer bound, 40/14/8 m, and
+  a step that runs out moves on), then, for war queries only, confirmed street-level points outside within 60 m.
+  `KEROSENE_SPAWN_NO_STREET_FALLBACK` (set by Ped War ally calls) drops that last step, and the answer is
+  KEROSENE_NOT_FOUND when nothing indoors qualifies; for a roof overhead with no interior id (awning, bridge, tree)
+  ally calls also accept a confirmed floor at the player's level in clear chest-line view ("level floor in view").
+  While the player is under a roof with his interior id known, the old pavement ring no longer runs; with no interior
+  id (bridges, trees, awnings, buildings without one) the old search runs first and the indoor search only follows
+  when it failed. Unverified in game: whether the ground native honours a caller-chosen start height (if not it
+  answers the roof and is rejected as height) and whether the shape tests finish in the frame they are issued (a
+  pending probe is never counted as clear and shows as `blocked` or as an unfinished ray). Limits: a floor more than
+  1.5 m from the player's feet, a room with no probe-visible standing space and a neighbour behind a closed door
+  without the same interior id get nothing; at most 60 probes (+12 for cover) and up to 14 frames of waits per query;
+  a small room may fit fewer peds than a wave asks for. Details in `docs/ADDONS.md` (Placement).
 - The Workshop (0.13.5): an addon installed or updated from it starts at ViceHook's next plugin reload (Reload Plugins
   Now, or the reload key), like one copied in by hand; an addon that's running keeps its old file loaded until then
   (Windows won't let a loaded DLL be deleted, so the old one is renamed aside and goes at the next start). A release
