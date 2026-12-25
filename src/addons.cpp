@@ -2064,6 +2064,12 @@ struct SpawnTally {
     int probes = 0;          // placement probes spent on cover scoring
 };
 
+// The player snapshot findSpawnPoint used, handed back so spawn_ped_placed nudges with the same reading.
+struct SpawnPlayerSnap {
+    engine::Vec3 at{};
+    engine::world::Inside inside{};
+    bool known = false;
+};
 // The appended fields, with their defaults. A shorter (older) query keeps working and gets them.
 struct SpawnExtras {
     uint32_t seed = 0;
@@ -2125,7 +2131,8 @@ static void logNoSafeSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
               r.noCover);
 }
 static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
-                           SpawnTally* tally = nullptr, bool* noSafe = nullptr) {
+                           SpawnTally* tally = nullptr, bool* noSafe = nullptr,
+                           struct SpawnPlayerSnap* playerSnap = nullptr) {
     const SpawnExtras ex = spawnExtras(q);
     const engine::Handle player = engine::world::player();
     engine::Vec3 playerAt{};
@@ -2142,8 +2149,13 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         if (engine::entity::exists(e)) enemy = engine::entity::position(e);
     }
     const bool avoidRoof = (q.flags & KEROSENE_SPAWN_AVOID_ROOF) != 0;
-    engine::world::Inside insidePlayer;
+    engine::world::Inside insidePlayer{};
     if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
+    if (playerSnap) {
+        playerSnap->at = playerAt;
+        playerSnap->inside = insidePlayer;
+        playerSnap->known = playerKnown;
+    }
     const bool road = q.mode == KEROSENE_SPAWN_ROAD;
     const bool preferCover = (q.flags & KEROSENE_SPAWN_PREFER_COVER) != 0;
     const bool nearCover = (q.flags & KEROSENE_SPAWN_NEAR_COVER) != 0;
@@ -2275,13 +2287,14 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     }
 
     // Nothing passed: never the exact centre. Try up to eight ring angles (rotated by the seed), ground-snapped and
-    // kept apart from previous results; if all are rejected or too close, add a random 1.5-4 m scatter. With
-    // AVOID_ROOF, a fallback within kFallbackRoofRange of the player must pass the same check as the ring search;
-    // if none does, nothing is placed or remembered and the caller gets noSafe (KEROSENE_NOT_FOUND).
+    // kept apart from previous results; if all are rejected or too close, try up to eight random 1.5-4 m scatters
+    // the same way. With AVOID_ROOF, a fallback within kFallbackRoofRange of the player must pass the same
+    // roof/interior check as the ring search (a ground Z that failed to answer does not pass it); if none does,
+    // nothing is placed or remembered and the caller gets noSafe (KEROSENE_NOT_FOUND).
     const bool checkFallbackRoof = avoidRoof && playerKnown;
-    const auto fallbackRoofRejected = [&](const engine::Vec3& p) {
+    const auto fallbackRoofRejected = [&](const engine::Vec3& p, bool haveZ) {
         return checkFallbackRoof && flatDistance(p, playerAt) <= kFallbackRoofRange &&
-               roofRejected(p, playerAt, insidePlayer);
+               (!haveZ || roofRejected(p, playerAt, insidePlayer));
     };
     engine::Vec3 fb{};
     bool placed = false;
@@ -2292,26 +2305,39 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         const float radius = minR + (maxR - minR) * frac;
         engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
         float z = 0.f;
-        if (engine::world::groundZ(p, &z)) p.z = z;
-        if (fallbackRoofRejected(p)) { ++counts.roof; continue; }
+        const bool haveZ = engine::world::groundZ(p, &z);
+        if (haveZ) p.z = z;
+        if (fallbackRoofRejected(p, haveZ)) { ++counts.roof; continue; }
         if (nearRemembered(a, p, ex.minSep)) continue;
         if (playerKnown && flatDistance(p, playerAt) < ex.avoidPlayer) continue;
         fb = p;
         placed = true;
     }
     if (!placed) {
-        float frac = startFrac + float(std::rand() % 1000) * 0.001f;
-        frac -= std::floor(frac);
-        const float angle = startAngle + float(std::rand() % 628) * 0.01f;
-        const float radius = minR + (maxR - minR) * frac;
-        const float scatter = 1.5f + float(std::rand() % 2501) * 0.001f;  // 1.5..4.0 m
-        const float sa = float(std::rand() % 628) * 0.01f;
-        fb = {centre.x + std::cos(angle) * radius + std::cos(sa) * scatter,
-              centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
-        float z = 0.f;
-        if (engine::world::groundZ(fb, &z)) fb.z = z;
-        if (fallbackRoofRejected(fb)) {
-            ++counts.roof;
+        for (int k = 0; k < 8; ++k) {
+            float frac = startFrac + float(std::rand() % 1000) * 0.001f;
+            frac -= std::floor(frac);
+            const float angle = startAngle + float(std::rand() % 628) * 0.01f;
+            const float radius = minR + (maxR - minR) * frac;
+            const float scatter = 1.5f + float(std::rand() % 2501) * 0.001f;  // 1.5..4.0 m
+            const float sa = float(std::rand() % 628) * 0.01f;
+            fb = {centre.x + std::cos(angle) * radius + std::cos(sa) * scatter,
+                  centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
+            float z = 0.f;
+            const bool haveZ = engine::world::groundZ(fb, &z);
+            if (haveZ) fb.z = z;
+            const bool nearPlayer = checkFallbackRoof && flatDistance(fb, playerAt) <= kFallbackRoofRange;
+            if (fallbackRoofRejected(fb, haveZ)) { ++counts.roof; continue; }
+            // Near the player the scatter also keeps apart from remembered points and the player. Far fallbacks
+            // (or queries without AVOID_ROOF / a known player) stay exactly as accepting as before.
+            if (nearPlayer) {
+                if (nearRemembered(a, fb, ex.minSep)) { ++counts.tooNear; continue; }
+                if (playerKnown && flatDistance(fb, playerAt) < ex.avoidPlayer) { ++counts.tooNear; continue; }
+            }
+            placed = true;
+            break;
+        }
+        if (!placed) {
             counts.ms = (util::now() - started) * 1000.0;
             if (tally) *tally = counts;
             if (noSafe) *noSafe = true;
@@ -3612,27 +3638,30 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
             std::string method;
             SpawnTally tally;
             bool noSafe = false;
-            if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe))
+            SpawnPlayerSnap snap;
+            if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe, &snap))
                 return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
             if (method == "ring fallback") {
-                // A fallback point gets a small random nudge, still apart from earlier results and the player, and
-                // within kFallbackRoofRange must still pass the AVOID_ROOF check.
+                // A fallback point gets a small random nudge, apart from earlier results and the player, and uses
+                // the player snapshot findSpawnPoint checked. Every nudge while either point is within
+                // kFallbackRoofRange must pass the AVOID_ROOF check and have a grounded Z (never cross 60 m to skip it).
                 const SpawnExtras ex = spawnExtras(*query);
-                const engine::Handle p = engine::world::player();
-                engine::Vec3 playerAt{};
-                const bool playerKnown = engine::entity::exists(p);
-                if (playerKnown) playerAt = engine::entity::position(p);
+                const bool playerKnown = snap.known;
+                const engine::Vec3& playerAt = snap.at;
+                const engine::world::Inside& insidePlayer = snap.inside;
                 const bool avoidRoof = (query->flags & KEROSENE_SPAWN_AVOID_ROOF) != 0;
-                engine::world::Inside insidePlayer;
-                if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
+                const bool startNear =
+                    avoidRoof && playerKnown && flatDistance(at, playerAt) <= kFallbackRoofRange;
                 for (int k = 0; k < 8; ++k) {
                     const float a2 = float(std::rand() % 628) * 0.01f;
                     const float r2 = 0.5f + float(std::rand() % 1001) * 0.001f;  // 0.5..1.5 m
                     engine::Vec3 p2{at.x + std::cos(a2) * r2, at.y + std::sin(a2) * r2, at.z};
                     float z = 0.f;
-                    if (engine::world::groundZ(p2, &z)) p2.z = z;
-                    if (avoidRoof && playerKnown && flatDistance(p2, playerAt) <= kFallbackRoofRange &&
-                        roofRejected(p2, playerAt, insidePlayer))
+                    const bool haveZ = engine::world::groundZ(p2, &z);
+                    if (haveZ) p2.z = z;
+                    if (avoidRoof && playerKnown &&
+                        (startNear || flatDistance(p2, playerAt) <= kFallbackRoofRange) &&
+                        (!haveZ || roofRejected(p2, playerAt, insidePlayer)))
                         continue;
                     if (nearRemembered(*a, p2, ex.minSep)) continue;
                     if (playerKnown && flatDistance(p2, playerAt) < ex.avoidPlayer) continue;

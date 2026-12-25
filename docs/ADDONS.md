@@ -1897,10 +1897,12 @@ at the new **300 m** radius cap (`max_radius` is clamped to 300 m). Collision wa
 the centre, so a burst of spawns does not stack. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above
 or below the player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without
 something to hide behind within 3 m (`NEAR_COVER`, hard). With `AVOID_ROOF` and a known player, every ring fallback
-point within 60 m of the player (and the nudge `spawn_ped_placed` adds) must pass the same roof/interior check; when
-none does, `find_spawn_point` and `spawn_ped_placed` return `KEROSENE_NOT_FOUND`, place and remember nothing, and log
-a rate-limited `world: no safe spawn point` line with the reject tally. Fallbacks beyond 60 m and queries without
-`AVOID_ROOF` keep the old fallback. `PREFER_COVER` (32, soft, foot only) instead scores up to six
+point and every one of up to 8 random 1.5-4 m scatters within 60 m of the player must pass the same roof/interior
+check and have a ground Z answer (a failed ground snap is rejected there, not left at the query's Z); near the
+player the scatter also keeps apart from remembered points and the player. When none does, `find_spawn_point` and
+`spawn_ped_placed` return `KEROSENE_NOT_FOUND`, place and remember nothing, and log a rate-limited `world: no safe
+spawn point` line with the reject tally. Fallbacks beyond 60 m (accepted as before) and queries without `AVOID_ROOF`
+keep the old fallback. `PREFER_COVER` (32, soft, foot only) instead scores up to six
 valid candidates: a candidate is covered when a chest-height (~1.0 m) line-of-sight probe toward `cover_from` hits
 something 0.5-4 m away, with partial credit when a second crouch-height (~0.5 m) probe hits within 4 m. The best covered
 candidate wins (`pavement+cover` in the log, with its cover distance and probes used); with none covered, `PREFER_COVER`
@@ -1918,9 +1920,10 @@ cover should face (for example the enemy area); a zero vector uses the `enemy` h
 player. The log line names the method, the final `x y z`, the distance from the centre and from
 the player, elapsed time, cover distance/probes and rejection counts, up to four lines a second. `spawn_ped_placed` is
 `spawn_ped` with a query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at
-`query->centre`. When the search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge (still
-checked against the remembered points, the player and, within 60 m with `AVOID_ROOF`, the roof/interior check) before
-creating the ped.
+`query->centre`. When the search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge
+(checked against the remembered points, the player and, with `AVOID_ROOF`, the roof/interior check and a ground Z
+answer whenever the checked point or its nudge is within 60 m, using the same player snapshot the search took)
+before creating the ped.
 
 **Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
 defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets
