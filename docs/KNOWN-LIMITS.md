@@ -298,8 +298,13 @@ marked **N/A**, and say what to use instead.
   answers the roof and is rejected as height) and whether the shape tests finish in the frame they are issued (a
   pending probe is never counted as clear and shows as `blocked` or as an unfinished ray). Limits: a floor more than
   1.5 m from the player's feet, a room with no probe-visible standing space and a neighbour behind a closed door
-  without the same interior id get nothing; at most 60 probes (+12 for cover) and up to 14 frames of waits per query;
-  a small room may fit fewer peds than a wave asks for. Details in `docs/ADDONS.md` (Placement).
+  without the same interior id get nothing; at most 60 probes (+12 for cover) and up to 14 frames of waits per query
+  (one frame yield before every second full candidate and after every 8 indoor / 4 street candidates checked without
+  a shape probe); a small room may fit fewer peds than a wave asks for. A walking player does not abort a search
+  (the position snapshot is re-based); a teleport, floor or building change, or addon deactivation stops it without
+  placing (`interrupted` / `KEROSENE_NOT_ACTIVE`). The war street fallback needs a vehicle node within 10 m and 1.5 m
+  vertically of the surface, honours `OUT_OF_SIGHT` and hard `NEAR_COVER` (`PREFER_COVER` is not scored there and the
+  method says "(open)"). Details in `docs/ADDONS.md` (Placement).
 - The Workshop (0.13.5): an addon installed or updated from it starts at ViceHook's next plugin reload (Reload Plugins
   Now, or the reload key), like one copied in by hand; an addon that's running keeps its old file loaded until then
   (Windows won't let a loaded DLL be deleted, so the old one is renamed aside and goes at the next start). A release

@@ -319,17 +319,54 @@ int main() {
     CHECK(indoor::kWallRays == 4 && indoor::kWallBlockHits == 3);
 
     // ---- street-level confirmation for the war fallback ----
-    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, 0));
-    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.f, true, 12.f, 0));   // node 3 m lower: at tolerance
-    CHECK(!indoor::streetConfirmed(true, 15.5f, true, 15.5f, true, 12.f, 0));
-    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.3f, true, 15.f, 0));   // probes agree within kStreetAgree
-    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.8f, true, 15.f, 0));
-    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, 1234));  // inside some interior: not street
-    CHECK(!indoor::streetConfirmed(false, 15.f, true, 15.f, true, 15.f, 0));
-    CHECK(!indoor::streetConfirmed(true, 15.f, false, 15.f, true, 15.f, 0));
-    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, false, 15.f, 0));
-    CHECK(!indoor::streetConfirmed(true, NAN, true, 15.f, true, 15.f, 0));
-    CHECK(!indoor::streetConfirmed(true, 15.f, true, INFINITY, true, 15.f, 0));
+    CHECK(indoor::kStreetNodeNear == 10.f && indoor::kStreetLevelTol == 1.5f && indoor::kStreetAvoidRoad == 4.f);
+    CHECK(indoor::kStreetAvoidRoad < indoor::kStreetNodeNear);  // AVOID_ROAD band 4..10 m is not empty
+    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, 6.f, 0));
+    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.5f, 4.f, 0));  // node 0.5 m off, 4 m away
+    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.f, true, 13.5f, 10.f, 0));  // at both limits
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 13.4f, 6.f, 0));  // node 1.6 m off vertically
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 12.f, 6.f, 0));   // old 3 m tolerance gone
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, 10.1f, 0)); // node too far horizontally
+    // Low roof: ground native ignored the start height, so both probes answered the roof (18 m) while the node is the
+    // street (15 m): 3 m vertical gap fails (a low roof cannot pass as street).
+    CHECK(!indoor::streetConfirmed(true, 18.f, true, 18.f, true, 15.f, 2.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 16.6f, true, 16.6f, true, 15.f, 2.f, 0));  // 1.6 m low roof also fails
+    CHECK(indoor::streetConfirmed(true, 15.f, true, 15.3f, true, 15.f, 6.f, 0));    // probes agree within kStreetAgree
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.8f, true, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, 6.f, 1234));  // interior: not street
+    CHECK(!indoor::streetConfirmed(false, 15.f, true, 15.f, true, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 15.f, false, 15.f, true, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, false, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, NAN, true, 15.f, true, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, INFINITY, true, 15.f, 6.f, 0));
+    CHECK(!indoor::streetConfirmed(true, 15.f, true, 15.f, true, 15.f, NAN, 0));
+
+    // ---- yielding after cheap candidates ----
+    CHECK(indoor::kIndoorCheapPerFrame == 8 && indoor::kStreetCheapPerFrame == 4);
+    CHECK(!indoor::yieldDue(0, indoor::kIndoorCheapPerFrame));
+    CHECK(!indoor::yieldDue(7, indoor::kIndoorCheapPerFrame));
+    CHECK(indoor::yieldDue(8, indoor::kIndoorCheapPerFrame));
+    CHECK(!indoor::yieldDue(3, indoor::kStreetCheapPerFrame));
+    CHECK(indoor::yieldDue(4, indoor::kStreetCheapPerFrame));
+
+    // ---- re-basing on a moving player ----
+    CHECK(indoor::kSameSpotMove == 1.5f && indoor::kIndoorMaxRebases == 2);
+    CHECK(indoor::rebaseAllowed(0.f, 0));     // still
+    CHECK(indoor::rebaseAllowed(1.5f, 0));    // walking within the same spot: silent, no re-base used
+    CHECK(indoor::rebaseAllowed(1.6f, 0));    // first big jump
+    CHECK(indoor::rebaseAllowed(30.f, 1));    // second big jump
+    CHECK(!indoor::rebaseAllowed(30.f, 2));   // third big jump: interrupted
+    CHECK(indoor::rebaseAllowed(0.4f, 2));    // walking still never interrupts after the allowance is used
+
+    // ---- phase-1 ring miss memory ----
+    CHECK(indoor::kRingMissWindowS == 3.0 && indoor::kRingMissRadius == 1.5f);
+    CHECK(indoor::ringMissFresh(10.0, 10.5));
+    CHECK(indoor::ringMissFresh(10.0, 12.9));
+    CHECK(!indoor::ringMissFresh(10.0, 13.0));
+    CHECK(!indoor::ringMissFresh(10.0, 9.0));
+    CHECK(indoor::sameIndoorSpot(1.f, 2.f, 13.f, 1.5f, 2.5f, 13.4f));
+    CHECK(!indoor::sameIndoorSpot(1.f, 2.f, 13.f, 2.6f, 2.f, 13.f));
+    CHECK(!indoor::sameIndoorSpot(1.f, 2.f, 13.f, 1.f, 2.f, 14.6f));  // another floor
 
     // ---- AVOID_ROAD on the street fallback ----
     CHECK(indoor::streetBlockedByRoad(true, true, 3.9f));

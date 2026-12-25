@@ -204,9 +204,15 @@ struct Addon {
     // same-level points (plus live nearby peds) instead of the flat 64-point ring above, which stays the outdoor
     // memory and is not touched by indoor placement.
     static constexpr int kIndoorSpots = 32;
-    engine::Vec3 indoorSpots[kIndoorSpots]{};
+    engine::Vec3 indoorSpots[kIndoorSpots]{};  // origins: floor z + indoor::kFeet (sameLevel expects an origin)
     double indoorSpotWhen[kIndoorSpots]{};
     int indoorSpotCount = 0, indoorSpotNext = 0;
+    // Phase-1 ring miss memory: the last time the ring around the query centre found no indoor candidate for the
+    // player standing at (x, y) on indoorRingFloor; the next search for that spot within indoor::kRingMissWindowS
+    // skips phase 1 (it only saves probes; the near steps and the street fallback still run).
+    bool indoorRingMiss = false;
+    double indoorRingMissAt = 0.0;
+    float indoorRingMissX = 0.f, indoorRingMissY = 0.f, indoorRingMissFloor = 0.f;
     int spawnCovered = 0, spawnOpen = 0;  // results of PREFER_COVER / NEAR_COVER placement so far
     std::atomic<uint32_t> spawnSeq{0};    // rotating start for a query whose seed is 0
 };
@@ -470,6 +476,7 @@ void worldCleanup(Addon& a) {
     a.spawnPointNext = 0;
     a.indoorSpotCount = 0;
     a.indoorSpotNext = 0;
+    a.indoorRingMiss = false;
     a.spawnCovered = 0;
     a.spawnOpen = 0;
     // A player relation set through player_side_relation goes back to neutral before the group is freed.
@@ -2155,7 +2162,8 @@ static bool nearRemembered(const Addon& a, const engine::Vec3& p, float minSep) 
 // Indoor placement memory (fork minor 20): the last 32 indoor points with the time they were used. Only points this
 // young (indoor::kIndoorMemoryS) on the candidate's level count; the 64-point ring above is left to outdoor use.
 static void recordIndoorSpawn(Addon& a, const engine::Vec3& p, double now) {
-    a.indoorSpots[a.indoorSpotNext] = p;
+    // p.z is the candidate's floor; indoor::sameLevel takes an origin z, so store floor + kFeet.
+    a.indoorSpots[a.indoorSpotNext] = engine::Vec3{p.x, p.y, p.z + indoor::kFeet};
     a.indoorSpotWhen[a.indoorSpotNext] = now;
     a.indoorSpotNext = (a.indoorSpotNext + 1) % Addon::kIndoorSpots;
     if (a.indoorSpotCount < Addon::kIndoorSpots) ++a.indoorSpotCount;
@@ -2210,25 +2218,59 @@ struct IndoorCtx {
     int probesLeft = 0;
     int fullCandidates = 0;    // candidates that reached the shape probes (spread over frames)
     bool outOfProbes = false;
-    bool stateChanged = false;  // the addon or the player changed during a frame wait
+    bool stateChanged = false;  // the player's place or building changed during a frame wait (interrupted)
+    bool inactive = false;      // the addon or host was unloaded or deactivated during a frame wait
     bool allowWait = true;     // WAIT(0) allowed (worker fiber)
+    int rebases = 0;           // large jumps re-based so far (indoor::kIndoorMaxRebases)
+    int rebaseSerial = 0;      // bumped whenever the player snapshot moved (drops cover candidates found before)
+    int cheapSinceYield = 0;   // candidates checked in this frame without a shape probe (yield bound)
+    bool avoidRoadGate = false;  // IndoorAfterOld + AVOID_ROAD: the near steps reject points near vehicle nodes
     SpawnTally* counts = nullptr;
 };
 
-// After a WAIT(0) inside the indoor phases: the addon must still be active and loaded, and the player the same ped in
-// the same place inside the same building, or the search stops (the caller returns NOT_FOUND without placing).
-static bool indoorStateValid(IndoorCtx& c) {
-    if (g_unloaded || !c.addon || c.addon->state != State::Active) return false;
-    if (!c.playerKnown) return true;
+// Why a placement search stopped before finding a point.
+enum class SpawnStop : unsigned char { None, Changed, Inactive };
+
+// After a WAIT(0) inside a placement search: the addon must still be active and loaded. When the player moved, the
+// snapshot is re-based to his new position (walking never aborts a search: a flat move within indoor::kSameSpotMove
+// is followed silently, a larger jump at most indoor::kIndoorMaxRebases times). The search stops as Changed when the
+// player is gone, changed ped, changed floor, the building reading changed, or the jump allowance is used up.
+static SpawnStop indoorAfterWait(IndoorCtx& c) {
+    if (g_unloaded || !c.addon || c.addon->state != State::Active) return SpawnStop::Inactive;
+    if (!c.playerKnown) return SpawnStop::None;
     const engine::Handle p = engine::world::player();
-    if (!engine::entity::exists(p) || p != c.player) return false;
+    if (!engine::entity::exists(p) || p != c.player) return SpawnStop::Changed;
     const engine::Vec3 at = engine::entity::position(p);
-    if (flatDistance(at, c.playerAt) > 1.5f || std::fabs(at.z - c.playerAt.z) > indoor::kFloorTol) return false;
+    if (std::fabs(at.z - c.playerAt.z) > indoor::kFloorTol) return SpawnStop::Changed;
     engine::world::Inside now{};
     engine::world::inside(&now);
-    if (now.roofKnown != c.inside.roofKnown || now.roof != c.inside.roof) return false;
-    if (now.positive != c.inside.positive || now.id != c.inside.id) return false;
-    return true;
+    if (now.roofKnown != c.inside.roofKnown || now.roof != c.inside.roof) return SpawnStop::Changed;
+    if (now.positive != c.inside.positive || now.id != c.inside.id) return SpawnStop::Changed;
+    const float flat = flatDistance(at, c.playerAt);
+    if (flat > 0.05f) {
+        if (!indoor::rebaseAllowed(flat, c.rebases)) return SpawnStop::Changed;
+        if (flat > indoor::kSameSpotMove) ++c.rebases;
+        c.playerAt = at;
+        c.playerFeetZ = indoor::feetFromOrigin(at.z);
+        float pz = 0.f;
+        const bool ok = engine::world::groundZFrom(engine::Vec3{at.x, at.y, 0.f},
+                                                   c.playerFeetZ + indoor::kProbeAbovePlayer, &pz);
+        indoor::playerFloor(ok, pz, c.playerFeetZ, &c.playerFloorZ);
+        ++c.rebaseSerial;
+    }
+    return SpawnStop::None;
+}
+
+// One frame wait inside the indoor search with the state re-check (indoorAfterWait). True: carry on; false: stop
+// (stateChanged or inactive is set on c and nothing may be placed any more).
+static bool indoorWait(IndoorCtx& c) {
+    WAIT(0);
+    c.cheapSinceYield = 0;
+    const SpawnStop s = indoorAfterWait(c);
+    if (s == SpawnStop::None) return true;
+    if (s == SpawnStop::Inactive) c.inactive = true;
+    else c.stateChanged = true;
+    return false;
 }
 
 // Filters one indoor candidate at (x, y). Cheap tests first (flat distance to the player, the low floor probe,
@@ -2241,6 +2283,12 @@ static bool indoorStateValid(IndoorCtx& c) {
 static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
     SpawnTally& t = *c.counts;
     if (util::now() > c.deadline) { t.budgetHit = true; return false; }
+    // Yield after a bounded number of probe-free candidates in one frame.
+    if (c.allowWait && indoor::yieldDue(c.cheapSinceYield, indoor::kIndoorCheapPerFrame)) {
+        if (!indoorWait(c)) return false;
+        if (util::now() > c.deadline) { t.budgetHit = true; return false; }
+    }
+    ++c.cheapSinceYield;
     // Flat checks first: they cost no probe.
     if (c.playerKnown && std::hypot(x - c.playerAt.x, y - c.playerAt.y) < c.avoidPlayer) { ++t.tooNear; return false; }
     float probeZ = 0.f;
@@ -2249,6 +2297,14 @@ static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
     if (fv == indoor::FloorVerdict::NoFloor) { ++t.noFloor; return false; }
     if (fv == indoor::FloorVerdict::Height) { ++t.height; return false; }
     const float floorZ = probeZ;
+    // Under the IndoorAfterOld gate (no interior id, e.g. indoors on a road under a bridge) AVOID_ROAD still applies
+    // to the indoor and level-floor-in-view steps: a candidate within kStreetAvoidRoad of a vehicle node is road.
+    if (c.avoidRoadGate) {
+        engine::Vec3 node{};
+        const engine::Vec3 here{x, y, floorZ};
+        if (engine::world::closestVehicleNode(here, &node, nullptr) &&
+            flatDistance(here, node) < indoor::kStreetAvoidRoad) { ++t.road; return false; }
+    }
     // Separation indoors: live nearby peds and recent indoor placements on this level, within the occupancy radius.
     {
         const float occR = indoor::occupancyRadius(c.ex->minSep);
@@ -2279,8 +2335,7 @@ static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
     in.floorZ = floorZ;
     // Spread the shape tests: one frame wait before every second full candidate.
     if (c.allowWait && indoor::waitBeforeCandidate(c.fullCandidates)) {
-        WAIT(0);
-        if (!indoorStateValid(c)) { c.stateChanged = true; return false; }
+        if (!indoorWait(c)) return false;
         if (util::now() > c.deadline) { t.budgetHit = true; return false; }
     }
     ++c.fullCandidates;
@@ -2348,14 +2403,18 @@ static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
 // success the point is recorded indoors (not in the outdoor 64-point memory) and *out / *method filled; ms and the
 // tally are left to the caller. Bounded by indoor::kIndoorProbeBudget shape probes, the deadline (the query budget
 // less indoor::kStreetTimeReserve when a street fallback may follow) and one WAIT(0) per two full candidates.
-// *aborted is set when the addon or player changed during a wait; the caller must then stop without falling back.
+// avoidRoadGate (the IndoorAfterOld gate with AVOID_ROAD) rejects near steps within 4 m of a vehicle node.
+// *stopOut is set to Changed or Inactive when the addon, host, player or building changed during a frame wait; the
+// caller must then stop without falling back, placing or remembering anything. A walking player does not stop the
+// search: the snapshot is re-based to his new position (indoor::rebaseAllowed).
 static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec3& centre, float minR, float maxR,
                             const SpawnExtras& ex, const engine::Vec3& playerAt, float playerFeetZ, float playerFloorZ,
                             const engine::world::Inside& insidePlayer, engine::Handle player, bool playerKnown,
                             const engine::Vec3& enemy, const engine::Vec3& coverToward, bool coverMode,
                             bool nearCover, bool preferCover, double started, bool noStreet, bool levelFloorAllowed,
-                            bool allowWait, bool* aborted, SpawnTally* counts, engine::Vec3* out, std::string* method) {
-    if (aborted) *aborted = false;
+                            bool avoidRoadGate, bool allowWait, SpawnStop* stopOut, SpawnTally* counts,
+                            engine::Vec3* out, std::string* method) {
+    if (stopOut) *stopOut = SpawnStop::None;
     IndoorCtx c;
     c.addon = &a;
     c.q = &q;
@@ -2373,8 +2432,13 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
     c.started = started;
     c.deadline = indoor::indoorDeadline(started, kSpawnBudget, indoor::kStreetTimeReserve, !noStreet);
     c.avoidPlayer = ex.avoidPlayer;
+    c.avoidRoadGate = avoidRoadGate;
     c.allowWait = allowWait;
     c.counts = counts;
+    const auto setStop = [&]() {
+        if (c.inactive) { if (stopOut) *stopOut = SpawnStop::Inactive; }
+        else if (c.stateChanged) { if (stopOut) *stopOut = SpawnStop::Changed; }
+    };
     engine::world::beginPlacementProbes(indoor::kIndoorProbeBudget);
     c.probesLeft = indoor::kIndoorProbeBudget;
     // Live occupancy: nearby peds around the player, once, before any probe is spent.
@@ -2388,6 +2452,7 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
     const float startFrac = float(seed % 1000u) / 1000.f;
     engine::Vec3 coverCands[kIndoorCoverCandidates]{};
     int coverCount = 0;
+    int collectedSerial = c.rebaseSerial;  // cover candidates found before a re-base are dropped (validated elsewhere)
 
     // Score the collected candidates for cover, from their own 12-probe budget (as the pavement path does). The engine
     // placement counter is then re-armed to c.probesLeft, so the two stay in step for the near steps that follow.
@@ -2427,47 +2492,65 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
     };
 
     // Phase 1: the requested ring around the query centre, same ring geometry as the street ring search. It may only
-    // spend the probes above indoor::indoorPhase1Reserve(), so every near step gets its share.
-    const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
-    for (int i = 0; i < tries; ++i) {
-        if (util::now() > c.deadline) { counts->budgetHit = true; break; }
-        if (!indoor::indoorPhaseMaySpend(c.probesLeft, indoor::indoorPhase1Reserve(), indoor::kIndoorProbesPerCandidate)) break;
-        float frac = startFrac + float(i) * 0.61803399f;
-        frac -= std::floor(frac);
-        const float angle = startAngle + float(i) * 2.39996323f;
-        const float radius = minR + (maxR - minR) * frac;
-        engine::Vec3 cand{};
-        if (!indoorCheck(centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, c, &cand)) {
-            if (counts->budgetHit || c.outOfProbes || c.stateChanged) break;
-            continue;
+    // spend the probes above indoor::indoorPhase1Reserve(), so every near step gets its share. When the ring found
+    // nothing for this player spot within kRingMissWindowS the ring is skipped (saves probes for the next fighter).
+    const bool ringMissFresh =
+        a.indoorRingMiss && indoor::ringMissFresh(a.indoorRingMissAt, util::now()) &&
+        indoor::sameIndoorSpot(c.playerAt.x, c.playerAt.y, c.playerFloorZ, a.indoorRingMissX, a.indoorRingMissY,
+                               a.indoorRingMissFloor);
+    if (!ringMissFresh) {
+        const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
+        for (int i = 0; i < tries; ++i) {
+            if (util::now() > c.deadline) { counts->budgetHit = true; break; }
+            if (!indoor::indoorPhaseMaySpend(c.probesLeft, indoor::indoorPhase1Reserve(), indoor::kIndoorProbesPerCandidate))
+                break;
+            float frac = startFrac + float(i) * 0.61803399f;
+            frac -= std::floor(frac);
+            const float angle = startAngle + float(i) * 2.39996323f;
+            const float radius = minR + (maxR - minR) * frac;
+            engine::Vec3 cand{};
+            if (!indoorCheck(centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, c, &cand)) {
+                if (counts->budgetHit || c.outOfProbes || c.stateChanged || c.inactive) break;
+                continue;
+            }
+            if (coverMode) {
+                // A re-base during the wait means earlier candidates were checked against the player's old spot.
+                if (collectedSerial != c.rebaseSerial) { coverCount = 0; collectedSerial = c.rebaseSerial; }
+                coverCands[coverCount++] = cand;
+                if (coverCount >= kIndoorCoverCandidates) break;
+                continue;
+            }
+            *out = cand;
+            *method = "indoor floor";
+            recordIndoorSpawn(a, cand, util::now());
+            return true;
         }
-        if (coverMode) {
-            coverCands[coverCount++] = cand;
-            if (coverCount >= kIndoorCoverCandidates) break;
-            continue;
-        }
-        *out = cand;
-        *method = "indoor floor";
-        recordIndoorSpawn(a, cand, util::now());
-        return true;
+    }
+    // No placement may follow a state change or a deactivation: checked before the cover scoring runs.
+    if (c.stateChanged || c.inactive) { setStop(); return false; }
+    if (counts->budgetHit) return false;
+    if (!ringMissFresh && coverCount == 0 && !c.outOfProbes) {
+        a.indoorRingMiss = true;
+        a.indoorRingMissAt = util::now();
+        a.indoorRingMissX = c.playerAt.x;
+        a.indoorRingMissY = c.playerAt.y;
+        a.indoorRingMissFloor = c.playerFloorZ;
     }
     if (coverMode && scoreCover("indoor floor+cover", "indoor floor (open)")) return true;
-    if (counts->budgetHit || c.stateChanged) {
-        if (aborted) *aborted = c.stateChanged;
-        return false;
-    }
+    if (c.stateChanged || c.inactive) { setStop(); return false; }
+    if (counts->budgetHit) return false;
 
     // Phase 2: near steps around the player. Each of the three clearance steps (avoid_player, at most 5 m, at most
     // 3 m; never below 3 m) and, when allowed, the final "level floor in view" step has its own probe share
     // (indoor::indoorStepMaySpend), outer bound and sample offsets; a step that runs out of its share moves on to the
-    // next one instead of ending the search. No soft cover scoring here; NEAR_COVER without PREFER_COVER keeps its
-    // hard 3 m check.
+    // next one instead of ending the search. The samples follow the player's current position (re-based after a wait).
+    // No soft cover scoring here; NEAR_COVER without PREFER_COVER keeps its hard 3 m check.
     c.coverMode = false;
-    const float dCentre = flatDistance(centre, playerAt);
     for (int step = 0; step < indoor::kIndoorStepCount; ++step) {
         const bool isLevelStep = step == indoor::kIndoorAvoidSteps;
         if (isLevelStep && !levelFloorAllowed) continue;
-        if (counts->budgetHit || c.stateChanged) break;
+        if (c.stateChanged || c.inactive) { setStop(); return false; }
+        if (counts->budgetHit) break;
         if (c.probesLeft < indoor::kIndoorProbesPerCandidate) { c.outOfProbes = true; break; }
         const auto maySpend = [&]() {
             return indoor::indoorStepMaySpend(c.probesLeft, step);
@@ -2476,6 +2559,7 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
         c.levelFloor = isLevelStep;
         const float avoid = indoor::relaxedAvoid(ex.avoidPlayer, step);
         c.avoidPlayer = avoid;
+        const float dCentre = flatDistance(centre, c.playerAt);
         float inner = 0.f, outer = 0.f;
         if (!indoor::nearStepBounds(dCentre, maxR, ex.avoidPlayer, step, &inner, &outer)) continue;
         const std::string nearMethod =
@@ -2491,23 +2575,26 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
         if (dCentre > inner + 0.5f) {
             // 2a: along the line from the player toward the query centre (the requested ring's direction), with the
             // step's own fractions and alternating side offset, all inside the step's outer bound.
-            const float hi = std::min(dCentre, outer);
             const int lineTries = indoor::kIndoorStepLineTries[step];
-            const float ux = (centre.x - playerAt.x) / dCentre, uy = (centre.y - playerAt.y) / dCentre;
             for (int k = 0; k < lineTries; ++k) {
                 if (util::now() > c.deadline) { counts->budgetHit = true; break; }
                 if (!maySpend()) break;
+                const float dc = flatDistance(centre, c.playerAt);
+                const float hi = std::min(dc, outer);
+                if (dc < 0.5f || hi <= inner) break;
+                const float ux = (centre.x - c.playerAt.x) / dc, uy = (centre.y - c.playerAt.y) / dc;
                 const float d = inner + (hi - inner) * indoor::nearRadius(0.f, 1.f, indoor::lineFrac(lineTries, step, k));
                 const float side = indoor::lineSide(step, k);
                 engine::Vec3 cand{};
-                if (!indoorCheck(playerAt.x + ux * d - uy * side, playerAt.y + uy * d + ux * side, c, &cand)) {
-                    if (counts->budgetHit || c.stateChanged) break;
+                if (!indoorCheck(c.playerAt.x + ux * d - uy * side, c.playerAt.y + uy * d + ux * side, c, &cand)) {
+                    if (counts->budgetHit || c.stateChanged || c.inactive) break;
                     continue;
                 }
                 return takeNear(cand);
             }
         }
-        if (counts->budgetHit || c.stateChanged) break;
+        if (c.stateChanged || c.inactive) { setStop(); return false; }
+        if (counts->budgetHit) break;
         // 2b: golden-angle rings around the player between inner and outer.
         const int ringTries = indoor::kIndoorStepRingTries[step];
         for (int i = 0; i < ringTries; ++i) {
@@ -2516,32 +2603,38 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
             const float radius = indoor::nearRadius(inner, outer, indoor::stepFrac(startFrac, step, i));
             const float angle = indoor::stepAngle(startAngle, step, i);
             engine::Vec3 cand{};
-            if (!indoorCheck(playerAt.x + std::cos(angle) * radius, playerAt.y + std::sin(angle) * radius, c, &cand)) {
-                if (counts->budgetHit || c.stateChanged) break;
+            if (!indoorCheck(c.playerAt.x + std::cos(angle) * radius, c.playerAt.y + std::sin(angle) * radius, c, &cand)) {
+                if (counts->budgetHit || c.stateChanged || c.inactive) break;
                 continue;
             }
             return takeNear(cand);
         }
     }
     c.levelFloor = false;
-    if (aborted) *aborted = c.stateChanged;
+    setStop();
     return false;
 }
 
 // Street-level fallback for a war query whose player is under a roof (not KEROSENE_SPAWN_NO_STREET_FALLBACK): when no
 // indoor point passed, look for an ordinary street-level point outside, within kFallbackRoofRange of the player. A
 // candidate must have confirmed street-level ground (indoor::streetConfirmed: the z=1000 probe and the probe started at
-// the player's feet agree at the nearest vehicle node's height, and collision reports no interior there), must not be
-// in the player's own interior, respects AVOID_ROAD (no point within 4 m of a vehicle node), min_separation and
-// avoid_player. No collision waits. On success the point goes into the outdoor memory, *out and *method are set, and
-// the cover-open counter is bumped when the query asked for cover.
+// the player's feet agree, the nearest vehicle node lies within 10 m horizontally and 1.5 m vertically of that
+// surface, and collision reports no interior there), must not be in the player's own interior, and respects
+// AVOID_ROAD (no point within 4 m of a vehicle node), min_separation, avoid_player, OUT_OF_SIGHT and a hard NEAR_COVER
+// (NEAR_COVER without PREFER_COVER). With PREFER_COVER the point is not scored for cover: it is placed open
+// ("street fallback (open)"). No collision waits. One WAIT(0) every indoor::kStreetCheapPerFrame candidates, after
+// which the addon and the player are re-checked; on a stop nothing is remembered or placed and *stopOut says why.
 static bool findStreetFallback(Addon& a, const engine::Vec3& centre, float minR, float maxR, const SpawnExtras& ex,
                                const engine::Vec3& playerAt, float playerFeetZ,
-                               const engine::world::Inside& insidePlayer, uint32_t seed, bool coverMode, bool avoidRoad,
-                               SpawnTally& counts, double started, std::string* method, engine::Vec3* out) {
+                               const engine::world::Inside& insidePlayer, engine::Handle player, bool playerKnown,
+                               const engine::Vec3& enemy, uint32_t seed, bool preferCover, bool nearCover,
+                               bool outOfSight, bool avoidRoad, bool allowWait, SpawnStop* stopOut, SpawnTally& counts,
+                               double started, std::string* method, engine::Vec3* out) {
+    if (stopOut) *stopOut = SpawnStop::None;
     const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f + 1.1f;
     const float startFrac = float(seed % 1000u) / 1000.f;
     const bool trustedId = insidePlayer.positive && !insidePlayer.fallback && insidePlayer.id > 0;
+    const bool hardCover = nearCover && !preferCover;
     const auto consider = [&](engine::Vec3 p) -> bool {
         const float flat = flatDistance(p, playerAt);
         if (flat > kFallbackRoofRange) return false;
@@ -2555,7 +2648,8 @@ static bool findStreetFallback(Addon& a, const engine::Vec3& centre, float minR,
                                                             playerFeetZ + indoor::kProbeAbovePlayer, &lowZ);
         engine::Vec3 node{};
         const bool nodeAnswered = engine::world::closestVehicleNode(p, &node, nullptr);
-        if (indoor::streetBlockedByRoad(avoidRoad, nodeAnswered, nodeAnswered ? flatDistance(p, node) : 0.f)) {
+        const float nodeFlat = nodeAnswered ? flatDistance(p, node) : 0.f;
+        if (indoor::streetBlockedByRoad(avoidRoad, nodeAnswered, nodeFlat)) {
             ++counts.road;
             return false;
         }
@@ -2563,30 +2657,57 @@ static bool findStreetFallback(Addon& a, const engine::Vec3& centre, float minR,
         // In the player's own interior (only possible when that id is trusted): not a street point.
         if (trustedId && candInterior == insidePlayer.id) { ++counts.interior; return false; }
         if (!lowAnswered) { ++counts.noFloor; return false; }
-        if (!indoor::streetConfirmed(true, topZ, lowAnswered, lowZ, nodeAnswered, node.z, candInterior)) {
+        if (!indoor::streetConfirmed(true, topZ, lowAnswered, lowZ, nodeAnswered, node.z, nodeFlat, candInterior)) {
             ++counts.height;
             return false;
         }
+        if (outOfSight && playerKnown && engine::entity::exists(player) &&
+            !outOfPlayerSight(p, engine::entity::position(player))) {
+            ++counts.seen;
+            return false;
+        }
+        if (hardCover && !coverWithin3m(p, enemy)) { ++counts.noCover; return false; }
         *out = p;
         return true;
     };
     const auto take = [&]() {
-        *method = coverMode ? "street fallback (open)" : "street fallback";
-        if (coverMode) ++a.spawnOpen;
+        *method = preferCover ? "street fallback (open)" : "street fallback";
+        if (preferCover) ++a.spawnOpen;
         rememberSpawn(a, *out);
         return true;
     };
+    int sinceYield = 0;
+    const auto sample = [&](const engine::Vec3& p) -> int {  // 1 placed candidate, 0 rejected, -1 stop the pass
+        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; return -1; }
+        if (allowWait && indoor::yieldDue(sinceYield, indoor::kStreetCheapPerFrame)) {
+            WAIT(0);
+            sinceYield = 0;
+            if (g_unloaded || a.state != State::Active) {
+                if (stopOut) *stopOut = SpawnStop::Inactive;
+                return -1;
+            }
+            if (playerKnown) {
+                const engine::Handle ph = engine::world::player();
+                if (!engine::entity::exists(ph) || ph != player) {
+                    if (stopOut) *stopOut = SpawnStop::Changed;
+                    return -1;
+                }
+            }
+        }
+        ++sinceYield;
+        return consider(p) ? 1 : 0;
+    };
     for (int k = 0; k < 16; ++k) {
-        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; return false; }
         float frac = startFrac + float(k) * 0.61803399f;
         frac -= std::floor(frac);
         const float angle = startAngle + float(k) * 2.39996323f;
         const float radius = minR + (maxR - minR) * frac;
         const engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
-        if (consider(p)) return take();
+        const int r = sample(p);
+        if (r > 0) return take();
+        if (r < 0) return false;
     }
     for (int k = 0; k < 8; ++k) {
-        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; return false; }
         float frac = startFrac + float(std::rand() % 1000) * 0.001f;
         frac -= std::floor(frac);
         const float angle = startAngle + float(std::rand() % 628) * 0.01f;
@@ -2595,7 +2716,9 @@ static bool findStreetFallback(Addon& a, const engine::Vec3& centre, float minR,
         const float sa = float(std::rand() % 628) * 0.01f;
         const engine::Vec3 p{centre.x + std::cos(angle) * radius + std::cos(sa) * scatter,
                              centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
-        if (consider(p)) return take();
+        const int r = sample(p);
+        if (r > 0) return take();
+        if (r < 0) return false;
     }
     return false;
 }
@@ -2614,9 +2737,19 @@ static void logNoSafeSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
               r.ms, r.budgetHit ? " (hit its budget)" : "", r.noCollision, r.noNode, r.tooNear, r.roof, r.height,
               r.interior, r.noFloor, r.blocked, r.road, r.seen, r.noCover);
 }
+// A search interrupted by a frame wait (changed player/floor/building or too many jumps): nothing was placed; this is
+// not a "no safe spawn point" verdict. Rate-limited to one line a second.
+static void logInterruptedSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
+    static double win = -1e9;
+    if (util::now() - win < 1.0) return;
+    win = util::now();
+    util::log("world: placement search for %s query (%.1f..%.1f m, flags %u) interrupted after %.0f ms "
+              "(player, floor or building changed during a frame wait); no point placed or remembered",
+              q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius), q.flags, r.ms);
+}
 static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
                            SpawnTally* tally = nullptr, bool* noSafe = nullptr,
-                           struct SpawnPlayerSnap* playerSnap = nullptr) {
+                           struct SpawnPlayerSnap* playerSnap = nullptr, SpawnStop* stopOut = nullptr) {
     const SpawnExtras ex = spawnExtras(q);
     const engine::Handle player = engine::world::player();
     engine::Vec3 playerAt{};
@@ -2684,24 +2817,35 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
                                                       &lowZ);
         return indoor::oldRoofAbovePlayerLevel(true, flat, p.z, lowOk, lowZ, playerFloorZ);
     };
-    bool aborted = false;  // the addon or the player changed during a frame wait inside the indoor search
+    SpawnStop stop = SpawnStop::None;  // why the search stopped before finding a point (Changed / Inactive)
     const bool levelFloorAllowed = indoor::levelFloorStepAllowed(gate, noStreet);
     const auto tryIndoor = [&]() {
         return findIndoorSpawn(a, q, centre, minR, maxR, ex, playerAt, playerFeetZ, playerFloorZ, insidePlayer, player,
                                playerKnown, enemy, coverToward, coverMode, nearCover, preferCover, started, noStreet,
-                               levelFloorAllowed, true, &aborted, &counts, out, method);
+                               levelFloorAllowed, gate == indoor::Gate::IndoorAfterOld && avoidRoad, true, &stop,
+                               &counts, out, method);
     };
     const auto tryStreet = [&]() {
-        if (!indoor::streetFallbackAllowed(gate, noStreet) || aborted) return false;
-        return findStreetFallback(a, centre, minR, maxR, ex, playerAt, playerFeetZ, insidePlayer, seed, coverMode,
-                                  avoidRoad, counts, started, method, out);
+        if (!indoor::streetFallbackAllowed(gate, noStreet) || stop != SpawnStop::None) return false;
+        return findStreetFallback(a, centre, minR, maxR, ex, playerAt, playerFeetZ, insidePlayer, player, playerKnown,
+                                  enemy, seed, preferCover, nearCover, (q.flags & KEROSENE_SPAWN_OUT_OF_SIGHT) != 0,
+                                  avoidRoad, true, &stop, counts, started, method, out);
     };
     const auto finish = [&](bool ok) {
         counts.ms = (util::now() - started) * 1000.0;
         if (tally) *tally = counts;
+        if (stopOut) *stopOut = stop;
         if (!ok) {
-            if (noSafe) *noSafe = true;
-            logNoSafeSpawn(q, counts);
+            if (stop == SpawnStop::Changed) {
+                // Interrupted by a wait (player gone, changed floor or building, or jumped too often): no point is
+                // placed or remembered and the caller gets NOT_FOUND, without the "no safe spawn point" claim.
+                if (noSafe) *noSafe = true;
+                logInterruptedSpawn(q, counts);
+            } else if (stop == SpawnStop::None) {
+                if (noSafe) *noSafe = true;
+                logNoSafeSpawn(q, counts);
+            }
+            // SpawnStop::Inactive: the addon or host is unloading; the caller gets KEROSENE_NOT_ACTIVE.
         }
         return ok;
     };
@@ -2729,9 +2873,11 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         for (int wait = 0; wait < 2 && !loaded; ++wait) {
             if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; break; }
             WAIT(0);
+            // The addon may have been deactivated or the host unloaded during the wait: stop, place nothing.
+            if (g_unloaded || a.state != State::Active) { stop = SpawnStop::Inactive; break; }
             loaded = engine::world::collisionLoaded(cand);
         }
-        if (counts.budgetHit) break;
+        if (stop != SpawnStop::None || counts.budgetHit) break;
         float ground = 0.f;
         const bool haveGround = engine::world::groundZ(cand, &ground);
         if (!loaded && !haveGround) { ++counts.noCollision; continue; }
@@ -2792,7 +2938,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         return finish(true);
     }
 
-    if (oldRingOk && coverMode && coverCandidateCount > 0) {
+    if (oldRingOk && stop == SpawnStop::None && coverMode && coverCandidateCount > 0) {
         // Six placement probes per query, from their own budget (engine::losProbeBudgeted); the climb throttle is
         // untouched. A probe that cannot run leaves the normal candidate in place rather than counting as open.
         engine::world::beginPlacementProbes(12);
@@ -2839,7 +2985,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     };
     engine::Vec3 fb{};
     bool placed = false;
-    if (indoor::oldFallbackAllowed(gate)) {
+    if (indoor::oldFallbackAllowed(gate) && stop == SpawnStop::None) {
         for (int k = 0; k < 8 && !placed; ++k) {
             float frac = startFrac + float(k) * 0.61803399f;
             frac -= std::floor(frac);
@@ -2857,7 +3003,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
             placed = true;
         }
     }
-    if (!placed && indoor::oldFallbackAllowed(gate)) {
+    if (!placed && stop == SpawnStop::None && indoor::oldFallbackAllowed(gate)) {
         for (int k = 0; k < 8; ++k) {
             float frac = startFrac + float(std::rand() % 1000) * 0.001f;
             frac -= std::floor(frac);
@@ -2883,7 +3029,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
             break;
         }
     }
-    if (!placed && gate == indoor::Gate::IndoorAfterOld) {
+    if (!placed && stop == SpawnStop::None && gate == indoor::Gate::IndoorAfterOld) {
         // Roof overhead but the interior vote says outside (a bridge, a tree, an awning, a building with no interior
         // id): the normal search above failed, so the indoor floor search runs now, then a war's street fallback.
         if (tryIndoor() || tryStreet()) return finish(true);
@@ -4273,8 +4419,9 @@ int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* quer
     std::string method;
     SpawnTally tally;
     bool noSafe = false;
-    if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe))
-        return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
+    SpawnStop stop = SpawnStop::None;
+    if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe, nullptr, &stop))
+        return stop == SpawnStop::Inactive ? KEROSENE_NOT_ACTIVE : (noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR);
     logSpawnPoint(method.c_str(), *query, tally, at);
     out->x = at.x; out->y = at.y; out->z = at.z;
     return KEROSENE_OK;
@@ -4300,12 +4447,14 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
             SpawnTally tally;
             bool noSafe = false;
             SpawnPlayerSnap snap;
-            if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe, &snap))
-                return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
+            SpawnStop stop = SpawnStop::None;
+            if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe, &snap, &stop))
+                return stop == SpawnStop::Inactive ? KEROSENE_NOT_ACTIVE : (noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR);
             if (method == "ring fallback") {
                 // A ring-fallback point gets a small random nudge, apart from earlier results and the player, and uses
                 // the player snapshot findSpawnPoint checked. Every nudge while either point is within
-                // kFallbackRoofRange must pass the AVOID_ROOF check and have a grounded Z (never cross 60 m to skip it).
+                // kFallbackRoofRange must pass the AVOID_ROOF check and have a grounded Z (never cross 60 m to skip it);
+                // under IndoorAfterOld the old-path roof check applies to the nudged point as well.
                 // Points from the indoor floor, street fallback and pavement paths are placed as found, not nudged.
                 const SpawnExtras ex = spawnExtras(*query);
                 const bool playerKnown = snap.known;
@@ -4314,6 +4463,18 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
                 const bool avoidRoof = (query->flags & KEROSENE_SPAWN_AVOID_ROOF) != 0;
                 const bool startNear =
                     avoidRoof && playerKnown && flatDistance(at, playerAt) <= kFallbackRoofRange;
+                const indoor::Gate nudgeGate = indoor::gateFor(avoidRoof, playerKnown,
+                                                               query->mode == KEROSENE_SPAWN_ROAD,
+                                                               insidePlayer.roof, insidePlayer.positive);
+                const bool afterOld = nudgeGate == indoor::Gate::IndoorAfterOld;
+                float nudgeFeetZ = 0.f, nudgeFloorZ = 0.f;
+                if (afterOld) {
+                    nudgeFeetZ = indoor::feetFromOrigin(playerAt.z);
+                    float pz = 0.f;
+                    const bool ok = engine::world::groundZFrom(engine::Vec3{playerAt.x, playerAt.y, 0.f},
+                                                               nudgeFeetZ + indoor::kProbeAbovePlayer, &pz);
+                    indoor::playerFloor(ok, pz, nudgeFeetZ, &nudgeFloorZ);
+                }
                 for (int k = 0; k < 8; ++k) {
                     const float a2 = float(std::rand() % 628) * 0.01f;
                     const float r2 = 0.5f + float(std::rand() % 1001) * 0.001f;  // 0.5..1.5 m
@@ -4325,6 +4486,14 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
                         (startNear || flatDistance(p2, playerAt) <= kFallbackRoofRange) &&
                         (!haveZ || roofRejected(p2, playerAt, insidePlayer)))
                         continue;
+                    if (afterOld) {
+                        float lowZ = 0.f;
+                        const bool lowOk = engine::world::groundZFrom(engine::Vec3{p2.x, p2.y, 0.f},
+                                                                      nudgeFeetZ + indoor::kProbeAbovePlayer, &lowZ);
+                        if (indoor::oldRoofAbovePlayerLevel(true, flatDistance(p2, playerAt), p2.z, lowOk, lowZ,
+                                                            nudgeFloorZ))
+                            continue;
+                    }
                     if (nearRemembered(*a, p2, ex.minSep)) continue;
                     if (playerKnown && flatDistance(p2, playerAt) < ex.avoidPlayer) continue;
                     at = p2;
@@ -4345,6 +4514,9 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
         if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;
         at = engine::entity::position(p);
     }
+    // Nothing may be created after the addon was deactivated or the host unloaded during a frame wait of the search.
+    a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
     engine::Handle h;
     if (!engine::assets::createPed(key, at, heading, &h) || !h.valid()) return KEROSENE_ERROR;
     a->world.peds.push_back(h);
