@@ -48,9 +48,9 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror ../tap_rescue_test.cpp -o "$tap_test" &
 )
 # A number row's Left, Right and Enter with any range an addon gives it (0.15.0).
 (
-    step_test=$(mktemp)
-    trap 'rm -f -- "$step_test"' 0
-    g++ -std=c++17 -O2 -Wall -Wextra -Werror ../row_step_test.cpp -o "$step_test" && "$step_test"
+step_test=$(mktemp)
+trap 'rm -f -- "$step_test"' 0
+g++ -std=c++17 -O2 -Wall -Wextra -Werror ../row_step_test.cpp -o "$step_test" && "$step_test"
 )
 # The d-pad keeps to the direction pressed first (0.14.5, #386): a roll onto Right while Down is held doesn't page.
 (
