@@ -158,7 +158,11 @@ struct Addon {
     double worldPedLimitLogAt = -1e9;     // last generic world-ped limit diagnostic (10 s apart)
     double worldVehicleLimitLogAt = -1e9;  // last generic world-vehicle limit diagnostic
     double itemGiveLogAt = -1e9;           // last addon item_give line (10 s apart)
-    double seatedEquipLogAt = -1e9;        // last addon ped_give_weapon seated-equip line (2 s apart)
+    // ped_give_weapon seated-equip log: one line per requested weapon hash per 1 s in 8 round-robin slots, so an
+    // ordinary seat-gun give cannot swallow the launcher line (matched by hash) and the volume stays bounded.
+    struct SeatedEquipSlot { uint32_t hash = 0; double at = -1e9; };
+    SeatedEquipSlot seatedEquipLog[8] = {};
+    unsigned seatedEquipNext = 0;
     int logCount = 0, logDropped = 0;
     std::vector<std::string> limitsSaid;  // limits already logged for this addon (once each)
     std::vector<std::string> data[4];     // lines added by add_data / add_location: vehicles, peds, scenarios, locations
@@ -2700,22 +2704,40 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
         // SET_CURRENT_PED_WEAPON_BY_GUID is only documented for the player's own inventory (weapons.cpp) and
         // nothing says it reads an NPC's inventory, so it is not tried here. Instead this path records what the
         // game really holds: the held hash before and after the equip (up to 8 frames for the game to apply it),
-        // one log line per 2 s. Diagnostic only, no claim that a seated ped then holds the weapon. Worker fiber
-        // only (WAIT), like the give above.
+        // with IS_PED_DOING_DRIVEBY (fault-guarded read-only) and one line per requested hash per 1 s. Diagnostic
+        // only, no claim that a seated ped then holds the weapon. Worker fiber only (WAIT), like the give above.
         const engine::Handle veh = engine::ped::vehicleUsing(p);
         const uint32_t heldBefore = engine::ped::heldWeapon(p);
         engine::ped::setCurrentWeapon(p, weapon_hash);
         uint32_t heldAfter = engine::ped::heldWeapon(p);
         for (int i = 0; i < 8 && heldAfter != weapon_hash; ++i) {
             WAIT(0);
+            if (!engine::entity::exists(p)) break;  // the ped was deleted while waiting: stop reading it
             heldAfter = engine::ped::heldWeapon(p);
         }
+        // The addon record lives in g_addons for the life of the process (entries are never erased), but it may
+        // have been switched off / unloaded while waiting: look it up again, exactly like a fresh call.
+        a = byContext(ctx);
+        if (!a) return KEROSENE_NOT_ACTIVE;
+        if (!engine::entity::exists(p)) return KEROSENE_BAD_HANDLE;  // gone during the wait: same code as a gone ped at entry
+        const bool driveby = engine::ped::isDoingDriveByGuarded(p);
         const double now = util::now();
-        if (now - a->seatedEquipLogAt >= 2.0) {
-            a->seatedEquipLogAt = now;
-            util::log("addon %s: ped_give_weapon seated equip: ped %016llX%016llX vehicle %016llX%016llX requested %08X, held %08X before, %08X after",
+        Addon::SeatedEquipSlot* slot = nullptr;
+        for (auto& s : a->seatedEquipLog)
+            if (s.hash == weapon_hash) {
+                slot = &s;
+                break;
+            }
+        if (!slot) {
+            slot = &a->seatedEquipLog[a->seatedEquipNext++ % 8];
+            slot->hash = weapon_hash;
+            slot->at = -1e9;
+        }
+        if (now - slot->at >= 1.0) {
+            slot->at = now;
+            util::log("addon %s: ped_give_weapon seated equip: ped %016llX%016llX vehicle %016llX%016llX requested %08X, held %08X before, %08X after, driveby %d",
                       a->info.id, (unsigned long long)p.a, (unsigned long long)p.b, (unsigned long long)veh.a,
-                      (unsigned long long)veh.b, weapon_hash, heldBefore, heldAfter);
+                      (unsigned long long)veh.b, weapon_hash, heldBefore, heldAfter, driveby ? 1 : 0);
         }
     }
     return KEROSENE_OK;
