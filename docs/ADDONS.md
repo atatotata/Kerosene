@@ -1917,47 +1917,52 @@ rejection. Placement probes have their own budget of twelve per query (six candi
 from the climb LOS throttle, are SEH-guarded, and share the session fault kill switch. Each addon keeps running covered
 and open result counters.
 
-**Indoor floor placement (fork minor 20; unverified in game).** With `AVOID_ROOF` and a known player who is under a
-roof (`engine::world::inside`: interior id or the roof test, and the z=1000 ground probe above the player's feet), a
-foot query first looks for a real floor at the player's level inside the building instead of trying the street ring:
-`groundZ` always probes from z=1000 and so answers the roof indoors, and `GET_SAFE_COORD_FOR_PED` only knows pavement.
-The phases are:
-1. **Indoor floor, requested ring.** Samples the same golden-angle ring around `centre` (same count); each candidate
-   takes its floor from `engine::world::groundZFrom` (the same ground native started 1.5 m above the player's feet,
-   read-only and fault-guarded), accepted only within 1.5 m of the player's level (else counted as `height`).
-   Evidence the candidate is in the player's building: the player's own interior id reported at the candidate by
-   `GET_INTERIOR_FROM_COLLISION` (a trusted id only; multi-room buildings sharing one id need no shape test), or a
-   clear chest-height line-of-sight probe from the player to the candidate together with either an interior id
-   reported at the candidate (a neighbouring room with a different id) or a roof overhead there (z=1000 probe at least
-   2.2 m above the candidate floor: buildings with no interior id, id 0 under a roof, or interior natives that faulted
-   and left the roof test). A street point seen through a door has no roof overhead and fails. Then standing room:
-   one headroom probe (0.35..1.85 m over the spot) and four horizontal chest-height wall rays 0.5 m long; a headroom
-   hit is `blocked` (headroom), an unanswered headroom probe or three of four rays touching within 0.4 m (an
-   unanswered ray counts as touching) is `blocked`. `OUT_OF_SIGHT` and `NEAR_COVER` (hard) still apply; `PREFER_COVER`
-   scores up to six indoor candidates with the same 12-probe budget as pavement points. Method "indoor floor",
-   "indoor floor+cover" or "indoor floor (open)".
-2. **Indoor floor, nearer the player.** When the ring finds nothing (the anchors or ring lie outside the building),
-   the same checks run around the player from `avoid_player` out to the reach of the requested ring (centre distance
-   plus `max_radius`, capped at 40 m): eight samples along the line from the player toward `centre` (with a small
-   alternating side offset), then sixteen golden-angle samples around the player. `min_separation` and `avoid_player`
-   still apply, counted as `near`; `NEAR_COVER` without `PREFER_COVER` keeps its hard 3 m check. Method "indoor floor
-   (near player)".
-3. **Street fallback (war queries only; `KEROSENE_SPAWN_NO_STREET_FALLBACK` clear).** When nothing inside passed, 16
-   ring samples and 8 scatters within 60 m of the player are accepted only on confirmed street-level ground: the z=1000
-   probe and the probe started at the player's own level agree within 0.75 m, the nearest vehicle node is at that
-   height within 3 m, and collision reports no interior there. Method "street fallback" (or "street fallback (open)"
-   when cover was asked for). With `KEROSENE_SPAWN_NO_STREET_FALLBACK` (64, fork minor 20; set by Ped War ally calls)
-   this phase is skipped and the answer is `KEROSENE_NOT_FOUND` when nothing inside qualifies. Older hosts ignore the
-   bit.
+**Indoor floor placement (fork minor 20; unverified in game).** For an `AVOID_ROOF` foot query with a known player
+under a roof (the host's roof test: the z=1000 ground probe is above the player's origin by more than 2.5 m) the street
+ring would only find the roof, so the host looks for the player's own floor instead. The decisions live in
+`src/indoor_spawn.h` (pure logic, checked by `tests/indoor_spawn_test.cpp`).
 
-The indoor path is guarded by the player's own interior id or a clear line from the player, so it never places a ped
-on the roof, on an unconfirmed floor or inside a wall as far as the probes can tell. Cost: 48 placement probes for
-the indoor phases (eight full candidates) plus the 12-probe cover budget, all within the same 0.8 s time budget as the
-ring search, which still runs after an indoor miss unless a street fallback succeeds; the indoor phases never wait for
-collision. The log lines now split the reject tally into `height`, `interior`, `no floor` and `blocked` beside the
-existing counts and name the method used. Outdoor queries, non-`AVOID_ROOF` queries, road and water queries, vehicles
-and aircraft are unchanged. Unverified in game.
+- **Gate.** Roof overhead and the interior vote says inside (`positive`): only the indoor search and, for war queries,
+  the street fallback run; the old ring, ring fallback and scatter accept nothing, because their roof/interior check
+  cannot tell outdoor pavement from an indoor point when the player's id is 0 or came from the roof fallback. Roof
+  overhead and the interior vote says outside (a bridge, a tree, an awning, a building with no interior id): the old
+  search runs first exactly as before; if it fails, the indoor search follows, then the war street fallback, before
+  `KEROSENE_NOT_FOUND`. With `KEROSENE_SPAWN_NO_STREET_FALLBACK` that case also goes straight to the indoor search (the
+  old ring would accept unconfirmed pavement). Outdoor, road and water queries never enter any of this; far points
+  beyond 60 m keep the old acceptance for war queries.
+- **Feet.** A ped's origin is 1.0 m above its soles. The player's floor is a ground probe started 1.5 m above the feet
+  under the player when it answers within 1.5 m, otherwise the sole height. Every candidate floor comes from
+  `engine::world::groundZFrom` (the ground native started at feet + 1.5 m instead of z=1000; read-only, fault-guarded)
+  and must be within 1.5 m of the player's feet (`no floor` when unanswered, `height` when another level).
+- **Separation.** Indoors the outdoor 64-point memory is not used. A candidate is `near` when a live nearby ped or an
+  indoor placement of the last 5 s stands on the same level (its origin within 1.5 m of the candidate floor) nearer
+  than min(max(`min_separation`, 1.2 m), 2 m).
+- **Evidence** that the candidate is in the player's building: the player's own interior id reported at the candidate
+  (a trusted id only, no shape test); or a clear chest-height line from the player together with either an interior id
+  at the candidate (another room with its own id) or a roof overhead there (z=1000 probe at least 2.2 m above the
+  candidate floor: id 0 under a roof, or interior natives that faulted). Otherwise `interior`. Only a finished shape
+  probe (status 2) counts; a pending one (0 or 1) is never clear and shows as `blocked` or as an unfinished ray.
+- **Standing room:** one vertical headroom probe (0.35..1.85 m) and four horizontal chest-height wall rays 0.5 m long;
+  a headroom hit or an unanswered headroom probe is `blocked`, and so are three of four rays touching within 0.4 m (an
+  unanswered ray counts as touching). `OUT_OF_SIGHT` and the hard `NEAR_COVER` check still apply.
+- **Phases.** 1. The requested ring around `centre` (same golden-angle geometry; `PREFER_COVER` scores up to six
+  candidates with the 12-probe cover budget). Phase 1 may spend at most 24 of the 48 probes. Methods "indoor floor",
+  "indoor floor+cover", "indoor floor (open)". 2. Nearer the player, out to the reach of the requested ring (centre
+  distance plus `max_radius`, capped at 40 m), in three clearance steps: `avoid_player`, then at most 5 m, then at most
+  3 m (never under 3 m); eight samples along the line toward `centre` and sixteen around the player per step. Method
+  "indoor floor (near player, N m clear)". 3. Street fallback, war queries only: 16 ring samples and 8 scatters within
+  60 m of the player on confirmed street-level ground (z=1000 probe and a probe started at feet + 1.5 m agree within
+  0.75 m, nearest vehicle node within 3 m of that height, collision reports no interior there, not in the player's own
+  interior, and with `AVOID_ROAD` not within 4 m of a vehicle node), respecting `min_separation` and `avoid_player`.
+  Method "street fallback" or "street fallback (open)". With `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64) phase 3 is
+  skipped and the answer is `KEROSENE_NOT_FOUND`. Older hosts ignore the bit.
 
+Cost indoors: 48 placement probes plus the 12-probe cover budget; the indoor phases stop 0.25 s before the 0.8 s query
+budget when a street fallback may follow; one `WAIT(0)` before every second full candidate (0..13 frame waits, at most
+14 with the existing collision waits), with the addon, the player's position and the building re-checked after each
+wait and the search stopping without placing if they changed; no collision waits. The reject tally adds `height`,
+`interior`, `no floor` and `blocked` beside the old counts. Nothing is placed on a roof, in a wall or on an
+unconfirmed floor as far as the probes can tell. Unverified in game.
 `KeroSpawnQuery` appends four optional fields for spreading spawns and aiming cover; an older, shorter struct still
 works and gets the defaults, each field only read when its struct size covers it. `seed` (0 = Kerosene rotates a
 per-addon counter) rotates the golden-angle start and radius fraction so identical queries do not try the same point or

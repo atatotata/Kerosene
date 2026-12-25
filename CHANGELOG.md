@@ -309,20 +309,24 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 - **Indoor spawn placement** (World API fork ABI minor 20; no new field or table entry; `KEROSENE_ADDON_ABI_MINOR`
   is 20; unverified in game). With `AVOID_ROOF` and the player under a roof, a foot `find_spawn_point` /
-  `spawn_ped_placed` query now looks for the player's own floor inside the building before the street ring: a
-  downward ground probe started 1.5 m above the player's feet (never z=1000, which answers the roof indoors; new
-  guarded `engine::world::groundZFrom`), accepted within 1.5 m of the player's level; same-building evidence is the
-  player's own interior id (trusted id only), or a clear chest-height line from the player plus either an interior id
-  at the candidate or a roof overhead there; then standing room from one headroom probe and four 0.5 m wall rays. It
-  tries the requested ring, then rings around the player out to the ring's reach (at least `avoid_player` away); a war
-  may then fall back to confirmed street-level points outside within 60 m of the player, while
-  `KEROSENE_SPAWN_NO_STREET_FALLBACK` (flag bit 64; Ped War ally calls set it) keeps only the indoor floor or
-  `KEROSENE_NOT_FOUND`. 48 placement probes plus the 12-probe cover budget, same 0.8 s cap, no collision waits indoors.
-  Outdoor, road and water queries are unchanged; hosts without the change ignore the bit. Reject tally now logs
-  `height`, `interior`, `no floor` and `blocked` beside the old counts and the log names the method ("indoor floor",
-  "indoor floor+cover", "indoor floor (open)", "indoor floor (near player)", "street fallback", "street fallback
-  (open)"). `tests/indoor_spawn_test.cpp` checks the pure rules (run with cl here: 58 passed, 0 failed); not yet
-  tested in game.
+  `spawn_ped_placed` query looks for the player's own floor inside the building: a ground probe started 1.5 m above
+  his feet (never z=1000, which answers the roof indoors; new guarded `engine::world::groundZFrom`), within 1.5 m of
+  his feet; same-building evidence from the player's trusted interior id or a clear chest-height line plus an interior
+  id or a roof overhead at the candidate (only finished shape probes count); standing room from a headroom probe and
+  four 0.5 m wall rays; separation from live nearby peds and placements of the last 5 s on that floor instead of the
+  64-point outdoor memory. Phases: the requested ring (at most 24 of the 48 probes), then points around the player
+  out to the ring's reach with the clear distance relaxed 8 -> 5 -> 3 m (never under 3 m), then for war queries
+  confirmed street-level points outside within 60 m (AVOID_ROAD respected). Under a roof with a trusted interior id
+  the old pavement ring, ring fallback and scatter no longer accept anything; with a roof but the interior vote saying
+  outside (bridges, trees, awnings, id-0 buildings) the old search runs first and the indoor search follows it when it
+  failed (ally calls skip the old paths). `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64; Ped War ally calls set it)
+  skips the street fallback: indoor floor or `KEROSENE_NOT_FOUND`. One frame wait before every second full candidate
+  with addon and player re-checked; 48 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the
+  0.8 s cap when a street fallback may follow. Outdoor, road and water queries unchanged; hosts without the change
+  ignore the bit. Reject tally now splits `height`, `interior`, `no floor`, `blocked`; methods "indoor floor",
+  "indoor floor+cover", "indoor floor (open)", "indoor floor (near player, N m clear)", "street fallback",
+  "street fallback (open)". `tests/indoor_spawn_test.cpp` checks the pure rules (cl here: 156 passed, 0 failed); not
+  yet tested in game.
 - **`ped_give_weapon` equip on a ped seated in a vehicle now logs what the game really holds**: the equip step is the
   same `SET_CURRENT_PED_WEAPON` as on foot (nothing else is used or documented for a seat; on foot unchanged). For a
   seated ped, one log line per requested weapon hash per 1 s (8 round-robin slots) records the ped, vehicle,
