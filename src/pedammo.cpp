@@ -15,6 +15,8 @@
 //   * at 0, with KEROSENE_AMMO_STRIP_WHEN_EMPTY, the entry is "spent": the ped's carry class for that gun is removed
 //     with _REMOVE_PED_WEAPONS_OF_TYPE (posted to the worker, as weapons.cpp clearKind runs it) and the ped falls
 //     back to its other guns, melee or unarmed. A set of 0 with the flag is spent at once (the next poll strips it).
+//     The strip job runs only while the ped still has that hash (guarded HAS_PED_GOT_WEAPON: no longer has it ends
+//     the attempt, an unreadable read strips nothing and is retried once a second).
 //     A spent entry is never refilled for the same gun by a set: untrack it first (a set without
 //     KEROSENE_AMMO_FINITE, or untrack()) to resupply that gun. Without the flag the count just sits at 0 for the
 //     addon to act on.
@@ -109,6 +111,29 @@ void postStrip(Entry& e, double now) {
                       gunName(e.weapon).c_str(), why);
         }
     };
+    // 0.5.13 review follow-up: the strip removes the ped's whole carry class, which can be another gun of the same
+    // class; only queue it while the ped still has this hash (guarded HAS_PED_GOT_WEAPON: 1 has it, 0 not, -1
+    // unreadable). 0: nothing to strip for this entry, the attempt ends (posted, no retry). -1: not stripped,
+    // retried once a second (retryAt, posted stays false) until the read answers.
+    const int hasIt = engine::ped::hasWeaponStateGuarded(e.ped, e.weapon);
+    if (hasIt == 0) {
+        e.posted = true;
+        if (now - g_lastStripLog >= kStripLogEvery) {
+            g_lastStripLog = now;
+            util::log("ped ammo: %s is out; the ped no longer has it, nothing to remove", gunName(e.weapon).c_str());
+        }
+        return;
+    }
+    if (hasIt < 0) {
+        e.retryAt = now + kStripRetry;
+        if (now - g_lastStripLog >= kStripLogEvery) {
+            g_lastStripLog = now;
+            util::log("ped ammo: %s is out; could not read whether the ped has it; the remove will be retried once a "
+                      "second",
+                      gunName(e.weapon).c_str());
+        }
+        return;
+    }
     // A full queue would make jobs::post raise its "Busy" notice on every try, so do not call it then.
     if (jobs::queued() >= jobs::capacity()) { busy("the job queue is full;"); return; }
     const engine::Handle p = e.ped;
@@ -116,6 +141,9 @@ void postStrip(Entry& e, double now) {
     const void* owner = e.owner;
     if (!jobs::post("Removing an empty gun", [p, w, owner, cls] {
             if (!taskable(p) || !owned(owner, p) || !spent(p, w, owner)) return;
+            // Read again when the job runs (the ped may have dropped or swapped the gun): guarded read, 1 only;
+            // 0 or -1 (unreadable) never strips, and this one-shot job ends without looping.
+            if (engine::ped::hasWeaponStateGuarded(p, w) != 1) return;
             engine::ped::removeWeaponsOfTypeGuarded(p, cls);
         })) {
         busy("could not queue");

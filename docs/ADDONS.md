@@ -1876,9 +1876,14 @@ shot edge plus a typical fire rate while the ped keeps shooting (handgun 3/s, SM
 0.7/s, launcher one per shot, anything else 4/s). `ped_ammo_get` returns that estimate while the ped/weapon is tracked
 and `KEROSENE_UNSUPPORTED` (return code 11 in this fork) when it is not. The ped also gets `SET_PED_INFINITE_AMMO_CLIP FALSE`
 (a ped's normal setting). With `KEROSENE_AMMO_STRIP_WHEN_EMPTY` (flag 2) the ped's carry class for that gun is removed
-once the estimate reaches 0, so it falls back to its other guns, melee or unarmed; without the flag the count just
-sits at 0. The tracker keeps one entry per ped: a new `ped_ammo_set` for the same ped replaces its earlier entry,
-whatever gun that counted. A spent entry (0 rounds, stripped) is not refilled by a set for that same gun: to resupply
+once the estimate reaches 0, so it falls back to his other guns, melee or unarmed; without the flag the count just
+sits at 0. A `ped_ammo_set` of 0 rounds with `KEROSENE_AMMO_STRIP_WHEN_EMPTY` is spent for that gun at once: the next
+poll (about 0.1 s) removes the ped's carry class for that gun through the strip job, which runs only while the ped
+still has that weapon hash (a guarded HAS_PED_GOT_WEAPON check: when the ped no longer has the hash nothing is
+removed; when the read is unavailable nothing is removed and the strip is retried once a second). The tracker keeps one entry per ped: a new `ped_ammo_set` for the same ped replaces its earlier entry,
+whatever gun that counted. A spent entry (0 rounds, stripped) is not refilled by a set for that same gun: any later
+`ped_ammo_set` for that same hash answers `KEROSENE_OK` and leaves the spent entry unchanged (the total and flags
+given are ignored and the entry stays spent at 0); to resupply
 it, call `ped_ammo_set` without `KEROSENE_AMMO_FINITE` (which just untracks the ped and is worker-fiber only like the
 rest, `KEROSENE_WRONG_FIBER` from the UI fiber; a weapon is not needed for it, so an unarmed or empty-handed ped can
 be untracked too — it always answers `KEROSENE_OK` once the handle and arguments check out), give the gun again with

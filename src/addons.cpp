@@ -2690,7 +2690,8 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     if (!weapon_hash || ammo < 0) return KEROSENE_BAD_ARG;
     // VI_GIVE_ITEM_TO_PED_ASYNC reports through a task and the wrapper waits on it: worker fiber only.
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
-    if (!engine::ped::giveWeaponItemAmmo(p, weapon_hash, ammo)) return KEROSENE_ERROR;
+    if (!engine::ped::giveWeaponItemAmmo(p, weapon_hash, ammo))
+        return pedTaskable(p) ? KEROSENE_ERROR : KEROSENE_BAD_HANDLE;  // 0.5.13 review follow-up: gone during the give is not a bad weapon
     if (!engine::ped::hasWeapon(p, weapon_hash)) return KEROSENE_ERROR;
     if (equip && !engine::ped::inAnyVehicle(p)) {
         // On foot: unchanged (the one equip call this host uses for a weapon in hand).
