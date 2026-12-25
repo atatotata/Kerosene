@@ -315,7 +315,7 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   id or a roof overhead at the candidate (only finished shape probes count); standing room from a headroom probe and
   four 0.5 m wall rays; separation from live nearby peds and placements of the last 5 s on that floor instead of the
   64-point outdoor memory. Phases: the requested ring (at most 24 of 60 probes), then near steps around the player,
-  each with its own probe share (12/12/6/6), outer bound (40/14/8/14 m) and sample offsets, clear distance relaxed
+  each with a guaranteed probe share (12/12/6/6, unspent probes carry forward), outer bound (40/14/8/14 m) and sample offsets, clear distance relaxed
   8 -> 5 -> 3 m (never under 3 m); a step that runs out of its probes moves on to the next. Only for the
   roof-but-not-inside gate with `NO_STREET`, a fourth step (`level floor in view`) also accepts a confirmed floor at
   the player's level with a finished clear chest line and normal standing-room checks, no roof needed (never when the

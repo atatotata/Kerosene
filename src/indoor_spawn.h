@@ -53,10 +53,10 @@ constexpr float kIndoorMinAvoid = 3.f;       // the relaxed indoor passes never 
 constexpr int kIndoorAvoidSteps = 3;         // clearance steps tried indoors: avoid_player, min(avoid, 5 m), min(avoid, 3 m)
 constexpr float kAvoidCaps[kIndoorAvoidSteps] = {1.0e9f, 5.f, 3.f};
 // Near phases: the three clearance steps plus, for IndoorAfterOld with NO_STREET only, a last "level floor in view"
-// step. Each step has its own probe share (so a step that runs out moves on to the next one), its own outer bound
+// step. Each step has a guaranteed probe share, unspent probes carry forward (so a step that runs out moves on to the next one), its own outer bound
 // around the player, and its own angle / radius offsets so rejected points are not tried again.
 constexpr int kIndoorStepCount = 4;
-constexpr int kIndoorProbeStepCaps[kIndoorStepCount] = {12, 12, 6, 6};           // probes each step may spend
+constexpr int kIndoorProbeStepCaps[kIndoorStepCount] = {12, 12, 6, 6};           // probes guaranteed to each step
 constexpr float kIndoorStepOuterCaps[kIndoorStepCount] = {40.f, 14.f, 8.f, 14.f};  // farthest radius around the player
 constexpr int kIndoorStepRingTries[kIndoorStepCount] = {16, 16, 24, 24};         // golden-angle samples around the player
 constexpr int kIndoorStepLineTries[kIndoorStepCount] = {8, 8, 8, 8};             // samples along the line toward centre
@@ -130,11 +130,11 @@ inline int stepReserveAfter(int step) {
     return sum;
 }
 inline int indoorPhase1Reserve() { return stepReserveAfter(-1); }
-// Whether near step `step` may start one more full candidate: inside the step's own share (spentInStep so far) and
-// leaving every later step its reserved share.
-inline bool indoorStepMaySpend(int probesLeft, int spentInStep, int step) {
+// Whether near step `step` may start one more full candidate: every later step must keep its guaranteed share. Probes
+// that earlier phases left unspent carry forward, so in a small room (where the wide steps reject everything without a
+// shape probe) the close steps can check several spots instead of one.
+inline bool indoorStepMaySpend(int probesLeft, int step) {
     if (step < 0 || step >= kIndoorStepCount) return false;
-    if (spentInStep + kIndoorProbesPerCandidate > kIndoorProbeStepCaps[step]) return false;
     return probesLeft - kIndoorProbesPerCandidate >= stepReserveAfter(step);
 }
 // The clear distance from the player for indoor pass `step`: the caller's avoid_player, then 5 m, then 3 m, never

@@ -2444,9 +2444,8 @@ static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec
         if (isLevelStep && !levelFloorAllowed) continue;
         if (counts->budgetHit || c.stateChanged) break;
         if (c.probesLeft < indoor::kIndoorProbesPerCandidate) { c.outOfProbes = true; break; }
-        const int stepStart = c.probesLeft;
         const auto maySpend = [&]() {
-            return indoor::indoorStepMaySpend(c.probesLeft, stepStart - c.probesLeft, step);
+            return indoor::indoorStepMaySpend(c.probesLeft, step);
         };
         if (!maySpend()) continue;
         c.levelFloor = isLevelStep;

@@ -1948,8 +1948,8 @@ ring would only find the roof, so the host looks for the player's own floor inst
 - **Phases.** 1. The requested ring around `centre` (same golden-angle geometry; `PREFER_COVER` scores up to six
   candidates with the 12-probe cover budget, after which the engine probe counter is re-armed to what is left). Phase
   1 may spend at most 24 of the 60 probes (36 are reserved for the near steps). Methods "indoor floor",
-  "indoor floor+cover", "indoor floor (open)". 2. Near steps around the player, each with its own probe share
-  (12/12/6/6), its own outer bound around the player (40/14/8/14 m; the line samples stay inside that bound too) and
+  "indoor floor+cover", "indoor floor (open)". 2. Near steps around the player, each with a guaranteed probe share
+  (12/12/6/6, unspent probes carry forward), its own outer bound around the player (40/14/8/14 m; the line samples stay inside that bound too) and
   its own angle and radius offsets (radius biased toward the inner edge); a step that runs out of its share moves on
   to the next one. Three clearance steps: `avoid_player`, then at most 5 m, then at most 3 m (never under 3 m); eight
   samples along the line toward `centre` and 16-24 around the player per step. Method

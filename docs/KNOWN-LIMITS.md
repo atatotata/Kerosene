@@ -287,7 +287,7 @@ marked **N/A**, and say what to use instead.
   clear chest-height line from him plus an interior id or a roof overhead at the candidate; standing room from one
   headroom probe and four wall/prop rays; separation from live nearby peds and placements of the last 5 s on that
   floor. It tries the requested ring (at most 24 of its 60 probes), then near steps around the player with clear
-  distance relaxed 8 -> 5 -> 3 m (never under 3 m; each step has its own probe share and outer bound, 40/14/8 m, and
+  distance relaxed 8 -> 5 -> 3 m (never under 3 m; each step has a guaranteed probe share and outer bound, 40/14/8 m, and
   a step that runs out moves on), then, for war queries only, confirmed street-level points outside within 60 m.
   `KEROSENE_SPAWN_NO_STREET_FALLBACK` (set by Ped War ally calls) drops that last step, and the answer is
   KEROSENE_NOT_FOUND when nothing indoors qualifies; for a roof overhead with no interior id (awning, bridge, tree)

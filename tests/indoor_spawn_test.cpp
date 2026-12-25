@@ -170,20 +170,25 @@ int main() {
     CHECK(indoor::stepReserveAfter(1) == 12);
     CHECK(indoor::stepReserveAfter(2) == 6);
     CHECK(indoor::stepReserveAfter(3) == 0);
-    // Per-step share: a step that spends its own cap stops, and later steps keep their reserve.
-    CHECK(indoor::indoorStepMaySpend(60, 0, 0));
-    CHECK(indoor::indoorStepMaySpend(60, 6, 0));
-    CHECK(!indoor::indoorStepMaySpend(60, 12, 0));   // step 0 cap 12
-    CHECK(indoor::indoorStepMaySpend(24, 0, 1));
-    CHECK(indoor::indoorStepMaySpend(24, 6, 1));
-    CHECK(!indoor::indoorStepMaySpend(24, 12, 1));
-    CHECK(indoor::indoorStepMaySpend(12, 0, 2));
-    CHECK(!indoor::indoorStepMaySpend(12, 6, 2));    // step 2 cap 6: one full candidate
-    CHECK(indoor::indoorStepMaySpend(6, 0, 3));
-    CHECK(!indoor::indoorStepMaySpend(5, 0, 3));
-    CHECK(indoor::indoorStepMaySpend(11, 0, 3));     // last step still bounded by its own cap
-    CHECK(!indoor::indoorStepMaySpend(60, 0, 4));    // no step 4
-    CHECK(!indoor::indoorStepMaySpend(60, 0, -1));
+    // Each step may use what is left above the later steps' guaranteed shares; unspent probes carry forward.
+    CHECK(indoor::indoorStepMaySpend(36, 0));
+    CHECK(indoor::indoorStepMaySpend(30, 0));
+    CHECK(!indoor::indoorStepMaySpend(24, 0));       // the rest belongs to steps 1..3
+    CHECK(indoor::indoorStepMaySpend(24, 1));
+    CHECK(!indoor::indoorStepMaySpend(12, 1));
+    CHECK(indoor::indoorStepMaySpend(12, 2));
+    CHECK(!indoor::indoorStepMaySpend(6, 2));        // kept for the last step
+    CHECK(indoor::indoorStepMaySpend(6, 3));
+    CHECK(!indoor::indoorStepMaySpend(5, 3));
+    CHECK(!indoor::indoorStepMaySpend(60, 4));       // no step 4
+    CHECK(!indoor::indoorStepMaySpend(60, -1));
+    {
+        // Small room: nothing spent before the 3 m step, so it can check nine spots, not one.
+        int left = indoor::kIndoorProbeBudget, spots = 0;
+        while (indoor::indoorStepMaySpend(left, 2)) { left -= indoor::kIndoorProbesPerCandidate; ++spots; }
+        CHECK(spots == 9);
+        CHECK(left == indoor::stepReserveAfter(2));
+    }
 
     // ---- relaxed clear distance indoors: avoid_player, then 5 m, then 3 m, never below 3 m ----
     CHECK(indoor::relaxedAvoid(8.f, 0) == 8.f);
