@@ -358,16 +358,6 @@ int main() {
     CHECK(!indoor::rebaseAllowed(30.f, 2));   // third big jump: interrupted
     CHECK(indoor::rebaseAllowed(0.4f, 2));    // walking still never interrupts after the allowance is used
 
-    // ---- phase-1 ring miss memory ----
-    CHECK(indoor::kRingMissWindowS == 3.0 && indoor::kRingMissRadius == 1.5f);
-    CHECK(indoor::ringMissFresh(10.0, 10.5));
-    CHECK(indoor::ringMissFresh(10.0, 12.9));
-    CHECK(!indoor::ringMissFresh(10.0, 13.0));
-    CHECK(!indoor::ringMissFresh(10.0, 9.0));
-    CHECK(indoor::sameIndoorSpot(1.f, 2.f, 13.f, 1.5f, 2.5f, 13.4f));
-    CHECK(!indoor::sameIndoorSpot(1.f, 2.f, 13.f, 2.6f, 2.f, 13.f));
-    CHECK(!indoor::sameIndoorSpot(1.f, 2.f, 13.f, 1.f, 2.f, 14.6f));  // another floor
-
     // ---- AVOID_ROAD on the street fallback ----
     CHECK(indoor::streetBlockedByRoad(true, true, 3.9f));
     CHECK(!indoor::streetBlockedByRoad(true, true, 4.0f));

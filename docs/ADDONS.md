@@ -1937,10 +1937,11 @@ ring would only find the roof, so the host looks for the player's own floor inst
   remembered or logged as "no safe spawn point"; `KEROSENE_NOT_ACTIVE` is returned for deactivation, otherwise
   `KEROSENE_NOT_FOUND` with a rate-limited "placement search ... interrupted" line. After the search returns,
   `spawn_ped_placed` checks the addon is still active before creating the ped. Nothing is created after a cover
-  scoring pass of a stopped search.
-- **Phase-1 miss memory.** When the requested ring found nothing for the player standing at a spot on his floor, a
-  search for the same spot (within 1.5 m, same floor) within 3 s skips the ring. It only saves probes (the near
-  steps and the street fallback still run); no acceptance rule changes.
+  scoring pass of a stopped search. The street fallback uses the player's current position and feet height after
+  any re-base. Each phase-1 candidate missed as `near` spends no game call and does not count toward the frame
+  yield.
+- **No phase-1 miss memory.** Each search samples its own ring; nothing remembered from an earlier search (another
+  faction's, an ally call's) skips sampling.
 - **Feet.** A ped's origin is 1.0 m above its soles. The player's floor is a ground probe started 1.5 m above the feet
   under the player when it answers within 1.5 m, otherwise the sole height. Every candidate floor comes from
   `engine::world::groundZFrom` (the ground native started at feet + 1.5 m instead of z=1000; read-only, fault-guarded)

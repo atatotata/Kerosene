@@ -344,8 +344,9 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   every 8 indoor candidates checked without a shape probe (4 in the street fallback); a walking player re-bases the
   snapshot (silently within 1.5 m, at most twice for larger jumps), while a floor/building change or addon
   deactivation stops the search without placing or remembering (no cover scoring after a stop, no ped created after a
-  stop: `KEROSENE_NOT_ACTIVE` for deactivation, else `KEROSENE_NOT_FOUND` with an "interrupted" log line). A ring
-  that found nothing for the player's spot and floor is skipped for the next 3 s at the same spot (saves probes only).
+  stop: `KEROSENE_NOT_ACTIVE` for deactivation, else `KEROSENE_NOT_FOUND` with an "interrupted" log line). The
+  street fallback takes the player's position after any re-base; a candidate rejected only as `near` does not
+  count toward the frame yield.
   60 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the 0.8 s cap when a
   street fallback may follow. Outdoor, road and water queries unchanged (the old-path roof check never runs for
   them); hosts without the change ignore the bit. Reject tally now splits `height`, `interior`, `no floor`,

@@ -77,11 +77,6 @@ constexpr int kStreetCheapPerFrame = 4;    // street-fallback candidates checked
 // jump (teleport) re-bases at most kIndoorMaxRebases times per search; beyond that the search stops as interrupted.
 constexpr float kSameSpotMove = 1.5f;
 constexpr int kIndoorMaxRebases = 2;
-// Phase-1 ring miss memory: when the ring around the query centre found nothing for the player standing at (x, y) on
-// his floor, the next search for the same spot within kRingMissWindowS skips the ring (it only saves probes; the
-// near steps and the street fallback still run).
-constexpr double kRingMissWindowS = 3.0;
-constexpr float kRingMissRadius = 1.5f;
 
 inline float feetFromOrigin(float originZ) { return originZ - kFeet; }
 
@@ -303,11 +298,6 @@ inline bool yieldDue(int candidatesSinceYield, int perFrame) { return candidates
 // kIndoorMaxRebases re-bases; beyond that the search stops as interrupted.
 inline bool rebaseAllowed(float flatMove, int rebasesUsed) {
     return !(flatMove > kSameSpotMove) || rebasesUsed < kIndoorMaxRebases;
-}
-// Phase-1 miss memory: fresh within the window, and the player is still at the remembered spot and floor.
-inline bool ringMissFresh(double when, double now) { return memoryFresh(when, now, kRingMissWindowS); }
-inline bool sameIndoorSpot(float x, float y, float floorZ, float otherX, float otherY, float otherFloorZ) {
-    return std::hypot(x - otherX, y - otherY) < kRingMissRadius && std::fabs(floorZ - otherFloorZ) <= kFloorTol;
 }
 
 // Ring bounds around the player for the "nearer the player" indoor search: from the pass's clear distance out to the
