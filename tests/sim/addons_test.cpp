@@ -927,6 +927,19 @@ void addonsTest(int& pass, int& fail, void (*frames)(int), const std::vector<std
                         CHECK((hb.flags & KEROSENE_HEAT_AREA_UNSUPPORTED) != 0, "heat_area_get UNSUPPORTED sets the flag (flags %u)", hb.flags);
                 }
             }
+            {   // World API 1.19: ped_remove_weapon_wait. The carry class lookup is a Windows-only game read (the sim's
+                // carry stub returns -1), so OK / NOT_FOUND are not observable here; this checks the table, the handle
+                // contract and that the fiber check does not come before the handle check. Not run on this machine
+                // (the sim is Linux-only); see the lane report.
+                CHECK(KEROSENE_API_HAS(gD, ped_remove_weapon_wait), "the API table has ped_remove_weapon_wait (ABI 1.%u)", gD->abi_minor);
+                if (KEROSENE_API_HAS(gD, ped_remove_weapon_wait)) {
+                    KeroHandle gone{}; gone.a = 0xDEADBEEF00ull; gone.b = 0xBEEF;
+                    int32_t rc = gD->ped_remove_weapon_wait(gD->context, gone, 0x5DD5E66Du);
+                    CHECK(rc == KEROSENE_BAD_HANDLE, "ped_remove_weapon_wait on a gone ped is BAD_HANDLE (rc %d)", rc);
+                    rc = gD->ped_remove_weapon_wait(nullptr, gone, 0x5DD5E66Du);
+                    CHECK(rc == KEROSENE_NOT_ACTIVE, "ped_remove_weapon_wait with no active addon context is NOT_ACTIVE (rc %d)", rc);
+                }
+            }
             {   // World API 1.14: ped_targets_player reports whether a ped is in combat with the player's ped.
                         CHECK(KEROSENE_API_HAS(gD, ped_targets_player), "the API table has ped_targets_player (ABI 1.%u)", gD->abi_minor);
                         if (KEROSENE_API_HAS(gD, ped_targets_player)) {

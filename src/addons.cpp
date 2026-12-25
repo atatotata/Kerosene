@@ -2785,6 +2785,71 @@ int32_t KEROSENE_CALL api_ped_ammo_set(void* ctx, KeroHandle ped, uint32_t weapo
     return pedammo::set(p, w, total, flags, a);  // OK, or LIMIT when this addon's tracking cap is full
 }
 
+// 1.19 (fork ABI minor 19): remove the ped's weapon weapon_hash with the game's own carry-class remove transaction
+// (guarded _REMOVE_PED_WEAPONS_OF_TYPE, the call pedammo's strip already uses), then wait until the hash is read back
+// gone. _REMOVE_PED_WEAPONS_OF_TYPE takes only the FIRST body-carried weapon of the class and its transaction lands
+// some frames later (weapons.cpp clearKind and research/weapons/NOTES.md), so one call can take nothing or another
+// weapon of the same class: this loops like clearKind, bounded, and never claims more than the read-back shows.
+constexpr int kRemoveAttempts = 6;  // same bound as weapons.cpp clearKind
+constexpr int kRemoveFrames = 45;   // frames waited per call, as clearKind: worst case 6 * 45 = 270 frames (~4.5 s at 60 fps)
+// What the ped is read to have of one hash: 1 on its body (IS_PED_CARRYING_WEAPON: the set the remove taps, what the
+// wheel shows), 2 only stored/"got" (HAS_PED_GOT_WEAPON true, not carried: the remove does not take body-less items),
+// 0 neither, -1 a guarded read is unavailable/faulted (nothing can be confirmed). Gone means 0: neither body nor got,
+// so a stored copy still counts as there.
+int pedWeaponState(const engine::Handle& p, uint32_t hash) {
+    const int body = engine::ped::carryingWeaponStateGuarded(p, hash);
+    const int got = engine::ped::hasWeaponStateGuarded(p, hash);
+    if (body < 0 || got < 0) return -1;
+    if (body > 0) return 1;
+    return got > 0 ? 2 : 0;
+}
+// The addon must still be active and the ped still taskable and this addon's own after every WAIT before it is touched.
+bool removeWaitOwnerStill(Addon*& a, void* ctx, const engine::Handle& p) {
+    a = byContext(ctx);
+    return a && pedTaskable(p) && (ownsPed(*a, p) || ownsSpawnedPed(*a, p));
+}
+int32_t KEROSENE_CALL api_ped_remove_weapon_wait(void* ctx, KeroHandle ped, uint32_t weapon_hash) {
+    Addon* a = byContext(ctx);
+    if (!a) return KEROSENE_NOT_ACTIVE;
+    const engine::Handle p = toEngineHandle(ped);
+    if (!pedTaskable(p) || (!ownsPed(*a, p) && !ownsSpawnedPed(*a, p))) return KEROSENE_BAD_HANDLE;
+    if (!weapon_hash) return KEROSENE_BAD_ARG;
+    // Worker fiber only (like ped_give_weapon and ped_ammo_set): the removal and its WAITs run there.
+    if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
+    const int cls = carry::weaponClass(weapon_hash);  // 3 long gun, 2 handgun, 1 one-of-a-kind, 0 not limited, -1 unknown
+    if (cls < 1 || cls > 3) return KEROSENE_BAD_ARG;   // not limited / unknown: the game's removal cannot take it
+    const int had = pedWeaponState(p, weapon_hash);
+    if (had < 0) return KEROSENE_ERROR;       // reads unavailable: nothing can be confirmed, the ped is not touched
+    if (had == 0) return KEROSENE_NOT_FOUND;  // not on the ped (body or stored): nothing removed
+    for (int attempt = 0; attempt < kRemoveAttempts; ++attempt) {
+        if (attempt > 0) {
+            if (!removeWaitOwnerStill(a, ctx, p)) return KEROSENE_ERROR;
+            const int st = pedWeaponState(p, weapon_hash);
+            if (st == 0) return KEROSENE_OK;
+            if (st < 0) return KEROSENE_ERROR;
+        }
+        // Body weapons before the call, as clearKind snapshots them: a call that leaves every one of them on the body
+        // took nothing away and ends the loop (no spinning on a class this ped has no removable weapon of).
+        const std::vector<uint32_t> before = engine::weapon::carried(p);
+        if (!engine::ped::removeWeaponsOfTypeGuarded(p, cls)) return KEROSENE_ERROR;
+        bool changed = false;
+        for (int f = 0; f < kRemoveFrames; ++f) {
+            WAIT(0);
+            if (!removeWaitOwnerStill(a, ctx, p)) return KEROSENE_ERROR;
+            const int st = pedWeaponState(p, weapon_hash);
+            if (st == 0) return KEROSENE_OK;
+            if (st < 0) return KEROSENE_ERROR;
+            for (uint32_t h : before) {
+                if (h == weapon_hash) continue;
+                if (engine::ped::carryingWeaponStateGuarded(p, h) == 0) { changed = true; break; }
+            }
+            if (changed) break;
+        }
+        if (!changed) return KEROSENE_ERROR;  // this call took nothing away: stop, ERROR (not confirmed gone)
+    }
+    return KEROSENE_ERROR;  // bound spent with weapon_hash still read on the ped: not confirmed gone
+}
+
 int32_t KEROSENE_CALL api_item_give(void* ctx, uint32_t item, int32_t count) {
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
@@ -4924,6 +4989,7 @@ void fillApi(Addon& a) {
     t.freecam_pos = api_freecam_pos;
     t.ped_vehicle_combat = api_ped_vehicle_combat;
     t.heat_area_get = api_heat_area_get;
+    t.ped_remove_weapon_wait = api_ped_remove_weapon_wait;
 }
 
 bool lowerLess(const std::string& x, const std::string& y) {
