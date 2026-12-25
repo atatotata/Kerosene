@@ -1896,7 +1896,11 @@ at the new **300 m** radius cap (`max_radius` is clamped to 300 m). Collision wa
 (1 s for road spawns); when it runs out the search stops and falls back to a ring point at a rotated angle rather than
 the centre, so a burst of spawns does not stack. Flags reject points in the road (`AVOID_ROAD`), more than 6 m above
 or below the player or in a different interior (`AVOID_ROOF`), in the player's view (`OUT_OF_SIGHT`), or without
-something to hide behind within 3 m (`NEAR_COVER`, hard). `PREFER_COVER` (32, soft, foot only) instead scores up to six
+something to hide behind within 3 m (`NEAR_COVER`, hard). With `AVOID_ROOF` and a known player, every ring fallback
+point within 60 m of the player (and the nudge `spawn_ped_placed` adds) must pass the same roof/interior check; when
+none does, `find_spawn_point` and `spawn_ped_placed` return `KEROSENE_NOT_FOUND`, place and remember nothing, and log
+a rate-limited `world: no safe spawn point` line with the reject tally. Fallbacks beyond 60 m and queries without
+`AVOID_ROOF` keep the old fallback. `PREFER_COVER` (32, soft, foot only) instead scores up to six
 valid candidates: a candidate is covered when a chest-height (~1.0 m) line-of-sight probe toward `cover_from` hits
 something 0.5-4 m away, with partial credit when a second crouch-height (~0.5 m) probe hits within 4 m. The best covered
 candidate wins (`pavement+cover` in the log, with its cover distance and probes used); with none covered, `PREFER_COVER`
@@ -1915,7 +1919,8 @@ player. The log line names the method, the final `x y z`, the distance from the 
 the player, elapsed time, cover distance/probes and rejection counts, up to four lines a second. `spawn_ped_placed` is
 `spawn_ped` with a query; `KEROSENE_SPAWN_USE_PLACEMENT` makes it find a point first, otherwise it spawns at
 `query->centre`. When the search falls back to its ring point, `spawn_ped_placed` adds a random 0.5-1.5 m nudge (still
-checked against the remembered points and the player) before creating the ped.
+checked against the remembered points, the player and, within 60 m with `AVOID_ROOF`, the roof/interior check) before
+creating the ped.
 
 **Cover presets.** `KEROSENE_COMBAT_COVER_HOLD` (2) turns on cover use, sets Defensive movement and a 10 m sphere
 defensive area around the ped; `KEROSENE_COMBAT_COVER_ADVANCE` (3) turns on cover use and WillAdvance. Neither sets

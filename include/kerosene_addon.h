@@ -1171,8 +1171,12 @@ typedef struct KeroseneApiV1 {
 
     /* Placement (worker fiber). find_spawn_point samples rings around query->centre, asking the game for collision,
      * pavement/road nodes, roofs, line of sight and cover; it falls back to a ground snap. Returns KEROSENE_OK and
-     * fills out, or KEROSENE_ERROR. spawn_ped_placed finds a point first when KEROSENE_SPAWN_USE_PLACEMENT is set,
-     * otherwise it spawns at query->centre (a null query means the player); it is spawn_ped with placement. */
+     * fills out, KEROSENE_NOT_FOUND when AVOID_ROOF is set and the player is known but no ring fallback within 60 m
+     * of the player passed the roof/interior check (nothing placed, remembered or logged beyond a rate-limited
+     * "no safe spawn point" line), or KEROSENE_ERROR for other failures. spawn_ped_placed finds a point first when
+     * KEROSENE_SPAWN_USE_PLACEMENT is set, otherwise it spawns at query->centre (a null query means the player);
+     * it is spawn_ped with placement, returns KEROSENE_NOT_FOUND the same way without spawning anything, and
+     * checks its fallback nudge with the same rule. */
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);

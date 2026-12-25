@@ -300,6 +300,13 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Fixed
 
+- **World API placement checked `AVOID_ROOF` on the ring fallback near the player**: when the ring search found no
+  valid candidate, the fallback (including the 1.5-4 m scatter and `spawn_ped_placed`'s nudge) skipped the roof /
+  interior check and could return a point over 6 m above or below the player or in another interior when the player
+  was indoors. With `AVOID_ROOF` and a known player, fallback points within 60 m of the player now pass the same
+  check; if none does, `find_spawn_point` and `spawn_ped_placed` return `KEROSENE_NOT_FOUND` (10) without spawning or
+  remembering a point, and the host logs a rate-limited `world: no safe spawn point` line with the reject tally.
+  Fallbacks beyond 60 m and queries without `AVOID_ROOF` are unchanged. Not yet tested in game.
 - **World API: `wanted_get` reports the player's wanted level again and `wanted_clear` clears it**: both now pass the
   player ped (the form the game's watch uses), with the player index as fallback, so `wanted_get` no longer reports 0
   while the player is wanted.

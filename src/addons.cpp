@@ -2053,6 +2053,7 @@ static float flatDistance(const engine::Vec3& a, const engine::Vec3& b) {
 // apart from previous results, with a random 1.5-4 m scatter as the last resort (method "ring fallback").
 constexpr float kMaxSpawnRadius = 300.f;   // the largest radius a query may ask for
 constexpr double kSpawnBudget = 0.8;       // seconds one find_spawn_point may spend waiting for collision
+constexpr float kFallbackRoofRange = 60.f; // AVOID_ROOF is enforced on ring fallbacks this close to the player
 constexpr int kSpawnMemory = 64;           // recent points remembered per addon
 constexpr uint32_t kSpawnQueryV1Size = uint32_t(offsetof(KeroSpawnQuery, seed));  // struct size before the appended fields
 struct SpawnTally {
@@ -2103,8 +2104,28 @@ static bool nearRemembered(const Addon& a, const engine::Vec3& p, float minSep) 
     return false;
 }
 
+// The AVOID_ROOF verdict, shared by the ring search and the fallback path: more than 6 m above or below the
+// player, or a different interior while the player is indoors.
+static bool roofRejected(const engine::Vec3& p, const engine::Vec3& playerAt, const engine::world::Inside& insidePlayer) {
+    if (std::fabs(p.z - playerAt.z) > 6.f) return true;
+    return insidePlayer.positive && engine::world::interiorFromCollision(p) != insidePlayer.id;
+}
+static void logNoSafeSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
+    // Up to two lines a second across all addons: enough to see a repeat indoors, not enough to flood the log.
+    static double win = -1e9;
+    static int lines = 0;
+    const double now = util::now();
+    if (now - win >= 1.0) { win = now; lines = 0; }
+    if (lines >= 2) return;
+    ++lines;
+    util::log("world: no safe spawn point near the player for %s query (%.1f..%.1f m, flags %u) in %.0f ms%s; "
+              "rejects: collision %d, node %d, near %d, roof %d, road %d, seen %d, cover %d",
+              q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius), q.flags,
+              r.ms, r.budgetHit ? " (hit its budget)" : "", r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen,
+              r.noCover);
+}
 static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
-                           SpawnTally* tally = nullptr) {
+                           SpawnTally* tally = nullptr, bool* noSafe = nullptr) {
     const SpawnExtras ex = spawnExtras(q);
     const engine::Handle player = engine::world::player();
     engine::Vec3 playerAt{};
@@ -2187,12 +2208,9 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         }
         cand = snapped;
 
-        if (avoidRoof && playerKnown) {
-            if (std::fabs(cand.z - playerAt.z) > 6.f) { ++counts.roof; continue; }
-            if (insidePlayer.positive && engine::world::interiorFromCollision(cand) != insidePlayer.id) {
-                ++counts.roof;
-                continue;
-            }
+        if (avoidRoof && playerKnown && roofRejected(cand, playerAt, insidePlayer)) {
+            ++counts.roof;
+            continue;
         }
         if ((q.flags & KEROSENE_SPAWN_OUT_OF_SIGHT) && playerKnown &&
             !outOfPlayerSight(cand, engine::entity::position(player))) {
@@ -2257,7 +2275,14 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     }
 
     // Nothing passed: never the exact centre. Try up to eight ring angles (rotated by the seed), ground-snapped and
-    // kept apart from previous results; if all are rejected or too close, add a random 1.5-4 m scatter.
+    // kept apart from previous results; if all are rejected or too close, add a random 1.5-4 m scatter. With
+    // AVOID_ROOF, a fallback within kFallbackRoofRange of the player must pass the same check as the ring search;
+    // if none does, nothing is placed or remembered and the caller gets noSafe (KEROSENE_NOT_FOUND).
+    const bool checkFallbackRoof = avoidRoof && playerKnown;
+    const auto fallbackRoofRejected = [&](const engine::Vec3& p) {
+        return checkFallbackRoof && flatDistance(p, playerAt) <= kFallbackRoofRange &&
+               roofRejected(p, playerAt, insidePlayer);
+    };
     engine::Vec3 fb{};
     bool placed = false;
     for (int k = 0; k < 8 && !placed; ++k) {
@@ -2268,6 +2293,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
         engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
         float z = 0.f;
         if (engine::world::groundZ(p, &z)) p.z = z;
+        if (fallbackRoofRejected(p)) { ++counts.roof; continue; }
         if (nearRemembered(a, p, ex.minSep)) continue;
         if (playerKnown && flatDistance(p, playerAt) < ex.avoidPlayer) continue;
         fb = p;
@@ -2284,6 +2310,14 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
               centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
         float z = 0.f;
         if (engine::world::groundZ(fb, &z)) fb.z = z;
+        if (fallbackRoofRejected(fb)) {
+            ++counts.roof;
+            counts.ms = (util::now() - started) * 1000.0;
+            if (tally) *tally = counts;
+            if (noSafe) *noSafe = true;
+            logNoSafeSpawn(q, counts);
+            return false;
+        }
     }
     *out = fb;
     *method = "ring fallback";
@@ -3551,7 +3585,9 @@ int32_t KEROSENE_CALL api_find_spawn_point(void* ctx, const KeroSpawnQuery* quer
     engine::Vec3 at{};
     std::string method;
     SpawnTally tally;
-    if (!findSpawnPoint(*a, *query, &at, &method, &tally)) return KEROSENE_ERROR;
+    bool noSafe = false;
+    if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe))
+        return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
     logSpawnPoint(method.c_str(), *query, tally, at);
     out->x = at.x; out->y = at.y; out->z = at.z;
     return KEROSENE_OK;
@@ -3575,20 +3611,29 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
         if (query->flags & KEROSENE_SPAWN_USE_PLACEMENT) {
             std::string method;
             SpawnTally tally;
-            if (!findSpawnPoint(*a, *query, &at, &method, &tally)) return KEROSENE_ERROR;
+            bool noSafe = false;
+            if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe))
+                return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
             if (method == "ring fallback") {
-                // A fallback point gets a small random nudge, still apart from earlier results and the player.
+                // A fallback point gets a small random nudge, still apart from earlier results and the player, and
+                // within kFallbackRoofRange must still pass the AVOID_ROOF check.
                 const SpawnExtras ex = spawnExtras(*query);
                 const engine::Handle p = engine::world::player();
                 engine::Vec3 playerAt{};
                 const bool playerKnown = engine::entity::exists(p);
                 if (playerKnown) playerAt = engine::entity::position(p);
+                const bool avoidRoof = (query->flags & KEROSENE_SPAWN_AVOID_ROOF) != 0;
+                engine::world::Inside insidePlayer;
+                if (avoidRoof && playerKnown) engine::world::inside(&insidePlayer);
                 for (int k = 0; k < 8; ++k) {
                     const float a2 = float(std::rand() % 628) * 0.01f;
                     const float r2 = 0.5f + float(std::rand() % 1001) * 0.001f;  // 0.5..1.5 m
                     engine::Vec3 p2{at.x + std::cos(a2) * r2, at.y + std::sin(a2) * r2, at.z};
                     float z = 0.f;
                     if (engine::world::groundZ(p2, &z)) p2.z = z;
+                    if (avoidRoof && playerKnown && flatDistance(p2, playerAt) <= kFallbackRoofRange &&
+                        roofRejected(p2, playerAt, insidePlayer))
+                        continue;
                     if (nearRemembered(*a, p2, ex.minSep)) continue;
                     if (playerKnown && flatDistance(p2, playerAt) < ex.avoidPlayer) continue;
                     at = p2;
