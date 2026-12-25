@@ -2281,11 +2281,11 @@ static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
         if (!indoorWait(c)) return false;
         if (util::now() > c.deadline) { t.budgetHit = true; return false; }
     }
-    ++c.cheapSinceYield;
     // Flat checks next: they cost no probe. A candidate rejected as too near the player does not count toward the
     // frame yield (it spends no game call), so a room that is mostly too close cannot use up the indoor time window
     // at low frame rates; the loops stay bounded and the deadline is checked for every candidate.
     if (c.playerKnown && std::hypot(x - c.playerAt.x, y - c.playerAt.y) < c.avoidPlayer) { ++t.tooNear; return false; }
+    ++c.cheapSinceYield;
     float probeZ = 0.f;
     const bool answered = engine::world::groundZFrom(engine::Vec3{x, y, 0.f}, c.playerFeetZ + indoor::kProbeAbovePlayer, &probeZ);
     const indoor::FloorVerdict fv = indoor::floorVerdict(answered, probeZ, c.playerFeetZ);
