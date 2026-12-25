@@ -40,6 +40,12 @@ tap_test=$(mktemp)
 trap 'rm -f -- "$tap_test"' 0
 g++ -std=c++17 -O2 -Wall -Wextra -Werror ../tap_rescue_test.cpp -o "$tap_test" && "$tap_test"
 )
+# Indoor floor placement (fork minor 20): floor, evidence, room, street and ring rules from the pure header.
+(
+    indoor_test=$(mktemp)
+    trap 'rm -f -- "$indoor_test"' 0
+    g++ -std=c++17 -O2 -Wall -Wextra -Werror ../indoor_spawn_test.cpp -o "$indoor_test" && "$indoor_test"
+)
 # The d-pad keeps to the direction pressed first (0.14.5, #386): a roll onto Right while Down is held doesn't page.
 (
 axis_test=$(mktemp)

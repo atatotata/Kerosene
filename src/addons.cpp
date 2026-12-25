@@ -7,6 +7,7 @@
 // %% in number formats, the fault and data-reload fixes listed in CHANGELOG.md. API 1.2 (0.12.1), spawning through
 // Kerosene, is Kyuhl's pull request #102 (github.com/Kyuhl), ported to 0.12.1 on merge: see spawn() below.
 #include "kerosene.h"
+#include "indoor_spawn.h"  // World API 1.20: indoor floor placement rules (pure logic, tests/indoor_spawn_test.cpp)
 
 extern bool g_unloaded;  // main.cpp: Unload Kerosene was used (nothing new is started after that)
 
@@ -2063,6 +2064,9 @@ constexpr int kSpawnMemory = 64;           // recent points remembered per addon
 constexpr uint32_t kSpawnQueryV1Size = uint32_t(offsetof(KeroSpawnQuery, seed));  // struct size before the appended fields
 struct SpawnTally {
     int noCollision = 0, noNode = 0, tooNear = 0, roof = 0, road = 0, seen = 0, noCover = 0;
+    // Indoor floor checks (World API 1.20): height = floor probe found another level, interior = no same-building
+    // evidence, noFloor = the low floor probe found nothing, blocked = headroom or wall/prop probes.
+    int height = 0, interior = 0, noFloor = 0, blocked = 0;
     bool budgetHit = false;  // the per-call time budget stopped the collision waits
     double ms = 0;           // time spent in the call
     float coverDist = -1.f;  // nearest cover hit for the chosen point, -1 when none
@@ -2121,6 +2125,318 @@ static bool roofRejected(const engine::Vec3& p, const engine::Vec3& playerAt, co
     if (std::fabs(p.z - playerAt.z) > 6.f) return true;
     return insidePlayer.positive && engine::world::interiorFromCollision(p) != insidePlayer.id;
 }
+
+// ---- indoor floor placement (World API 1.20) ---------------------------------------------------------------------
+// With AVOID_ROOF and the player under a roof, findSpawnPoint first looks for a real floor at the player's level
+// inside the building (the rules are in indoor_spawn.h): the requested ring around the query centre, then rings
+// around the player, before the ordinary street path. Evidence: the player's own interior id, or a clear chest-height
+// line from the player (plus a roof overhead when collision reports no interior id there).
+constexpr int kIndoorProbeBudget = 48;     // placement probes per query for the indoor floor checks (8 full candidates)
+constexpr int kIndoorCoverCandidates = 6;  // at most this many indoor candidates scored for PREFER_COVER
+constexpr int kIndoorNearTries = 16;       // golden-angle samples around the player in the "nearer the player" phase
+constexpr int kIndoorLineTries = 8;        // samples along the line from the player toward the query centre
+constexpr float kIndoorNearCap = 40.f;     // the nearer-to-player search never reaches past this distance
+constexpr int kIndoorProbesPerCandidate = 6;  // one chest line + one headroom + four wall rays
+
+struct IndoorCtx {
+    Addon* addon = nullptr;
+    const KeroSpawnQuery* q = nullptr;
+    const SpawnExtras* ex = nullptr;
+    engine::Vec3 playerAt{};
+    engine::world::Inside inside{};
+    engine::Handle player{};
+    engine::Vec3 enemy{};
+    bool playerKnown = false;
+    bool coverMode = false, nearCover = false, preferCover = false;
+    double started = 0.0;
+    int probesLeft = 0;
+    bool outOfProbes = false;
+    SpawnTally* counts = nullptr;
+};
+
+// Filters one indoor candidate at (x, y): floor at the player's level found by a downward ground probe started just
+// above the player (never z=1000), same-building evidence, standing room (headroom and four wall rays), then the
+// OUT_OF_SIGHT and hard NEAR_COVER checks. Every reject is counted in the tally. Shape probes come from the placement
+// counter begun by findIndoorSpawn; fewer than six left stops the phase without spending any.
+static bool indoorCheck(float x, float y, IndoorCtx& c, engine::Vec3* at) {
+    SpawnTally& t = *c.counts;
+    if (util::now() - c.started > kSpawnBudget) { t.budgetHit = true; return false; }
+    // Flat checks first: they cost no probe.
+    if (c.playerKnown && std::hypot(x - c.playerAt.x, y - c.playerAt.y) < c.ex->avoidPlayer) { ++t.tooNear; return false; }
+    if (nearRemembered(*c.addon, engine::Vec3{x, y, c.playerAt.z}, c.ex->minSep)) { ++t.tooNear; return false; }
+    float floorZ = 0.f;
+    float probeZ = 0.f;
+    const bool answered = engine::world::groundZFrom(engine::Vec3{x, y, 0.f}, c.playerAt.z + indoor::kProbeAbovePlayer, &probeZ);
+    const indoor::FloorVerdict fv = indoor::floorVerdict(answered, probeZ, c.playerAt.z);
+    if (fv == indoor::FloorVerdict::NoFloor) { ++t.noFloor; return false; }
+    if (fv == indoor::FloorVerdict::Height) { ++t.height; return false; }
+    floorZ = probeZ;
+    if (c.probesLeft < kIndoorProbesPerCandidate) { c.outOfProbes = true; return false; }
+    const engine::Vec3 cand{x, y, floorZ};
+    const engine::Vec3 chest{x, y, floorZ + indoor::kChest};
+    indoor::EvidenceIn in;
+    in.playerId = c.inside.id;
+    in.playerIdTrusted = c.inside.positive && !c.inside.fallback && c.inside.id > 0;
+    in.candId = engine::world::interiorFromCollision(chest);
+    in.floorZ = floorZ;
+    if (indoor::needsLineOfSight(in)) {
+        engine::world::ShapeResult los;
+        --c.probesLeft;
+        in.losAnswered = engine::world::losProbeBudgeted(engine::Vec3{c.playerAt.x, c.playerAt.y, c.playerAt.z + indoor::kChest},
+                                                         chest, &los, c.player);
+        in.losClear = in.losAnswered && !los.hit;
+        if (in.candId == 0) {
+            // No interior id on the candidate: the roof overhead (z=1000 probe) is the second half of the evidence.
+            float roofZ = 0.f;
+            in.roofKnown = engine::world::groundZ(cand, &roofZ);
+            in.roofZ = roofZ;
+        }
+    }
+    if (!indoor::accepted(indoor::evidence(in))) { ++t.interior; return false; }
+    // Standing room: one vertical headroom probe over the spot and four horizontal chest-height wall rays.
+    static const float dx[indoor::kWallRays] = {1.f, -1.f, 0.f, 0.f};
+    static const float dy[indoor::kWallRays] = {0.f, 0.f, 1.f, -1.f};
+    engine::world::ShapeResult head;
+    --c.probesLeft;
+    const bool headAnswered = engine::world::losProbeBudgeted(engine::Vec3{x, y, floorZ + indoor::kHeadLow},
+                                                              engine::Vec3{x, y, floorZ + indoor::kHeadHigh}, &head,
+                                                              c.player);
+    const bool headHit = headAnswered && head.hit;
+    int raysAnswered = 0, raysNear = 0;
+    for (int k = 0; k < indoor::kWallRays; ++k) {
+        engine::world::ShapeResult w;
+        --c.probesLeft;
+        const engine::Vec3 from = chest;
+        const engine::Vec3 to{chest.x + dx[k] * indoor::kWallReach, chest.y + dy[k] * indoor::kWallReach, chest.z};
+        if (!engine::world::losProbeBudgeted(from, to, &w, c.player)) continue;
+        ++raysAnswered;
+        if (w.hit && w.distance >= 0.f && w.distance < indoor::kWallNear) ++raysNear;
+    }
+    if (indoor::roomVerdict(headAnswered, headHit, raysAnswered, raysNear) != indoor::RoomVerdict::Ok) {
+        ++t.blocked;
+        return false;
+    }
+    if ((c.q->flags & KEROSENE_SPAWN_OUT_OF_SIGHT) && c.playerKnown &&
+        !outOfPlayerSight(cand, engine::entity::position(c.player))) {
+        ++t.seen;
+        return false;
+    }
+    if (!c.coverMode && c.nearCover && !coverWithin3m(cand, c.enemy)) { ++t.noCover; return false; }
+    *at = cand;
+    return true;
+}
+
+// Tries the indoor floor phases for an AVOID_ROOF foot query while the player is indoors. Phase 1: the requested
+// ring around `centre` (PREFER_COVER scores up to six candidates there). Phase 2: around the player, from
+// avoid_player out to the ring's reach (along the line toward the centre, then golden-angle rings), with the hard
+// NEAR_COVER check only. On success the point is remembered and *out / *method filled; ms and the tally are left to
+// the caller. Never waits for collision; bounded by kIndoorProbeBudget probes and kSpawnBudget seconds.
+static bool findIndoorSpawn(Addon& a, const KeroSpawnQuery& q, const engine::Vec3& centre, float minR, float maxR,
+                            const SpawnExtras& ex, const engine::Vec3& playerAt,
+                            const engine::world::Inside& insidePlayer, engine::Handle player, bool playerKnown,
+                            const engine::Vec3& enemy, const engine::Vec3& coverToward, bool coverMode,
+                            bool nearCover, bool preferCover, double started, SpawnTally* counts,
+                            engine::Vec3* out, std::string* method) {
+    IndoorCtx c;
+    c.addon = &a;
+    c.q = &q;
+    c.ex = &ex;
+    c.playerAt = playerAt;
+    c.inside = insidePlayer;
+    c.player = player;
+    c.enemy = enemy;
+    c.playerKnown = playerKnown;
+    c.coverMode = coverMode;
+    c.nearCover = nearCover;
+    c.preferCover = preferCover;
+    c.started = started;
+    c.counts = counts;
+    engine::world::beginPlacementProbes(kIndoorProbeBudget);
+    c.probesLeft = kIndoorProbeBudget;
+    const uint32_t seed = spawnSeed(a, ex);
+    const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
+    engine::Vec3 coverCands[kIndoorCoverCandidates]{};
+    int coverCount = 0;
+
+    // Score the collected candidates for cover, from their own 12-probe budget (as the pavement path does).
+    const auto scoreCover = [&](const char* coverTag, const char* openTag) -> bool {
+        if (coverCount <= 0) return false;
+        engine::world::beginPlacementProbes(12);
+        int best = -1, bestScore = -1;
+        float bestDist = -1.f;
+        for (int i = 0; i < coverCount; ++i) {
+            if (util::now() - started > kSpawnBudget) { counts->budgetHit = true; break; }
+            float d = -1.f;
+            int used = 0;
+            const int score = coverScore(coverCands[i], coverToward, &d, &used);
+            counts->probes += used;
+            if (score < 0) break;
+            if (score > bestScore) { bestScore = score; best = i; bestDist = d; }
+        }
+        if (best < 0 && preferCover) { best = 0; bestScore = 0; }
+        if (best >= 0 && (bestScore > 0 || preferCover)) {
+            const engine::Vec3 chosen = coverCands[best];
+            if (bestScore > 0) {
+                ++a.spawnCovered;
+                *method = coverTag;
+                counts->coverDist = bestDist;
+            } else {
+                ++a.spawnOpen;
+                *method = openTag;
+                counts->coverDist = -1.f;
+            }
+            *out = chosen;
+            rememberSpawn(a, chosen);
+            return true;
+        }
+        counts->noCover += coverCount;  // NEAR_COVER alone is hard: uncovered candidates are rejects
+        return false;
+    };
+
+    // Phase 1: the requested ring around the query centre, same ring geometry as the street ring search.
+    const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
+    for (int i = 0; i < tries; ++i) {
+        if (util::now() - started > kSpawnBudget) { counts->budgetHit = true; break; }
+        if (c.probesLeft < kIndoorProbesPerCandidate) { c.outOfProbes = true; break; }
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(i) * 2.39996323f;
+        const float radius = minR + (maxR - minR) * frac;
+        engine::Vec3 cand{};
+        if (!indoorCheck(centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, c, &cand)) {
+            if (counts->budgetHit || c.outOfProbes) break;
+            continue;
+        }
+        if (coverMode) {
+            coverCands[coverCount++] = cand;
+            if (coverCount >= kIndoorCoverCandidates) break;
+            continue;
+        }
+        *out = cand;
+        *method = "indoor floor";
+        rememberSpawn(a, cand);
+        return true;
+    }
+    if (coverMode && scoreCover("indoor floor+cover", "indoor floor (open)")) return true;
+
+    // Phase 2: nearer the player, staying at least avoid_player from the player and out to the requested ring's
+    // reach. No soft cover scoring here; NEAR_COVER without PREFER_COVER keeps its hard 3 m check.
+    c.coverMode = false;
+    float inner = 0.f, outer = 0.f;
+    const float dCentre = flatDistance(centre, playerAt);
+    if (counts->budgetHit || !indoor::nearPlayerRing(dCentre, maxR, ex.avoidPlayer, kIndoorNearCap, &inner, &outer))
+        return false;
+    if (dCentre > inner + 0.5f) {
+        // 2a: along the line from the player toward the query centre (the requested ring's direction), with a small
+        // alternating side offset so the spots do not all sit on one line.
+        const float hi = std::min(dCentre, outer);
+        const float ux = (centre.x - playerAt.x) / dCentre, uy = (centre.y - playerAt.y) / dCentre;
+        for (int k = 0; k < kIndoorLineTries; ++k) {
+            if (util::now() - started > kSpawnBudget) { counts->budgetHit = true; break; }
+            if (c.probesLeft < kIndoorProbesPerCandidate) { c.outOfProbes = true; break; }
+            const float d = inner + (hi - inner) * (float(k) + 0.5f) / float(kIndoorLineTries);
+            const float side = (k % 2 == 0) ? 0.6f : -0.6f;
+            engine::Vec3 cand{};
+            if (!indoorCheck(playerAt.x + ux * d - uy * side, playerAt.y + uy * d + ux * side, c, &cand)) {
+                if (counts->budgetHit || c.outOfProbes) break;
+                continue;
+            }
+            *out = cand;
+            *method = "indoor floor (near player)";
+            if (coverMode && preferCover) ++a.spawnOpen;
+            rememberSpawn(a, cand);
+            return true;
+        }
+    }
+    if (counts->budgetHit || c.outOfProbes) return false;
+    // 2b: golden-angle rings around the player between inner and outer.
+    for (int i = 0; i < kIndoorNearTries; ++i) {
+        if (util::now() - started > kSpawnBudget) { counts->budgetHit = true; break; }
+        if (c.probesLeft < kIndoorProbesPerCandidate) { c.outOfProbes = true; break; }
+        float frac = startFrac + float(i) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(i) * 2.39996323f;
+        const float radius = inner + (outer - inner) * frac;
+        engine::Vec3 cand{};
+        if (!indoorCheck(playerAt.x + std::cos(angle) * radius, playerAt.y + std::sin(angle) * radius, c, &cand)) {
+            if (counts->budgetHit || c.outOfProbes) break;
+            continue;
+        }
+        *out = cand;
+        *method = "indoor floor (near player)";
+        if (coverMode && preferCover) ++a.spawnOpen;
+        rememberSpawn(a, cand);
+        return true;
+    }
+    return false;
+}
+
+// Street-level fallback for a war query whose player is under a roof (not KEROSENE_SPAWN_NO_STREET_FALLBACK): when no
+// indoor point passed, look for an ordinary street-level point outside, within kFallbackRoofRange of the player. A
+// candidate must have confirmed street-level ground (indoor::streetConfirmed: the z=1000 probe and the probe started at
+// the player's own height agree at the nearest vehicle node's height, and collision reports no interior there), must
+// not be in the player's own interior, and respects min_separation and avoid_player. No collision waits. On success
+// the point is remembered, *out and *method set, and the cover-open counter bumped when the query asked for cover.
+static bool findStreetFallback(Addon& a, const engine::Vec3& centre, float minR, float maxR, const SpawnExtras& ex,
+                               const engine::Vec3& playerAt, const engine::world::Inside& insidePlayer, uint32_t seed,
+                               bool coverMode, SpawnTally& counts, double started, std::string* method,
+                               engine::Vec3* out) {
+    const float startAngle = float(seed % 4096u) * 2.39996323f + float((seed >> 12) % 360u) * 0.01745329f + 1.1f;
+    const float startFrac = float(seed % 1000u) / 1000.f;
+    const bool trustedId = insidePlayer.positive && !insidePlayer.fallback && insidePlayer.id > 0;
+    const auto consider = [&](engine::Vec3 p) -> bool {
+        const float flat = flatDistance(p, playerAt);
+        if (flat > kFallbackRoofRange) return false;
+        if (flat < ex.avoidPlayer) { ++counts.tooNear; return false; }
+        if (nearRemembered(a, p, ex.minSep)) { ++counts.tooNear; return false; }
+        float topZ = 0.f;
+        if (!engine::world::groundZ(p, &topZ)) { ++counts.noFloor; return false; }
+        p.z = topZ;
+        float lowZ = 0.f;
+        const bool lowAnswered = engine::world::groundZFrom(engine::Vec3{p.x, p.y, 0.f}, playerAt.z, &lowZ);
+        engine::Vec3 node{};
+        const bool nodeAnswered = engine::world::closestVehicleNode(p, &node, nullptr);
+        const int candInterior = engine::world::interiorFromCollision(p);
+        // In the player's own interior (only possible when that id is trusted): not a street point.
+        if (trustedId && candInterior == insidePlayer.id) { ++counts.interior; return false; }
+        if (!lowAnswered) { ++counts.noFloor; return false; }
+        if (!indoor::streetConfirmed(true, topZ, lowAnswered, lowZ, nodeAnswered, node.z, candInterior)) {
+            ++counts.height;
+            return false;
+        }
+        *out = p;
+        return true;
+    };
+    const auto take = [&]() {
+        *method = coverMode ? "street fallback (open)" : "street fallback";
+        if (coverMode) ++a.spawnOpen;
+        rememberSpawn(a, *out);
+        return true;
+    };
+    for (int k = 0; k < 16; ++k) {
+        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; return false; }
+        float frac = startFrac + float(k) * 0.61803399f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(k) * 2.39996323f;
+        const float radius = minR + (maxR - minR) * frac;
+        const engine::Vec3 p{centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius, centre.z};
+        if (consider(p)) return take();
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (util::now() - started > kSpawnBudget) { counts.budgetHit = true; return false; }
+        float frac = startFrac + float(std::rand() % 1000) * 0.001f;
+        frac -= std::floor(frac);
+        const float angle = startAngle + float(std::rand() % 628) * 0.01f;
+        const float radius = minR + (maxR - minR) * frac;
+        const float scatter = 1.5f + float(std::rand() % 2501) * 0.001f;  // 1.5..4.0 m
+        const float sa = float(std::rand() % 628) * 0.01f;
+        const engine::Vec3 p{centre.x + std::cos(angle) * radius + std::cos(sa) * scatter,
+                             centre.y + std::sin(angle) * radius + std::sin(sa) * scatter, centre.z};
+        if (consider(p)) return take();
+    }
+    return false;
+}
 static void logNoSafeSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
     // Up to two lines a second across all addons: enough to see a repeat indoors, not enough to flood the log.
     static double win = -1e9;
@@ -2130,10 +2446,11 @@ static void logNoSafeSpawn(const KeroSpawnQuery& q, const SpawnTally& r) {
     if (lines >= 2) return;
     ++lines;
     util::log("world: no safe spawn point near the player for %s query (%.1f..%.1f m, flags %u) in %.0f ms%s; "
-              "rejects: collision %d, node %d, near %d, roof %d, road %d, seen %d, cover %d",
+              "rejects: collision %d, node %d, near %d, roof %d, height %d, interior %d, no floor %d, blocked %d, "
+              "road %d, seen %d, cover %d",
               q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot", double(q.min_radius), double(q.max_radius), q.flags,
-              r.ms, r.budgetHit ? " (hit its budget)" : "", r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen,
-              r.noCover);
+              r.ms, r.budgetHit ? " (hit its budget)" : "", r.noCollision, r.noNode, r.tooNear, r.roof, r.height,
+              r.interior, r.noFloor, r.blocked, r.road, r.seen, r.noCover);
 }
 static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out, std::string* method,
                            SpawnTally* tally = nullptr, bool* noSafe = nullptr,
@@ -2177,6 +2494,17 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     const float startFrac = float(seed % 1000u) / 1000.f;
     // One collision request covers the whole ring; per-candidate waits are short (below).
     engine::world::collisionLoaded(centre);
+    // Indoor floor placement (World API 1.20): with AVOID_ROOF and the player under a roof (interior id or the roof
+    // test), look for the player's own floor inside the building first; the street ring below would only find the roof.
+    const bool noStreet = (q.flags & KEROSENE_SPAWN_NO_STREET_FALLBACK) != 0;
+    if (!road && avoidRoof && playerKnown && insidePlayer.positive && insidePlayer.roof) {
+        if (findIndoorSpawn(a, q, centre, minR, maxR, ex, playerAt, insidePlayer, player, playerKnown, enemy,
+                            coverToward, coverMode, nearCover, preferCover, started, &counts, out, method)) {
+            counts.ms = (util::now() - started) * 1000.0;
+            if (tally) *tally = counts;
+            return true;
+        }
+    }
     // Samples scale with the ring: about one per 10 m of radius, 12 at the old 80 m cap, 40 at 300 m.
     const int tries = std::min(40, std::max(12, int(maxR / 10.f) + 8));
     for (int i = 0; i < tries; ++i) {
@@ -2303,6 +2631,7 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
     };
     engine::Vec3 fb{};
     bool placed = false;
+    bool viaStreet = false;  // fb came from findStreetFallback (method already set there)
     for (int k = 0; k < 8 && !placed; ++k) {
         float frac = startFrac + float(k) * 0.61803399f;
         frac -= std::floor(frac);
@@ -2343,20 +2672,31 @@ static bool findSpawnPoint(Addon& a, const KeroSpawnQuery& q, engine::Vec3* out,
             break;
         }
         if (!placed) {
-            counts.ms = (util::now() - started) * 1000.0;
-            if (tally) *tally = counts;
-            if (noSafe) *noSafe = true;
-            logNoSafeSpawn(q, counts);
-            return false;
+            // War queries whose player is under a roof (KEROSENE_SPAWN_NO_STREET_FALLBACK not set: ally calls set it, so
+            // they only arrive where they can reach the player): nothing inside the building passed, so try ordinary
+            // street-level points outside, within kFallbackRoofRange of the player, with confirmed ground.
+            const bool playerUnderRoof = avoidRoof && playerKnown && insidePlayer.positive && insidePlayer.roof;
+            if (!noStreet && playerUnderRoof)
+                viaStreet = findStreetFallback(a, centre, minR, maxR, ex, playerAt, insidePlayer, seed, coverMode,
+                                               counts, started, method, &fb);
+            if (viaStreet) placed = true;
+            if (!placed) {
+                counts.ms = (util::now() - started) * 1000.0;
+                if (tally) *tally = counts;
+                if (noSafe) *noSafe = true;
+                logNoSafeSpawn(q, counts);
+                return false;
+            }
         }
     }
     *out = fb;
-    *method = "ring fallback";
+    if (!viaStreet) *method = "ring fallback";
     rememberSpawn(a, fb);
     counts.ms = (util::now() - started) * 1000.0;
     if (tally) *tally = counts;
     return true;
 }
+
 static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const SpawnTally& r, const engine::Vec3& at) {
     // Up to four lines a second across all addons: enough to see a burst, not enough to flood the log.
     static double win = -1e9;
@@ -2375,10 +2715,11 @@ static void logSpawnPoint(const char* method, const KeroSpawnQuery& q, const Spa
     const float dPlayer = playerKnown ? flatDistance(playerAt, at) : -1.f;
     util::log("world: spawn point %s at %.1f %.1f %.1f (%.1f m from centre, %.1f m from player) for %s query "
               "(%.1f..%.1f m, flags %u) in %.0f ms%s; cover %.1f m, probes %d; rejects: collision %d, node %d, near %d, "
-              "roof %d, road %d, seen %d, cover %d",
+              "roof %d, height %d, interior %d, no floor %d, blocked %d, road %d, seen %d, cover %d",
               method, at.x, at.y, at.z, dCentre, dPlayer, q.mode == KEROSENE_SPAWN_ROAD ? "road" : "foot",
               double(q.min_radius), double(q.max_radius), q.flags, r.ms, r.budgetHit ? " (hit its budget)" : "",
-              double(r.coverDist), r.probes, r.noCollision, r.noNode, r.tooNear, r.roof, r.road, r.seen, r.noCover);
+              double(r.coverDist), r.probes, r.noCollision, r.noNode, r.tooNear, r.roof, r.height, r.interior,
+              r.noFloor, r.blocked, r.road, r.seen, r.noCover);
 }
 
 // ---- road nodes (World API vehicle extension) ---------------------------------------------------
@@ -3764,9 +4105,10 @@ int32_t KEROSENE_CALL api_spawn_ped_placed(void* ctx, uint64_t model, const Kero
             if (!findSpawnPoint(*a, *query, &at, &method, &tally, &noSafe, &snap))
                 return noSafe ? KEROSENE_NOT_FOUND : KEROSENE_ERROR;
             if (method == "ring fallback") {
-                // A fallback point gets a small random nudge, apart from earlier results and the player, and uses
+                // A ring-fallback point gets a small random nudge, apart from earlier results and the player, and uses
                 // the player snapshot findSpawnPoint checked. Every nudge while either point is within
                 // kFallbackRoofRange must pass the AVOID_ROOF check and have a grounded Z (never cross 60 m to skip it).
+                // Points from the indoor floor, street fallback and pavement paths are placed as found, not nudged.
                 const SpawnExtras ex = spawnExtras(*query);
                 const bool playerKnown = snap.known;
                 const engine::Vec3& playerAt = snap.at;

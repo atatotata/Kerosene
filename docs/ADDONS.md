@@ -1468,12 +1468,12 @@ What one addon offers another, and what it needs. Set a struct's `size` to `size
 | `KEROSENE_WORKSHOP_UPDATE_AVAILABLE` | a newer version is on the Workshop |
 | `KEROSENE_WORKSHOP_UPDATE_STAGED` | a newer version is in place: it starts at the next plugin reload |
 | `KEROSENE_WORKSHOP_REVOKED` | the installed version was taken off the Workshop (Kerosene switches it off) |
-### World API (ABI 1.19 in this fork)
+### World API (ABI 1.20 in this fork)
 
 A small, generic set of game-world calls for addons that need peds, vehicles, sides and blips. These fields follow
 all of upstream's official 1.2 and 1.3 fields in the API table and structs, so stock 1.2 and 1.3 addons (including the
 Workshop, drawing/HUD, hotkeys/input, events and services/dependencies APIs) keep working unchanged on this fork.
-The current fork ABI is minor 19 (minor 19 appends `ped_remove_weapon_wait`, the guarded class-removal transaction for one weapon hash, waited on and confirmed gone by read-back, after `heat_area_get`; minor 18 appends `heat_area_get`, the police search area read from the heat records, after `ped_vehicle_combat`): the World API tail starts at minor 6 (everything from `player_pos` through
+The current fork ABI is minor 20 (minor 20 adds no field or table entry: indoor floor placement behind `AVOID_ROOF` for foot queries while the player is under a roof, and the `KEROSENE_SPAWN_NO_STREET_FALLBACK` flag bit 64; minor 19 appends `ped_remove_weapon_wait`, the guarded class-removal transaction for one weapon hash, waited on and confirmed gone by read-back, after `heat_area_get`; minor 18 appends `heat_area_get`, the police search area read from the heat records, after `ped_vehicle_combat`): the World API tail starts at minor 6 (everything from `player_pos` through
 `world_timers_reset`), the minor-7 Body Shape and Remembered Takeover calls follow, the minor-8 exact body copy
 calls (`body_shape_copy_from_ped`, `body_shape_copy_nearest`, `body_shape_copy_info`, `body_shape_copy_clear`) are
 appended after `takeover_resume_now`, the minor-9 `world_ped_limit` is appended after `body_shape_copy_clear`, the
@@ -1514,7 +1514,7 @@ Kerosene.
 | `ped_fight`, `ped_go_to`, `ped_combat_style` | UI | fight a target, walk to a point, combat preset (0 stand, 1 chase, 2 cover hold, 3 cover advance) |
 | `ped_arm_set(ped, set)` | UI | give one of Kerosene's weapon sets (`giveWeaponSet` index) |
 | `spawn_vehicle_crew`, `despawn` | worker | make and remove your own vehicles: call from `post_job` (peds: `spawn_ped_placed` below; upstream's simple `spawn_ped` is in the 1.2 table above) |
-| `find_spawn_point`, `spawn_ped_placed` | worker | place a ped or vehicle on pavement/road instead of mid-street or a roof |
+| `find_spawn_point`, `spawn_ped_placed` | worker | place a ped on pavement/road or the player's floor indoors instead of mid-street or a roof (fork minor 20: AVOID_ROOF indoor floor placement; `KEROSENE_SPAWN_NO_STREET_FALLBACK` bit 64 = never fall back to the street; unverified in game) |
 | `vehicle_drive_to`, `ped_leave_vehicle` | UI | drive to a point; get out |
 | `blip_attach`, `blip_remove` | UI | a blip on an entity; remove it |
 | `blip_colour(blip, colour)` | UI | override the colour of one of your blips (`blip_colour_red`, a hash) |
@@ -1917,6 +1917,47 @@ rejection. Placement probes have their own budget of twelve per query (six candi
 from the climb LOS throttle, are SEH-guarded, and share the session fault kill switch. Each addon keeps running covered
 and open result counters.
 
+**Indoor floor placement (fork minor 20; unverified in game).** With `AVOID_ROOF` and a known player who is under a
+roof (`engine::world::inside`: interior id or the roof test, and the z=1000 ground probe above the player's feet), a
+foot query first looks for a real floor at the player's level inside the building instead of trying the street ring:
+`groundZ` always probes from z=1000 and so answers the roof indoors, and `GET_SAFE_COORD_FOR_PED` only knows pavement.
+The phases are:
+1. **Indoor floor, requested ring.** Samples the same golden-angle ring around `centre` (same count); each candidate
+   takes its floor from `engine::world::groundZFrom` (the same ground native started 1.5 m above the player's feet,
+   read-only and fault-guarded), accepted only within 1.5 m of the player's level (else counted as `height`).
+   Evidence the candidate is in the player's building: the player's own interior id reported at the candidate by
+   `GET_INTERIOR_FROM_COLLISION` (a trusted id only; multi-room buildings sharing one id need no shape test), or a
+   clear chest-height line-of-sight probe from the player to the candidate together with either an interior id
+   reported at the candidate (a neighbouring room with a different id) or a roof overhead there (z=1000 probe at least
+   2.2 m above the candidate floor: buildings with no interior id, id 0 under a roof, or interior natives that faulted
+   and left the roof test). A street point seen through a door has no roof overhead and fails. Then standing room:
+   one headroom probe (0.35..1.85 m over the spot) and four horizontal chest-height wall rays 0.5 m long; a headroom
+   hit is `blocked` (headroom), an unanswered headroom probe or three of four rays touching within 0.4 m (an
+   unanswered ray counts as touching) is `blocked`. `OUT_OF_SIGHT` and `NEAR_COVER` (hard) still apply; `PREFER_COVER`
+   scores up to six indoor candidates with the same 12-probe budget as pavement points. Method "indoor floor",
+   "indoor floor+cover" or "indoor floor (open)".
+2. **Indoor floor, nearer the player.** When the ring finds nothing (the anchors or ring lie outside the building),
+   the same checks run around the player from `avoid_player` out to the reach of the requested ring (centre distance
+   plus `max_radius`, capped at 40 m): eight samples along the line from the player toward `centre` (with a small
+   alternating side offset), then sixteen golden-angle samples around the player. `min_separation` and `avoid_player`
+   still apply, counted as `near`; `NEAR_COVER` without `PREFER_COVER` keeps its hard 3 m check. Method "indoor floor
+   (near player)".
+3. **Street fallback (war queries only; `KEROSENE_SPAWN_NO_STREET_FALLBACK` clear).** When nothing inside passed, 16
+   ring samples and 8 scatters within 60 m of the player are accepted only on confirmed street-level ground: the z=1000
+   probe and the probe started at the player's own level agree within 0.75 m, the nearest vehicle node is at that
+   height within 3 m, and collision reports no interior there. Method "street fallback" (or "street fallback (open)"
+   when cover was asked for). With `KEROSENE_SPAWN_NO_STREET_FALLBACK` (64, fork minor 20; set by Ped War ally calls)
+   this phase is skipped and the answer is `KEROSENE_NOT_FOUND` when nothing inside qualifies. Older hosts ignore the
+   bit.
+
+The indoor path is guarded by the player's own interior id or a clear line from the player, so it never places a ped
+on the roof, on an unconfirmed floor or inside a wall as far as the probes can tell. Cost: 48 placement probes for
+the indoor phases (eight full candidates) plus the 12-probe cover budget, all within the same 0.8 s time budget as the
+ring search, which still runs after an indoor miss unless a street fallback succeeds; the indoor phases never wait for
+collision. The log lines now split the reject tally into `height`, `interior`, `no floor` and `blocked` beside the
+existing counts and name the method used. Outdoor queries, non-`AVOID_ROOF` queries, road and water queries, vehicles
+and aircraft are unchanged. Unverified in game.
+
 `KeroSpawnQuery` appends four optional fields for spreading spawns and aiming cover; an older, shorter struct still
 works and gets the defaults, each field only read when its struct size covers it. `seed` (0 = Kerosene rotates a
 per-addon counter) rotates the golden-angle start and radius fraction so identical queries do not try the same point or
@@ -2036,4 +2077,5 @@ anything newer behind `KEROSENE_API_HAS(api, field)`; Kerosene refuses an addon 
 | 1.3 + fork minor 17 | 0.14.5-alpha fork | Appended after `freecam_pos`: `ped_vehicle_combat` (DoDrivebys + UseVehicle on, LeaveVehicles off, or reversed; only those three combat-attribute flags; in-game firing unverified) |
 | 1.3 + fork minor 18 | 0.14.5-alpha fork | Appended after `ped_vehicle_combat`: `heat_area_get` (`KeroHeatAreaV1`: centre, radius, tier, record counts, player inside via 2D distance, flags; read from the heat records, expected to match the search circle, unverified in game) |
 | 1.3 + fork minor 19 | 0.14.5-alpha fork | Appended after `heat_area_get`: `ped_remove_weapon_wait` (worker fiber; removes a ped's weapon hash through the guarded `_REMOVE_PED_WEAPONS_OF_TYPE` transaction and waits, bounded, until it reads back gone from `IS_PED_CARRYING_WEAPON` and `HAS_PED_GOT_WEAPON`; may take another weapon of the same class; unverified in game for NPC peds) |
+| 1.3 + fork minor 20 | 0.14.5-alpha fork | No new field or table entry: `find_spawn_point` / `spawn_ped_placed` with `AVOID_ROOF` place on the player's own floor indoors when the player is under a roof (interior id or roof test, chest-height line of sight, headroom and wall probes, a ground probe started above the player), then at confirmed street-level points outside for a war; `KEROSENE_SPAWN_NO_STREET_FALLBACK` (flag bit 64) skips the street fallback (ally calls); reject tally split into `height`, `interior`, `no floor`, `blocked`; outdoor, road and water queries unchanged; unverified in game |
 

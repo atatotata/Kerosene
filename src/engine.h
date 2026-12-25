@@ -59,7 +59,11 @@ std::vector<Handle> nearbyPeds(float radius, int max);  // not you, not other pl
 std::vector<Handle> nearbyVehicles(float radius, int max);  // not the one you're in; nearest first
 std::vector<Handle> pedsNear(Handle ped, int max);       // the game's nearby list of any ped (yours is short, ~16)
 std::vector<Handle> vehiclesNear(Handle ped, int max);   // the vehicles in that ped's nearby list
-bool groundZ(Vec3 at, float* z);
+bool groundZ(Vec3 at, float* z);                      // GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD from z=1000 (answers the roof indoors)
+// The same downward ground probe started at fromZ instead of z=1000 (at.x/at.y are used, at.z is ignored): with
+// fromZ just above a player's feet it can find the floor of an interior. Read-only, fault-guarded like waterHeight.
+// Whether this game build honours the start height is unverified in game; a probe that ignores it answers the roof.
+bool groundZFrom(Vec3 at, float fromZ, float* z);
 bool waterHeight(Vec3 at, float* surface);          // GET_WATER_HEIGHT; false when there is no water there (fault-guarded)
 // Placement probes (used by the World API's find_spawn_point; all fault-guarded). collisionLoaded also requests the
 // collision; call it in a loop with a frame wait. The vehicle-node pair fills a point and its road heading.

@@ -281,6 +281,24 @@ marked **N/A**, and say what to use instead.
   but an addon that overwrites the game's memory or never returns can still take the game down. Only install addons
   you trust. Addon spawning (API 1.2, 0.12.1, Kyuhl's #102) works from an addon's own jobs only, up to 64 spawns alive per
   addon; what an addon spawned stays when it stops (Clear Area removes it). Checked in the simulator, not yet in game.
+- **Indoor spawn placement (fork minor 20; for AVOID_ROOF foot queries while the player is under a roof).** The host
+  looks for the player's own floor inside the building first: a downward ground probe started just above the player's
+  feet (never z=1000, which answers with the roof indoors), accepted only within 1.5 m of the player's level; evidence
+  it is the player's building is the player's own interior id, or a clear chest-height line from the player (plus a
+  roof overhead when collision reports no interior id there); then standing room (one headroom probe and four
+  wall/prop rays). The requested ring is tried first, then rings around the player out to the ring's reach (at least
+  avoid_player away); a war may then fall back to confirmed street-level points outside within 60 m of the player
+  (the z=1000 probe and a probe started at the player's level agree at the vehicle node's height, no interior there),
+  while `KEROSENE_SPAWN_NO_STREET_FALLBACK` (set by Ped War ally calls) keeps only the indoor floor or
+  KEROSENE_NOT_FOUND. All of it is unverified in game: whether the ground native honours a caller-chosen start height
+  is untested on this build (a probe that ignores it answers the roof, which is rejected as height), and the roof,
+  interior-id and line-of-sight readings indoors are only as good as the natives behind `engine::world::inside` and
+  the placement probes. Limitations: a floor more than 1.5 m from the player's feet is not accepted; a room with no
+  probe-visible space (headroom hit, or three of four wall rays touching) gets no spawn; a closed door or wall
+  between the player and another room hides that room unless both report the same interior id; nothing indoors is
+  placed on a roof, in a wall or on an unconfirmed floor, and KEROSENE_NOT_FOUND stays the answer when nothing
+  qualifies. Probes: 48 placement probes (8 full candidates) plus the 12-probe cover budget, within the same 0.8 s
+  time cap; no collision waits in the indoor phases. Details in `docs/ADDONS.md` (Placement).
 - The Workshop (0.13.5): an addon installed or updated from it starts at ViceHook's next plugin reload (Reload Plugins
   Now, or the reload key), like one copied in by hand; an addon that's running keeps its old file loaded until then
   (Windows won't let a loaded DLL be deleted, so the old one is renamed aside and goes at the next start). A release

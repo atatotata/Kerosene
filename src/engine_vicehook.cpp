@@ -171,6 +171,24 @@ std::vector<H> vehiclesNear(H ped, int max) {
     return out;
 }
 bool groundZ(Vec3 at, float* z) { return game::groundZ(toVector3(at), z); }
+bool groundZFrom(Vec3 at, float fromZ, float* z) {
+    // Same native game::groundZ calls (GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD), but the caller picks the height the
+    // downward probe starts from; game::groundZ always overwrites it with z=1000. Guarded like waterHeight below.
+    constexpr uint64_t kGroundZNormal = 0x9CE61954D5D63565ull;  // MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD
+    if (!nativeUsable(kGroundZNormal)) return false;
+    alignas(16) float found[4] = {};
+    alignas(16) float normal[4] = {};
+    const Vector3 q = toVector3(Vec3{at.x, at.y, fromZ});
+    KEROSENE_TRY {
+        const bool ok = vh::invoke<BOOL>(kGroundZNormal, q, found, normal) != FALSE;
+        if (!ok || !std::isfinite(found[0])) return false;
+        if (z) *z = found[0];
+        return true;
+    } KEROSENE_EXCEPT {
+        nativeFaulted(kGroundZNormal, "GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD");
+        return false;
+    }
+}
 bool waterHeight(Vec3 at, float* surface) {
     constexpr uint64_t kWaterHeight = 0xD77EC09603574DC0ull;  // GET_WATER_HEIGHT(Vector3, float* out)
     if (!nativeUsable(kWaterHeight)) return false;

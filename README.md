@@ -163,6 +163,12 @@ while the menu is open.
   `Kerosene.asi`, or install it from the Workshop; only install addons you trust. Making one takes one C header and two
   functions: the [addons guide](https://kerosene.gg/docs/addons/), [docs/ADDONS.md](docs/ADDONS.md) and `examples\`
   (addon API by [NaVAWU](https://github.com/NaVAWU), #30; spawning by [Kyuhl](https://github.com/Kyuhl), #102).
+- **Indoor placement for addon spawns** (World API fork minor 20, unverified in game): `find_spawn_point` and
+  `spawn_ped_placed` with `AVOID_ROOF` look for a real floor at the player's own level while the player is under a
+  roof (same interior id or a clear chest-height line from the player, headroom and wall probes, a ground probe
+  started above the player), fall back to nearer indoor points and, for wars, to confirmed street-level points
+  outside; `KEROSENE_SPAWN_NO_STREET_FALLBACK` keeps a caller (Ped War ally calls) indoors only. Limits are in
+  [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md) and [docs/ADDONS.md](docs/ADDONS.md).
 
 ## Building from source
 
