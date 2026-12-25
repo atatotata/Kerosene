@@ -319,20 +319,29 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
   8 -> 5 -> 3 m (never under 3 m); a step that runs out of its probes moves on to the next. Only for the
   roof-but-not-inside gate with `NO_STREET`, a fourth step (`level floor in view`) also accepts a confirmed floor at
   the player's level with a finished clear chest line and normal standing-room checks, no roof needed (never when the
-  interior id is trusted). Then, for war queries, confirmed street-level points outside within 60 m (AVOID_ROAD
-  respected). Under a roof with a trusted interior id the old pavement ring, ring fallback and scatter no longer
-  accept anything; with a roof but the interior vote saying outside (bridges, trees, awnings, id-0 buildings) the old
-  search runs first and the indoor search follows it when it failed (ally calls skip the old paths); for that gate an
+  interior id is trusted). Then, for war queries, confirmed street-level points outside within 60 m (AVOID_ROAD,
+  `OUT_OF_SIGHT` and hard `NEAR_COVER` honoured; the vehicle node must be within 10 m horizontally and 1.5 m
+  vertically of the surface, so a low roof cannot pass; `PREFER_COVER` is not scored there). Under a roof with a
+  trusted interior id the old pavement ring, ring fallback and scatter no longer accept anything; with a roof but the
+  interior vote saying outside (bridges, trees, awnings, id-0 buildings) the old search runs first and the indoor
+  search follows it when it failed (ally calls skip the old paths); for that gate an
   old-path point within 60 m whose surface is at least 2.2 m above a floor at the player's level found just under it
-  is rejected as `roof`. `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64; Ped War ally calls set it) skips the street
-  fallback: indoor floor or `KEROSENE_NOT_FOUND`. One frame wait before every second full candidate with addon and
-  player re-checked; 60 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the 0.8 s cap when a
+  is rejected as `roof` (the ring-fallback nudge checks it too), the indoor steps also reject `AVOID_ROAD` points
+  within 4 m of a vehicle node, and the old ring re-checks that the addon is still active after its collision waits.
+  `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64; Ped War ally calls set it) skips the street
+  fallback: indoor floor or `KEROSENE_NOT_FOUND`. Frames: one wait before every second full candidate and after
+  every 8 indoor candidates checked without a shape probe (4 in the street fallback); a walking player re-bases the
+  snapshot (silently within 1.5 m, at most twice for larger jumps), while a floor/building change or addon
+  deactivation stops the search without placing or remembering (no cover scoring after a stop, no ped created after a
+  stop: `KEROSENE_NOT_ACTIVE` for deactivation, else `KEROSENE_NOT_FOUND` with an "interrupted" log line). A ring
+  that found nothing for the player's spot and floor is skipped for the next 3 s at the same spot (saves probes only).
+  60 probes plus the 12-probe cover budget; indoor work stops 0.25 s before the 0.8 s cap when a
   street fallback may follow. Outdoor, road and water queries unchanged (the old-path roof check never runs for
   them); hosts without the change ignore the bit. Reject tally now splits `height`, `interior`, `no floor`,
   `blocked`; methods "indoor floor", "indoor floor+cover", "indoor floor (open)",
   "indoor floor (near player, N m clear)", "level floor in view", "street fallback", "street fallback (open)".
   `tests/indoor_spawn_test.cpp` checks the pure rules and a sampling simulation with the real helpers (empty 6x6 m
-  room and 3x15 m corridor, 4000 seeds each: 4000/4000 queries hit in both; cl here: 234 passed, 0 failed); not yet
+  room and 3x15 m corridor, 4000 seeds each: 4000/4000 queries hit in both); not yet
   tested in game.
 - **`ped_give_weapon` equip on a ped seated in a vehicle now logs what the game really holds**: the equip step is the
   same `SET_CURRENT_PED_WEAPON` as on foot (nothing else is used or documented for a seat; on foot unchanged). For a

@@ -1930,6 +1930,17 @@ ring would only find the roof, so the host looks for the player's own floor inst
   `KEROSENE_NOT_FOUND`. With `KEROSENE_SPAWN_NO_STREET_FALLBACK` that case also goes straight to the indoor search (the
   old ring would accept unconfirmed pavement). Outdoor, road and water queries never enter any of this; far points
   beyond 60 m keep the old acceptance for war queries.
+- **Changes during a search.** A walking player does not abort: after each frame wait the player's new position is
+  taken over (silently up to 1.5 m, at most twice for a larger jump, the floor and the building being unchanged),
+  collected cover candidates are dropped on any move. If the addon is deactivated, the host unloaded, the player
+  killed or replaced, or the player's floor/building verdict changed, the search stops at once: nothing is placed,
+  remembered or logged as "no safe spawn point"; `KEROSENE_NOT_ACTIVE` is returned for deactivation, otherwise
+  `KEROSENE_NOT_FOUND` with a rate-limited "placement search ... interrupted" line. After the search returns,
+  `spawn_ped_placed` checks the addon is still active before creating the ped. Nothing is created after a cover
+  scoring pass of a stopped search.
+- **Phase-1 miss memory.** When the requested ring found nothing for the player standing at a spot on his floor, a
+  search for the same spot (within 1.5 m, same floor) within 3 s skips the ring. It only saves probes (the near
+  steps and the street fallback still run); no acceptance rule changes.
 - **Feet.** A ped's origin is 1.0 m above its soles. The player's floor is a ground probe started 1.5 m above the feet
   under the player when it answers within 1.5 m, otherwise the sole height. Every candidate floor comes from
   `engine::world::groundZFrom` (the ground native started at feet + 1.5 m instead of z=1000; read-only, fault-guarded)
@@ -1944,7 +1955,9 @@ ring would only find the roof, so the host looks for the player's own floor inst
   probe (status 2) counts; a pending one (0 or 1) is never clear and shows as `blocked` or as an unfinished ray.
 - **Standing room:** one vertical headroom probe (0.35..1.85 m) and four horizontal chest-height wall rays 0.5 m long;
   a headroom hit or an unanswered headroom probe is `blocked`, and so are three of four rays touching within 0.4 m (an
-  unanswered ray counts as touching). `OUT_OF_SIGHT` and the hard `NEAR_COVER` check still apply.
+  unanswered ray counts as touching). `OUT_OF_SIGHT` and the hard `NEAR_COVER` check still apply. Under the
+  roof-but-not-inside gate an `AVOID_ROAD` query also rejects near and level-floor steps within 4 m of a vehicle
+  node (allies on a road under a bridge); with a trusted interior id the node is not checked.
 - **Phases.** 1. The requested ring around `centre` (same golden-angle geometry; `PREFER_COVER` scores up to six
   candidates with the 12-probe cover budget, after which the engine probe counter is re-armed to what is left). Phase
   1 may spend at most 24 of the 60 probes (36 are reserved for the near steps). Methods "indoor floor",
@@ -1960,18 +1973,24 @@ ring would only find the roof, so the host looks for the player's own floor inst
   roof-but-not-inside gate the old search also rejects, as `roof`, a point within 60 m whose z=1000 surface lies at
   least 2.2 m above a floor at the player's level found just under it. 3. Street fallback, war queries only: 16 ring
   samples and 8 scatters within 60 m of the player on confirmed street-level ground (z=1000 probe and a probe started
-  at feet + 1.5 m agree within 0.75 m, nearest vehicle node within 3 m of that height, collision reports no interior
-  there, not in the player's own interior, and with `AVOID_ROAD` not within 4 m of a vehicle node), respecting
-  `min_separation` and `avoid_player`. Method "street fallback" or "street fallback (open)". With
+  at feet + 1.5 m agree within 0.75 m, a nearest vehicle node within 10 m horizontally and 1.5 m vertically of that
+  surface -- a low roof cannot pass as street even if the ground native ignored the lower probe's start height --
+  collision reports no interior there, not in the player's own interior, and with `AVOID_ROAD` not within 4 m of a
+  vehicle node, so the AVOID_ROAD band is 4..10 m), respecting `min_separation` and `avoid_player`. `OUT_OF_SIGHT`
+  and the hard `NEAR_COVER` check are honoured here too; `PREFER_COVER` is not scored on this fallback, which is then
+  named with "(open)". Method "street fallback" or "street fallback (open)". With
   `KEROSENE_SPAWN_NO_STREET_FALLBACK` (bit 64) phase 3 is skipped and the answer is `KEROSENE_NOT_FOUND`. Older hosts
   ignore the bit.
 
 Cost indoors: 60 placement probes plus the 12-probe cover budget; the indoor phases stop 0.25 s before the 0.8 s query
-budget when a street fallback may follow; one `WAIT(0)` before every second full candidate (0..13 frame waits, at most
-14 with the existing collision waits), with the addon, the player's position and the building re-checked after each
-wait and the search stopping without placing if they changed; no collision waits. The reject tally adds `height`,
-`interior`, `no floor` and `blocked` beside the old counts. Nothing is placed on a roof, in a wall or on an
-unconfirmed floor as far as the probes can tell. Unverified in game.
+budget when a street fallback may follow; one `WAIT(0)` before every second full candidate, and one after 8 indoor
+candidates checked without a shape probe (0..13 frame waits for 48 candidates, at most 14 with the existing collision
+waits and the cheap-candidate yields; 4 street-fallback candidates per frame), with the addon, the player and the
+building re-checked after each wait and the search stopping without placing if they changed (see Changes during a
+search); no collision waits in the indoor phases. The reject tally adds `height`, `interior`, `no floor` and
+`blocked` beside the old counts. The ring-fallback nudge applies the roof-but-not-inside gate's roof check to the
+nudged point as well. Nothing is placed on a roof, in a wall or on an unconfirmed floor as far as the probes can
+tell. Unverified in game.
 `KeroSpawnQuery` appends four optional fields for spreading spawns and aiming cover; an older, shorter struct still
 works and gets the defaults, each field only read when its struct size covers it. `seed` (0 = Kerosene rotates a
 per-addon counter) rotates the golden-angle start and radius fraction so identical queries do not try the same point or

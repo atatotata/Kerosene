@@ -43,7 +43,8 @@ constexpr float kWallNear = 0.4f;          // a wall hit closer than this counts
 constexpr int kWallRays = 4;
 constexpr int kWallBlockHits = 3;          // this many of four rays touching = inside a wall or prop
 constexpr float kStreetAgree = 0.75f;      // top and low ground probes must give the same surface within this
-constexpr float kStreetLevelTol = 3.f;     // the nearest vehicle node's height must be this close to that surface
+constexpr float kStreetLevelTol = 1.5f;     // the nearest vehicle node's height must be this close to that surface
+constexpr float kStreetNodeNear = 10.f;     // ... and its horizontal distance at most this far (road within reach)
 constexpr float kStreetAvoidRoad = 4.f;    // AVOID_ROAD: a street fallback this close to a vehicle node is a road point
 constexpr int kIndoorProbeBudget = 60;       // placement (shape) probes one indoor search may spend (cover scoring has its own 12)
 constexpr int kIndoorProbesPerCandidate = 6;  // one chest line + one headroom + four wall rays
@@ -68,6 +69,19 @@ constexpr float kIndoorSepMin = 1.2f;      // live occupancy radius indoors (fro
 constexpr float kIndoorSepMax = 2.f;       // ... and at most this
 constexpr double kIndoorMemoryS = 5.0;     // an indoor placement this young still counts as occupied
 constexpr int kIndoorWaitEvery = 2;        // WAIT(0) before every second full candidate (spreads the shape tests)
+// Yielding: also one WAIT(0) after this many candidates checked without a shape probe in one frame, so a ring of
+// cheap rejections does not run in a single frame.
+constexpr int kIndoorCheapPerFrame = 8;    // indoor candidates checked per frame before the worker yields
+constexpr int kStreetCheapPerFrame = 4;    // street-fallback candidates checked per frame before the worker yields
+// A walking player does not abort a search: a flat move up to kSameSpotMove re-bases the snapshot silently; a larger
+// jump (teleport) re-bases at most kIndoorMaxRebases times per search; beyond that the search stops as interrupted.
+constexpr float kSameSpotMove = 1.5f;
+constexpr int kIndoorMaxRebases = 2;
+// Phase-1 ring miss memory: when the ring around the query centre found nothing for the player standing at (x, y) on
+// his floor, the next search for the same spot within kRingMissWindowS skips the ring (it only saves probes; the
+// near steps and the street fallback still run).
+constexpr double kRingMissWindowS = 3.0;
+constexpr float kRingMissRadius = 1.5f;
 
 inline float feetFromOrigin(float originZ) { return originZ - kFeet; }
 
@@ -263,19 +277,37 @@ inline RoomVerdict roomVerdict(bool headFinished, bool headHit, int raysFinished
 }
 
 // A street-level point outside the building, for a war query whose player is indoors: the ground probe from 1000 (top)
-// and a downward probe started at the player's feet must answer with the same surface, the nearest vehicle node must
-// be at that same height (road level, not a low roof), and collision must report no interior there.
+// and a downward probe started at the player's feet must answer with the same surface, and collision must report no
+// interior there. The nearest vehicle node confirms road level: it must answer, lie within kStreetNodeNear horizontal
+// metres (beyond that the node says nothing about this spot; the AVOID_ROAD rule rejects nearer than 4 m, so a
+// sidewalk next to a road is 4..10 m from the node) and within kStreetLevelTol vertically of the surface (1.5 m: a low
+// roof, at least a storey above the road, cannot pass even if the ground native ignored the low probe's start height
+// and answered the roof for both probes).
 inline bool streetConfirmed(bool topAnswered, float topZ, bool lowAnswered, float lowZ, bool nodeAnswered, float nodeZ,
-                            int candInterior) {
+                            float nodeFlat, int candInterior) {
     if (!topAnswered || !lowAnswered || !nodeAnswered) return false;
-    if (!std::isfinite(topZ) || !std::isfinite(lowZ) || !std::isfinite(nodeZ)) return false;
+    if (!std::isfinite(topZ) || !std::isfinite(lowZ) || !std::isfinite(nodeZ) || !std::isfinite(nodeFlat)) return false;
     if (std::fabs(topZ - lowZ) > kStreetAgree) return false;
     if (std::fabs(nodeZ - lowZ) > kStreetLevelTol) return false;
+    if (nodeFlat > kStreetNodeNear) return false;
     return candInterior == 0;
 }
 // AVOID_ROAD on the street fallback: nearer than kStreetAvoidRoad to a vehicle node is a road point.
 inline bool streetBlockedByRoad(bool avoidRoad, bool nodeAnswered, float nodeFlat) {
     return avoidRoad && nodeAnswered && nodeFlat < kStreetAvoidRoad;
+}
+// Yielding after cheap (probe-free) candidates: true when the worker should WAIT(0) and re-check state before the
+// next candidate.
+inline bool yieldDue(int candidatesSinceYield, int perFrame) { return candidatesSinceYield >= perFrame; }
+// Re-basing on a moving player: silent while the flat move stays within kSameSpotMove; a larger move needs one of
+// kIndoorMaxRebases re-bases; beyond that the search stops as interrupted.
+inline bool rebaseAllowed(float flatMove, int rebasesUsed) {
+    return !(flatMove > kSameSpotMove) || rebasesUsed < kIndoorMaxRebases;
+}
+// Phase-1 miss memory: fresh within the window, and the player is still at the remembered spot and floor.
+inline bool ringMissFresh(double when, double now) { return memoryFresh(when, now, kRingMissWindowS); }
+inline bool sameIndoorSpot(float x, float y, float floorZ, float otherX, float otherY, float otherFloorZ) {
+    return std::hypot(x - otherX, y - otherY) < kRingMissRadius && std::fabs(floorZ - otherFloorZ) <= kFloorTol;
 }
 
 // Ring bounds around the player for the "nearer the player" indoor search: from the pass's clear distance out to the
