@@ -192,6 +192,8 @@ bool setCurrentWeapon(Handle p, uint32_t hash);     // guarded SET_CURRENT_PED_W
 bool setInfiniteClipGuarded(Handle p, bool on);     // guarded SET_PED_INFINITE_AMMO_CLIP (TRUE = bottomless clip)
 bool isShootingGuarded(Handle p);                   // guarded IS_PED_SHOOTING; false if it faults or is off
 bool removeWeaponsOfTypeGuarded(Handle p, int carryClass);  // guarded _REMOVE_PED_WEAPONS_OF_TYPE; worker fiber only
+int carryingWeaponStateGuarded(Handle p, uint32_t hash);  // guarded IS_PED_CARRYING_WEAPON: 1 on the body, 0 not, -1 unreadable
+int hasWeaponStateGuarded(Handle p, uint32_t hash);       // guarded HAS_PED_GOT_WEAPON: 1 has it (body or stored), 0 not, -1 unreadable
 void setCombatAbility(Handle p, int ability);       // guarded SET_PED_COMBAT_ABILITY
 void setCombatRange(Handle p, int range);           // guarded SET_PED_COMBAT_RANGE
 bool giveWeaponItem(Handle p, uint32_t hash);       // worker fiber only: item-async give with ammo, may wait

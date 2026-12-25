@@ -736,6 +736,22 @@ bool removeWeaponsOfTypeGuarded(H p, int carryClass) {
     __try { vh::invoke<uint64_t>(kId, E(p), carryClass); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "_REMOVE_PED_WEAPONS_OF_TYPE"); return false; }
 }
+// Guarded two-state reads for ped_remove_weapon_wait's confirmation (ABI 1.19): 1 the ped has it, 0 it does not, -1 the
+// read is unavailable (native unusable or faulted: nothing can be confirmed from it, so a fault never reads as "gone").
+// carrying = IS_PED_CARRYING_WEAPON, the body-carried set (what the wheel shows, the set weapons.cpp carried() reads and
+// _REMOVE_PED_WEAPONS_OF_TYPE takes from; a stored weapon is not in it). got = HAS_PED_GOT_WEAPON, "has it at all"
+// (body or stored in the inventory; the read engine::ped::hasWeapon wraps as a bool).
+int carryingWeaponStateGuarded(H p, uint32_t hash) {
+    constexpr uint64_t kId = 0x2BD74AAD0D65E791ull;  // IS_PED_CARRYING_WEAPON, this build's hash (sdk natives.h)
+    if (!p.valid() || !hash || !nativeUsable(kId)) return -1;
+    __try { return vh::invoke<BOOL>(kId, E(p), hash) != FALSE ? 1 : 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kId, "IS_PED_CARRYING_WEAPON"); return -1; }
+}
+int hasWeaponStateGuarded(H p, uint32_t hash) {
+    if (!p.valid() || !hash || !nativeUsable(kHasWeapon)) return -1;
+    __try { return vh::invoke<BOOL>(kHasWeapon, E(p), hash, 0, FALSE) != FALSE ? 1 : 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { nativeFaulted(kHasWeapon, "HAS_PED_GOT_WEAPON"); return -1; }
+}
 void setCombatAbility(H p, int ability) {
     if (!nativeUsable(kCombatAbility)) return;
     __try { vh::invoke<void>(kCombatAbility, E(p), ability); }
