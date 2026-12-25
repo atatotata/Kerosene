@@ -2269,6 +2269,9 @@ int32_t KEROSENE_CALL api_ped_adopt(void* ctx, KeroHandle ped, uint32_t flags) {
     if (engine::ped::isPlayer(p)) return KEROSENE_BAD_HANDLE;
     // Not ours to take: another addon's ped (spawned or adopted) stays its own.
     if (ownedByAnyAddon(p)) return KEROSENE_BAD_HANDLE;
+    // The same for a ped another addon made with the official spawn_ped (g_spawned, by addon id).
+    if (std::any_of(g_spawned.begin(), g_spawned.end(), [&](const Spawned& s) { return s.id != a->info.id && s.e == Entity{p.a, p.b}; }))
+        return KEROSENE_BAD_HANDLE;
     // The player's companions belong to the player: a bodyguard is an argument error, the group the same.
     if (bodyguards::isBodyguard(p)) return KEROSENE_BAD_ARG;
     const engine::Handle player = engine::world::player();
