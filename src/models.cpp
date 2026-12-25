@@ -8,6 +8,13 @@
 // is still loading can't reject everything.
 #include "kerosene.h"
 
+// First-index lookup per model kind (model_index.cpp). No header: declared here and in the pure test.
+namespace modelindex {
+void clear(int kind);
+void add(int kind, uint64_t key, size_t index);
+bool find(int kind, uint64_t key, size_t& index);
+}  // namespace modelindex
+
 #include <algorithm>
 
 #include "models_default.inc"
@@ -16,6 +23,10 @@ namespace models {
 namespace {
 std::vector<Model> g_list[2];
 std::vector<Category> g_cats[2];
+// Whether the index matches the list (loadKind rebuilds both; validateSome can append a Boats copy, so the size is
+// checked too). model_index.cpp keeps the earliest index for a key, so find still answers the first match as the scan did.
+size_t g_indexedSize[2] = {0, 0};
+bool g_indexed[2] = {false, false};
 size_t g_next[2] = {0, 0};
 int g_checked[2] = {0, 0}, g_accepted[2] = {0, 0};
 bool g_calibrated[2] = {false, false};
@@ -99,9 +110,18 @@ void loadKind(Kind k, const wchar_t* file, const char* const (&fallback)[N]) {
         util::log("%s missing or empty: using the built-in list (%zu models)", util::toUtf8(path).c_str(), g_list[k].size());
     }
     for (const std::string& l : addons::dataLines(int(k))) addLine(k, l);  // categories of addons are "Addon: Category"
+    modelindex::clear(int(k));
+    g_indexed[k] = false;
+    g_indexedSize[k] = 0;
     g_next[k] = 0;
     g_checked[k] = g_accepted[k] = 0;
     g_calibrated[k] = false;
+}
+void buildIndex(Kind k) {
+    modelindex::clear(int(k));
+    for (size_t i = 0; i < g_list[k].size(); ++i) modelindex::add(int(k), g_list[k][i].key, i);  // first index wins
+    g_indexedSize[k] = g_list[k].size();
+    g_indexed[k] = true;
 }
 }  // namespace
 
@@ -117,9 +137,9 @@ int accepted(Kind k) { return g_accepted[k]; }
 bool validationDone() { return g_next[VEHICLES] >= g_list[VEHICLES].size() && g_next[PEDS] >= g_list[PEDS].size(); }
 
 const Model* find(Kind k, uint64_t key) {
-    for (const Model& m : g_list[k])
-        if (m.key == key) return &m;
-    return nullptr;
+    if (!g_indexed[k] || g_indexedSize[k] != g_list[k].size()) buildIndex(k);
+    size_t i = 0;
+    return modelindex::find(int(k), key, i) ? &g_list[k][i] : nullptr;
 }
 
 void validateSome(int budget) {

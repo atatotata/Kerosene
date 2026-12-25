@@ -307,6 +307,17 @@ Versions follow MAJOR.MINOR.PATCH with a tag while in development (`-alpha`, `-b
 
 ### Changed
 
+- **`ped_info` cheapens and `perf_log=1` names the addon that took the time** (unverified in game; no ABI, header or
+  version change): `ped_info` no longer asks `DOES_ENTITY_EXIST` twice (the `IS_ENTITY_A_PED` check already checks
+  existence) or `IS_PED_HUMAN` twice (the answer is reused for `kind` and `category`), and `models::find` now uses a
+  per-kind first-index hash map rebuilt on catalogue load/reload (same first match for duplicate keys, same pointer
+  into the model list). Both vehicle reads stay: `vehicleUsing` can still name the car while getting in or out when
+  `inAnyVehicle` is false, so skipping it would change `vehicle`. No alive, position, health, side, combat or armed
+  state is cached; dead peds still short-circuit before the vehicle/armed reads, and every guard and `nativeUsable`
+  check stays. `perf_log=1`'s 10 s `perf:` line now adds a bounded per-addon breakdown of `addons::tick` (up to 8
+  addons by id, the rest summed as `+other addons`; average and worst ms a frame over the window; ids copied so a
+  retired addon's name cannot dangle; UI-fiber tick only, so worker-fiber time spent in `WAIT` is not counted) and
+  `ped_info`'s call count and total ms (every call, including early returns; timed only while `perf_log=1` is on).
 - **Indoor spawn placement** (World API fork ABI minor 20; no new field or table entry; `KEROSENE_ADDON_ABI_MINOR`
   is 20; unverified in game). With `AVOID_ROOF` and the player under a roof, a foot `find_spawn_point` /
   `spawn_ped_placed` query looks for the player's own floor inside the building: a ground probe started 1.5 m above

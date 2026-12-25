@@ -14,6 +14,7 @@ extern bool g_unloaded;  // main.cpp: Unload Kerosene was used (nothing new is s
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -27,6 +28,13 @@ extern HMODULE g_module;  // main.cpp: Kerosene.asi, for ViceHook's event bus
 #include <memory>
 #include <type_traits>
 #include <utility>
+
+// perf_log=1's addon breakdown (main.cpp, defined there; no header change): tick time per addon and ped_info's count
+// and total time, shown in the 10 s perf line. main.cpp copies the id, so a retired addon's name cannot dangle.
+namespace perflog {
+void addonTick(const char* id, double ms);
+void pedInfo(double ms);
+}
 
 namespace addons {
 // (API 1.3) after the event bus code, near the end of the file
@@ -1228,8 +1236,8 @@ static bool pedTaskable(const engine::Handle& p) {
            !engine::ped::isKilled(p);
 }
 
-static uint32_t categoryOf(const engine::Handle& p, uint64_t model) {
-    if (!engine::ped::isHuman(p)) return KEROSENE_CATEGORY_ANIMAL;
+static uint32_t categoryOf(bool human, uint64_t model) {
+    if (!human) return KEROSENE_CATEGORY_ANIMAL;
     if (const models::Model* m = models::find(models::PEDS, model)) {
         const std::string& c = m->category;
         if (c == "Police & Law") return KEROSENE_CATEGORY_LAW;
@@ -1240,6 +1248,19 @@ static uint32_t categoryOf(const engine::Handle& p, uint64_t model) {
     }
     return KEROSENE_CATEGORY_OTHER;
 }
+
+// perf_log=1: times one api_ped_info call (it never waits, on either fiber, so wall time is its own cost). Off: one
+// flag read, no clock. The destructor counts early returns too.
+struct PedInfoTimer {
+    bool on;
+    std::chrono::steady_clock::time_point t0;
+    PedInfoTimer() : on(perflog::on()) {
+        if (on) t0 = std::chrono::steady_clock::now();
+    }
+    ~PedInfoTimer() {
+        if (on) perflog::pedInfo(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
 
 // A spawn may name a model key, or one of the KEROSENE_CATEGORY_* values to take a default model for that kind.
 static uint64_t resolveModel(uint64_t model) {
@@ -1548,17 +1569,20 @@ int32_t KEROSENE_CALL api_ped_hurt_by_player(void* ctx, KeroHandle ped, int32_t*
 }
 
 int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out) {
+    PedInfoTimer pedInfoTimer;
     Addon* a = byContext(ctx);
     if (!a) return KEROSENE_NOT_ACTIVE;
     if (!out) return KEROSENE_BAD_ARG;
     if (out->size && out->size < sizeof(KeroPedInfoV1)) return KEROSENE_BAD_ARG;
     const engine::Handle p = toEngineHandle(ped);
-    if (!engine::entity::exists(p) || !engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
+    // isPed checks exists itself (game::isPed: exists && IS_ENTITY_A_PED): no second DOES_ENTITY_EXIST first.
+    if (!engine::entity::isPed(p)) return KEROSENE_BAD_HANDLE;
     const uint64_t model = engine::entity::model(p);
     KeroPedInfoV1 info{};
     info.size = sizeof(KeroPedInfoV1);
     info.model = model;
-    info.kind = engine::ped::isHuman(p) ? KEROSENE_KIND_PED : KEROSENE_KIND_ANIMAL;
+    const bool human = engine::ped::isHuman(p);  // also what categoryOf's animal branch asks
+    info.kind = human ? KEROSENE_KIND_PED : KEROSENE_KIND_ANIMAL;
     // Alive first: the vehicle and armed reads below touch state the game has already dropped when a ped dies. A
     // dead ped keeps its identity (model, side, position, health), but is not asked what it rides or carries.
     // IN_COMBAT comes from IS_PED_IN_COMBAT(ped, 0), which core already calls safely (Bodyguards, ESP). Reading the
@@ -1568,10 +1592,11 @@ int32_t KEROSENE_CALL api_ped_info(void* ctx, KeroHandle ped, KeroPedInfoV1* out
     info.alive = alive ? 1u : 0u;
     info.side = engine::ped::sideGuarded(p);
     info.home_side = engine::ped::homeSideGuarded(p);
-    info.category = categoryOf(p, model);
+    info.category = categoryOf(human, model);
     if (engine::ped::isPlayer(p)) info.flags |= KEROSENE_PEDFLAG_PLAYER;
     if (bodyguards::isBodyguard(p)) info.flags |= KEROSENE_PEDFLAG_BODYGUARD;
     if (alive) {
+        // Both vehicle reads stay: vehicleUsing also names the car while getting in or out, when inAnyVehicle is false.
         const engine::Handle veh = engine::ped::vehicleUsing(p);
         info.in_vehicle = engine::ped::inAnyVehicle(p) ? 1u : 0u;
         info.vehicle = toKeroHandle(veh);
@@ -6551,6 +6576,10 @@ void tick(double now, float dt) {
     deliver();
     for (size_t i = 0; i < g_addons.size(); ++i) {
         Addon& a = *g_addons[i];
+        // perf_log=1: this addon's share of addons::tick. The loop runs on the UI fiber, which never WAITs, so the
+        // wall time is its own work; worker jobs (wall time includes WAIT) are not timed here. Off: one flag read.
+        const bool timed = perflog::on();
+        const auto addonT0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (a.state == State::Active && !a.restore.empty()) {  // saved values go back to the addon, outside its init
             std::vector<KeroItem> todo;
             todo.swap(a.restore);
@@ -6571,6 +6600,8 @@ void tick(double now, float dt) {
         for (int mi : a.dirty)
             if (mi < int(a.menus.size()) && ui::currentMenu() == a.menus[mi].ui) ui::refresh();
         a.dirty.clear();
+        if (timed)
+            perflog::addonTick(a.info.id, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - addonT0).count());
     }
     if (g_pageDirty && (ui::currentMenu() == g_pageId || ui::currentMenu() == g_settingsId)) ui::refresh();
     g_pageDirty = false;

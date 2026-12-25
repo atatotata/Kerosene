@@ -522,7 +522,8 @@ marked **N/A**, and say what to use instead.
   lets you). A save made after a Match Body swap in 0.11.1 or earlier has nothing remembered: use Swap Character.
   0.13.1 (#177, #187): Become Jason / Become Lucia and a lead's own model in Choose a Model are this swap too (before,
   they made a copy of the lead's model that the game still took for the other lead), with the same limits. The low FPS
-  reported in #177 wasn't reproduced; `perf_log=1` in settings.ini times each part of Kerosene in ViceHook.log.
+  reported in #177 wasn't reproduced; `perf_log=1` in settings.ini times each part of Kerosene in ViceHook.log, with a
+  per-addon breakdown of addon ticks and ped_info's call count and total ms.
   Bodies come from DurtyFree's 1.0.2.1 ped data; a model not in it goes by its
   name (`_f_` / `_m_`), else it isn't switched for. A child's, an XXL or a bodybuilder's look still doesn't fit either
   lead's size, and Jason and Lucia are a bit taller (1.027) or shorter (0.942) than most models (1.0).

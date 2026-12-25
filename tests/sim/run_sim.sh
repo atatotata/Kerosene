@@ -64,6 +64,12 @@ parts_test=$(mktemp)
 trap 'rm -f -- "$parts_test"' 0
 g++ -std=c++17 -O2 -Wall -Wextra -Werror ../wear_parts_test.cpp -o "$parts_test" && "$parts_test"
 )
+# perf_log's bounded per-addon table and models::find's first-index lookup: copying, overflow, first match, invalidation.
+(
+    perf_test=$(mktemp)
+    trap 'rm -f -- "$perf_test"' 0
+    g++ -std=c++17 -O2 -Wall -Wextra -Werror ../perf_ped_test.cpp ../../src/perf_addon_table.cpp ../../src/model_index.cpp -o "$perf_test" && "$perf_test"
+)
 # Picture cards for animals, weapons, items and props (0.14.2, #151): the tables, and with KEROSENE_SIM_TTPF every picture.
 (
 pic_test=$(mktemp)

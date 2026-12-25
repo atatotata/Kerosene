@@ -19,18 +19,40 @@ const char kerosene_version_marker[] = "KEROSENE-VERSION:" KEROSENE_VERSION_STRI
 #pragma comment(linker, "/include:kerosene_version_marker")
 #endif
 
+// Bounded per-addon timing table (perf_addon_table.cpp). No header: declared here and in the pure test.
+namespace perftable {
+void reset();
+void add(const char* name, double ms);
+int count();
+const char* name(int i);
+double sum(int i);
+double worst(int i);
+bool hasOther();
+double otherSum();
+double otherWorst();
+}  // namespace perftable
+
 namespace {
 // ---- Per-frame timings (0.11.1, settings.ini perf_log=1) -------------------------------------------------------------
 // What each of Kerosene's per-frame steps costs on the game's script thread, logged every 10 s (ViceHook.log, "perf:"):
-// the whole frame's average and worst, and the five steps that took the most. Off: nothing is timed (one flag read a step).
+// the whole frame's average and worst, the five steps that took the most, a bounded breakdown of addons::tick by
+// addon, and ped_info's call count and total time. Off: nothing is timed (one flag read a step).
 namespace perf {
 bool g_on = false;
 struct Step { const char* name; double sum, worst; };
 Step g_steps[64];
 int g_count = 0;
+// ped_info calls and total ms over the window (there is one addon table, in perftable: it copies ids so a retired
+// addon's name cannot dangle, and shares one "+other addons" row past 8).
+unsigned long long g_pedCalls = 0;
+double g_pedMs = 0;
 double g_frameSum = 0, g_frameWorst = 0, g_since = -1;
 int g_frames = 0;
 std::chrono::steady_clock::time_point g_frameStart;
+void pedInfoMs(double ms) {
+    ++g_pedCalls;
+    g_pedMs += ms;
+}
 void addMs(const char* name, double ms) {
     for (int i = 0; i < g_count; ++i)
         if (g_steps[i].name == name) {
@@ -61,9 +83,30 @@ void frameEnd(double now) {
     std::string line;
     for (const Step& t : top)
         if (t.name) line += util::fmt("%s%s %.3f ms avg, %.2f worst", line.empty() ? "" : "; ", t.name, t.sum / g_frames, t.worst);
-    util::log("perf: %d frames in %.0f s (%.1f a second): Kerosene %.3f ms a frame on average, %.2f ms at worst. Most: %s", g_frames,
-              now - g_since, g_frames / (now - g_since), g_frameSum / g_frames, g_frameWorst, line.c_str());
+    const int rows = perftable::count();
+    std::vector<int> order(rows);
+    for (int i = 0; i < rows; ++i) order[i] = i;
+    for (int i = 0; i < rows; ++i)
+        for (int k = i + 1; k < rows; ++k)
+            if (perftable::sum(order[k]) > perftable::sum(order[i])) std::swap(order[i], order[k]);
+    std::string addons;
+    for (int i = 0; i < rows; ++i) {
+        const int r = order[i];
+        addons += util::fmt("%s%s %.3f ms avg, %.2f worst", addons.empty() ? "" : "; ", perftable::name(r),
+                            perftable::sum(r) / g_frames, perftable::worst(r));
+    }
+    if (perftable::hasOther())
+        addons += util::fmt("%s+other addons %.3f ms avg, %.2f worst", addons.empty() ? "" : "; ",
+                            perftable::otherSum() / g_frames, perftable::otherWorst());
+    if (addons.empty()) addons = "none";
+    util::log("perf: %d frames in %.0f s (%.1f a second): Kerosene %.3f ms a frame on average, %.2f ms at worst. Most: %s. Addons: %s. "
+              "ped_info: %llu calls, %.3f ms",
+              g_frames, now - g_since, g_frames / (now - g_since), g_frameSum / g_frames, g_frameWorst, line.c_str(), addons.c_str(),
+              g_pedCalls, g_pedMs);
     g_count = 0;
+    perftable::reset();
+    g_pedCalls = 0;
+    g_pedMs = 0;
     g_frameSum = g_frameWorst = 0;
     g_frames = 0;
     g_since = now;
@@ -316,6 +359,9 @@ void uiMain() {
 namespace perflog {
 bool on() { return perf::g_on; }
 void add(const char* name, double ms) { if (perf::g_on) perf::addMs(name, ms); }
+// Declared where they are called (addons.cpp); no header change. addonTick copies id into the perf table at once.
+void addonTick(const char* id, double ms) { if (perf::g_on) perftable::add(id, ms); }
+void pedInfo(double ms) { if (perf::g_on) perf::pedInfoMs(ms); }
 }  // namespace perflog
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
