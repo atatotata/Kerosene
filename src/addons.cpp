@@ -158,6 +158,7 @@ struct Addon {
     double worldPedLimitLogAt = -1e9;     // last generic world-ped limit diagnostic (10 s apart)
     double worldVehicleLimitLogAt = -1e9;  // last generic world-vehicle limit diagnostic
     double itemGiveLogAt = -1e9;           // last addon item_give line (10 s apart)
+    double seatedEquipLogAt = -1e9;        // last addon ped_give_weapon seated-equip line (2 s apart)
     int logCount = 0, logDropped = 0;
     std::vector<std::string> limitsSaid;  // limits already logged for this addon (once each)
     std::vector<std::string> data[4];     // lines added by add_data / add_location: vehicles, peds, scenarios, locations
@@ -2687,7 +2688,36 @@ int32_t KEROSENE_CALL api_ped_give_weapon(void* ctx, KeroHandle ped, uint32_t we
     if (!jobs::onWorker()) return KEROSENE_WRONG_FIBER;
     if (!engine::ped::giveWeaponItemAmmo(p, weapon_hash, ammo)) return KEROSENE_ERROR;
     if (!engine::ped::hasWeapon(p, weapon_hash)) return KEROSENE_ERROR;
-    if (equip) engine::ped::setCurrentWeapon(p, weapon_hash);
+    if (equip && !engine::ped::inAnyVehicle(p)) {
+        // On foot: unchanged (the one equip call this host uses for a weapon in hand).
+        engine::ped::setCurrentWeapon(p, weapon_hash);
+        return KEROSENE_OK;
+    }
+    if (equip) {
+        // Seated in a vehicle: the equip call is the same SET_CURRENT_PED_WEAPON as on foot. Nothing in this repo
+        // documents or uses a different equip native, attach-point/slot value, drive-by task or seat restriction
+        // for a ped's weapon in hand (research/weapons, research/ammo, docs/ADDONS.md, docs/KNOWN-LIMITS.md);
+        // SET_CURRENT_PED_WEAPON_BY_GUID is only documented for the player's own inventory (weapons.cpp) and
+        // nothing says it reads an NPC's inventory, so it is not tried here. Instead this path records what the
+        // game really holds: the held hash before and after the equip (up to 8 frames for the game to apply it),
+        // one log line per 2 s. Diagnostic only, no claim that a seated ped then holds the weapon. Worker fiber
+        // only (WAIT), like the give above.
+        const engine::Handle veh = engine::ped::vehicleUsing(p);
+        const uint32_t heldBefore = engine::ped::heldWeapon(p);
+        engine::ped::setCurrentWeapon(p, weapon_hash);
+        uint32_t heldAfter = engine::ped::heldWeapon(p);
+        for (int i = 0; i < 8 && heldAfter != weapon_hash; ++i) {
+            WAIT(0);
+            heldAfter = engine::ped::heldWeapon(p);
+        }
+        const double now = util::now();
+        if (now - a->seatedEquipLogAt >= 2.0) {
+            a->seatedEquipLogAt = now;
+            util::log("addon %s: ped_give_weapon seated equip: ped %016llX%016llX vehicle %016llX%016llX requested %08X, held %08X before, %08X after",
+                      a->info.id, (unsigned long long)p.a, (unsigned long long)p.b, (unsigned long long)veh.a,
+                      (unsigned long long)veh.b, weapon_hash, heldBefore, heldAfter);
+        }
+    }
     return KEROSENE_OK;
 }
 
